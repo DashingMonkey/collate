@@ -50,6 +50,10 @@ npm run build
 
 Bundles the desktop app: `target/release/bundle/macos/Collate.app` and a `.dmg` on macOS, `target/release/Collate.exe` plus an NSIS installer on Windows. Release builds reuse the system WebView (WKWebView / WebView2) and statically link the review engine, so the binary stays well under 30 MB.
 
+### Platform support
+
+Prebuilt binaries are published for **Windows only** for now. The macOS build is not code-signed or notarized yet, so a downloaded `.app` would be stopped by Gatekeeper — build it from source instead; the steps above work as-is on Apple silicon.
+
 ## Interface
 
 Screenshots below are rendered from the real interface with sample data. Click to enlarge.

@@ -50,6 +50,10 @@ npm run build
 
 打包桌面应用：macOS 产出 `target/release/bundle/macos/Collate.app` 与 `.dmg`，Windows 产出 `target/release/Collate.exe` 与 NSIS 安装包。Release 构建复用系统 WebView（WKWebView / WebView2），审查引擎静态链接进二进制，产物体积远小于 30 MB。
 
+### 平台说明
+
+预编译产物目前**只发布 Windows 版**。macOS 构建尚未签名与公证，下载的 `.app` 会被 Gatekeeper 拦下，请直接按上面的步骤从源码构建，Apple silicon 同样适用。
+
 ## 界面预览
 
 以下图片使用真实界面与模拟数据渲染，支持点击查看大图。

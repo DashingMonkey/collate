@@ -76,13 +76,9 @@ fn pick_github_asset<'a>(
             } else {
                 return None;
             }
-        } else {
-            // 没有架构标记：只有 macOS 的分发件可以按通用包处理
-            if platform != "darwin" {
-                return None;
-            }
-            score += 1;
         }
+        // 没有架构标记时按通用包处理（例如只发一个 Collate.exe 便携版），
+        // 得分低于带架构标记的产物，不会抢掉安装包。既有分支保持不变。
         if name.contains("setup") || name.contains("installer") {
             score += 1;
         }
@@ -499,6 +495,22 @@ mod tests {
                 "https://github.com/DashingMonkey/collate/releases/download/v1.1.0/Collate_1.1.0_x64-setup.exe"
             )
         );
+
+        // 只挂便携版时也要能匹配（文件名无架构标记按通用包处理）
+        let portable_body = serde_json::to_vec(&json!({
+            "tag_name": "v1.1.0",
+            "assets": [{
+                "name": "Collate.exe",
+                "browser_download_url": "https://example.com/Collate.exe"
+            }]
+        }))
+        .unwrap();
+        let portable_url = spawn_once("200 OK", "", portable_body).await;
+        let portable =
+            check_updates_with_policy(Some(&portable_url), "1.0.0", "win32", "x64", true)
+                .await
+                .unwrap();
+        assert_eq!(portable["url"], json!("https://example.com/Collate.exe"));
 
         // 已是最新时返回 current
         let current_body = serde_json::to_vec(&json!({
