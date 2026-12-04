@@ -98,7 +98,7 @@ npm run test           # 仅 vitest + cargo test
 
 `shared/generated/` 由 `export_bindings` 测试生成。入库的绑定与代码不一致时 CI 会失败，改动 Rust DTO 后请先跑 `npm run gen`。
 
-`Desktop verification` 工作流在每次推送时验证 `windows-2025`，发版 tag 时额外验证 `macos-15`——既能守住 macOS 源码构建这条路径，又不必每次提交都去抢资源紧张的 arm64 runner。
+`Desktop verification` 只在发版 tag、PR 和手动触发时运行，日常提交不跑；它会同时验证 `windows-2025` 与 `macos-15`，既守住 macOS 源码构建这条路径，也不必每次推送都等十分钟。
 
 ## 许可证
 

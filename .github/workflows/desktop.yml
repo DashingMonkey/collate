@@ -1,12 +1,13 @@
 name: Desktop verification
 
 on:
+  # 日常提交不跑：本地 npm run check 已覆盖。只在发版打 tag、收到 PR、或手动触发时验证。
   push:
-    branches: [main]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
-# 连推时只保留最新一次：macOS runner 资源紧张，多个 run 同时排队会互相挤掉
+# 连推 tag 或多人同时触发时只保留最新一次
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -57,9 +58,7 @@ jobs:
           if-no-files-found: warn
 
   macos:
-    # macOS arm64 runner 经常长时间排队甚至拿不到机器（"not acquired by Runner"）。
-    # 日常 push 交给 Windows 腿，macOS 只在发版 tag 或手动触发时验证源码可构建。
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    # macOS arm64 runner 资源紧张，只在发版 tag、PR、手动触发时跑，不参与日常推送。
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -80,8 +79,10 @@ jobs:
           git diff --exit-code -- shared/generated
           test -z "$(git status --porcelain -- shared/generated)"
       - name: Build Tauri release bundle
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         run: npm run build
       - name: Collect release artifacts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         run: |
           mkdir -p release
           rm -rf release/Collate.app release/.dmg-staging
@@ -94,6 +95,7 @@ jobs:
           rm -rf release/.dmg-staging
           node scripts/release-manifest.mjs
       - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: collate-mac-arm64
           path: |
