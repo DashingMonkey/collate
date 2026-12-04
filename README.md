@@ -98,7 +98,7 @@ npm run test           # vitest + cargo test only
 
 `shared/generated/` is produced by the `export_bindings` test. CI fails when the checked-in bindings drift, so run `npm run gen` after changing Rust DTOs.
 
-The `Desktop verification` workflow builds and tests both targets on every push: `macos-15` (Apple silicon) and `windows-2025`.
+`Desktop verification` checks `windows-2025` on every push and adds the `macos-15` leg on release tags, so the macOS build path stays verified without competing for scarce arm64 runners on every commit.
 
 ## License
 
