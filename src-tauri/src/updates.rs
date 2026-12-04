@@ -27,6 +27,87 @@ struct ReleaseMetadata {
     assets: Vec<ReleaseAsset>,
 }
 
+/// GitHub Releases API（`/repos/{owner}/{repo}/releases/latest`）的响应子集。
+/// 直接把 feed 指向仓库时使用，避免再维护一份独立的 update 清单。
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// 去掉 `v` / `V` 前缀；只接受纯 `x.y.z`，与 feed 的校验口径保持一致。
+fn normalize_tag(tag: &str) -> &str {
+    tag.trim()
+        .strip_prefix('v')
+        .or_else(|| tag.trim().strip_prefix('V'))
+        .unwrap_or_else(|| tag.trim())
+}
+
+/// 按文件名挑出当前平台/架构的产物：架构标记优先，其次偏好安装包而非便携版。
+fn pick_github_asset<'a>(
+    release: &'a GithubRelease,
+    platform: &str,
+    arch: &str,
+) -> Option<&'a GithubAsset> {
+    fn score(name: &str, platform: &str, arch: &str) -> Option<i32> {
+        let kind_ok = match platform {
+            "darwin" => name.ends_with(".dmg"),
+            "win32" => name.ends_with(".exe"),
+            _ => false,
+        };
+        if !kind_ok {
+            return None;
+        }
+        let mut score = 0;
+        let arm = name.contains("arm64") || name.contains("aarch64");
+        let x64 = name.contains("x64") || name.contains("x86_64") || name.contains("amd64");
+        if arm || x64 {
+            if (arch == "arm64" && arm) || (arch == "x64" && x64) {
+                score += 2;
+            } else {
+                return None;
+            }
+        } else {
+            // 没有架构标记：只有 macOS 的分发件可以按通用包处理
+            if platform != "darwin" {
+                return None;
+            }
+            score += 1;
+        }
+        if name.contains("setup") || name.contains("installer") {
+            score += 1;
+        }
+        Some(score)
+    }
+
+    release
+        .assets
+        .iter()
+        .filter_map(|asset| {
+            let name = asset.name.to_ascii_lowercase();
+            score(&name, platform, arch).map(|s| (s, asset))
+        })
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, asset)| asset)
+}
+
+fn clamp_notes(notes: &str) -> String {
+    const LIMIT: usize = 20_000;
+    if notes.chars().count() <= LIMIT {
+        return notes.to_string();
+    }
+    notes.chars().take(LIMIT).collect()
+}
+
 fn semver_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\d+\.\d+\.\d+$").unwrap())
@@ -129,30 +210,56 @@ async fn check_updates_with_policy(
         body.extend_from_slice(&chunk);
     }
 
-    let meta: ReleaseMetadata = serde_json::from_slice(&body)
-        .map_err(|_| collate_error("UPDATE_CHECK_FAILED", "updates.metadataInvalid", &[]))?;
-    if !semver_re().is_match(&meta.version) || meta.notes.len() > 20_000 || meta.assets.len() > 10 {
-        return Err(collate_error(
-            "UPDATE_CHECK_FAILED",
-            "updates.metadataInvalid",
-            &[],
-        ));
+    // 两种 feed 形态：显式清单（version/notes/assets），或 GitHub Releases API 响应。
+    // 后者让 feed 直接指向仓库，不必为每次发版额外维护一份清单文件。
+    let (version, notes, download_url) =
+        if let Ok(meta) = serde_json::from_slice::<ReleaseMetadata>(&body) {
+            if !semver_re().is_match(&meta.version)
+                || meta.notes.len() > 20_000
+                || meta.assets.len() > 10
+            {
+                return Err(collate_error(
+                    "UPDATE_CHECK_FAILED",
+                    "updates.metadataInvalid",
+                    &[],
+                ));
+            }
+            let Some(asset) = meta.assets.iter().find(|a| {
+                matches!(a.platform.as_str(), "darwin" | "win32")
+                    && matches!(a.arch.as_str(), "arm64" | "x64")
+                    && a.platform == platform
+                    && a.arch == arch
+            }) else {
+                return Ok(json!({ "state": "current" }));
+            };
+            (meta.version, meta.notes, asset.url.clone())
+        } else if let Ok(release) = serde_json::from_slice::<GithubRelease>(&body) {
+            let version = normalize_tag(&release.tag_name).to_string();
+            if !semver_re().is_match(&version) {
+                return Err(collate_error(
+                    "UPDATE_CHECK_FAILED",
+                    "updates.metadataInvalid",
+                    &[],
+                ));
+            }
+            let Some(asset) = pick_github_asset(&release, platform, arch) else {
+                return Ok(json!({ "state": "current" }));
+            };
+            let notes = clamp_notes(release.body.as_deref().unwrap_or_default());
+            (version, notes, asset.browser_download_url.clone())
+        } else {
+            return Err(collate_error(
+                "UPDATE_CHECK_FAILED",
+                "updates.metadataInvalid",
+                &[],
+            ));
+        };
+
+    if !newer(&version, current) {
+        return Ok(json!({ "state": "current" }));
     }
 
-    let Some(asset) = meta.assets.iter().find(|a| {
-        matches!(a.platform.as_str(), "darwin" | "win32")
-            && matches!(a.arch.as_str(), "arm64" | "x64")
-            && a.platform == platform
-            && a.arch == arch
-    }) else {
-        return Ok(json!({ "state": "current" }));
-    };
-
-    if !newer(&meta.version, current) {
-        return Ok(json!({ "state": "current" }));
-    }
-
-    let download = Url::parse(&asset.url)
+    let download = Url::parse(&download_url)
         .map_err(|_| collate_error("UPDATE_CHECK_FAILED", "updates.downloadUrlInvalid", &[]))?;
     if download.scheme() != "https"
         || !download.username().is_empty()
@@ -167,9 +274,9 @@ async fn check_updates_with_policy(
 
     Ok(json!({
         "state": "available",
-        "version": meta.version,
+        "version": version,
         "url": download.as_str(),
-        "notes": meta.notes,
+        "notes": notes,
     }))
 }
 
@@ -338,6 +445,75 @@ mod tests {
         let current = check_updates_with_policy(Some(&same_url), "0.2.0", "darwin", "arm64", true)
             .await
             .unwrap();
+        assert_eq!(current, json!({ "state": "current" }));
+    }
+
+    #[tokio::test]
+    async fn reads_github_release_payloads() {
+        // feed 直接指向 api.github.com/.../releases/latest 时，按 tag 取版本、按文件名挑产物。
+        let body = serde_json::to_vec(&json!({
+            "tag_name": "v1.1.0",
+            "name": "Collate v1.1.0",
+            "body": "## 新增\n- 更新检查",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "Collate.exe",
+                    "browser_download_url": "https://github.com/DashingMonkey/collate/releases/download/v1.1.0/Collate.exe"
+                },
+                {
+                    "name": "Collate_1.1.0_x64-setup.exe",
+                    "browser_download_url": "https://github.com/DashingMonkey/collate/releases/download/v1.1.0/Collate_1.1.0_x64-setup.exe"
+                },
+                {
+                    "name": "Collate-1.1.0-mac-arm64.dmg",
+                    "browser_download_url": "https://github.com/DashingMonkey/collate/releases/download/v1.1.0/Collate-1.1.0-mac-arm64.dmg"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let url = spawn_once("200 OK", "", body.clone()).await;
+        let mac = check_updates_with_policy(Some(&url), "1.0.0", "darwin", "arm64", true)
+            .await
+            .unwrap();
+        assert_eq!(mac["state"], json!("available"));
+        assert_eq!(mac["version"], json!("1.1.0"));
+        assert_eq!(
+            mac["url"],
+            json!(
+                "https://github.com/DashingMonkey/collate/releases/download/v1.1.0/Collate-1.1.0-mac-arm64.dmg"
+            )
+        );
+        assert_eq!(mac["notes"], json!("## 新增\n- 更新检查"));
+
+        // Windows 侧应挑安装包而不是便携版 exe
+        let win_url = spawn_once("200 OK", "", body).await;
+        let win = check_updates_with_policy(Some(&win_url), "1.0.0", "win32", "x64", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            win["url"],
+            json!(
+                "https://github.com/DashingMonkey/collate/releases/download/v1.1.0/Collate_1.1.0_x64-setup.exe"
+            )
+        );
+
+        // 已是最新时返回 current
+        let current_body = serde_json::to_vec(&json!({
+            "tag_name": "v1.0.0",
+            "assets": [{
+                "name": "Collate-1.0.0-mac-arm64.dmg",
+                "browser_download_url": "https://example.com/c.dmg"
+            }]
+        }))
+        .unwrap();
+        let current_url = spawn_once("200 OK", "", current_body).await;
+        let current =
+            check_updates_with_policy(Some(&current_url), "1.0.0", "darwin", "arm64", true)
+                .await
+                .unwrap();
         assert_eq!(current, json!({ "state": "current" }));
     }
 }
