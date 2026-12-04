@@ -1,0 +1,53 @@
+{
+  "name": "collate-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Independent multi-repository code review workbench",
+  "author": "Collate contributors",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "build:renderer": "vite build",
+    "build": "npm run typecheck && tauri build",
+    "typecheck": "npm run gen && tsc --noEmit",
+    "test": "vitest run && cargo test --workspace",
+    "check": "npm run typecheck && npm test && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
+    "format": "prettier --write src shared/api.ts shared/methods.ts shared/types.ts shared/models.ts shared/rules.ts shared/i18n tests scripts vite.config.ts tsconfig.json package.json",
+    "format:check": "prettier --check src shared/api.ts shared/methods.ts shared/types.ts shared/models.ts shared/rules.ts shared/i18n tests scripts vite.config.ts tsconfig.json package.json",
+    "gen": "cargo test -p collate-core export_bindings"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "4.7.0",
+    "@tauri-apps/api": "^2.13.0",
+    "dompurify": "^3.5.1",
+    "i18next": "^27.2.10",
+    "lucide-react": "^0.468.0",
+    "mermaid": "^12.2.0",
+    "monaco-editor": "^0.57.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-i18next": "^18.0.3",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "zustand": "^5.0.8"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "prettier": "3.8.3",
+    "typescript": "~5.9.3",
+    "vite": "8.3.5",
+    "vitest": "5.0.5"
+  },
+  "overrides": {
+    "dompurify": "$dompurify"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "packageManager": "npm@11.20.0"
+}

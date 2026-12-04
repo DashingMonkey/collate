@@ -1,0 +1,351 @@
+export type { AppError } from './generated/AppError';
+export type { AiLanguagePreference, LocalePreference, ResolvedLocale } from './i18n';
+export type { Workspace } from './generated/Workspace';
+export type { Repository } from './generated/Repository';
+export type { ExpectedState } from './generated/ExpectedState';
+export type { RepositoryStatus } from './generated/RepositoryStatus';
+export type { ChangeEntry } from './generated/ChangeEntry';
+export type { Content } from './generated/Content';
+export type { SnapshotFile } from './generated/SnapshotFile';
+export type { Snapshot } from './generated/Snapshot';
+export type { Diff } from './generated/Diff';
+export type { HistoryCommit } from './generated/HistoryCommit';
+export type { CommitDetail } from './generated/CommitDetail';
+export type { HistoryPage } from './generated/HistoryPage';
+export type { FileNode } from './generated/FileNode';
+export type { MessageDraft } from './generated/MessageDraft';
+export type { Rule } from './generated/Rule';
+export type { DirectoryEntry } from './generated/DirectoryEntry';
+export type { RepositoryTree } from './generated/RepositoryTree';
+export type { GitOperation } from './generated/GitOperation';
+import type { AppError } from './generated/AppError';
+import type { Snapshot } from './generated/Snapshot';
+export type Result<T> = { ok: true; result: T } | { ok: false; error: AppError };
+export type ColorTheme = 'light' | 'dark';
+export type AccentTheme = 'copper' | 'cyan' | 'cobalt';
+export type Phase = 'staging' | 'review' | 'commit';
+export type ProfileAuthMode = 'stored' | 'env' | 'none';
+export type ProfileKeyStatus = 'ok' | 'none' | 'missing' | 'corrupt' | 'legacy';
+export interface ProfileConfig {
+  baseUrl: string;
+  model: string;
+  models?: string[];
+  presetId?: string;
+  provider: 'deepseek' | 'glm' | 'compatible';
+  authMode?: ProfileAuthMode;
+  envVar?: string;
+  maxOutputTokens: number;
+  maxInputBytes: number;
+  maxToolCalls: number;
+  timeoutSeconds: number;
+  exclusions: string[];
+  thinking: 'default' | 'enabled' | 'disabled';
+}
+export interface RemoteModelInfo {
+  id: string;
+  contextTokens?: number;
+}
+export interface ProfileTestResult {
+  ok: boolean;
+  capability: string;
+  toolsSupported?: boolean;
+  detail?: string;
+}
+export interface Profile {
+  id: string;
+  name: string;
+  config: ProfileConfig;
+  version: number;
+  hasKey: boolean;
+  keyHint?: string;
+  keyStatus?: ProfileKeyStatus;
+  envReady?: boolean;
+}
+export interface Coverage {
+  complete: boolean;
+  provided: { snapshotId: string; pathKey: string }[];
+  omitted: { snapshotId: string; pathKey: string; reason: string }[];
+  limitations: string[];
+}
+export interface ReportTargetItem {
+  repoId: string;
+  repoName: string;
+  commitOid: string | null;
+  commitSubject: string | null;
+  fileCount: number;
+  source?: 'working' | 'head';
+  paths?: string[];
+}
+export interface ReportTargetMeta {
+  kind: 'staged' | 'commit' | 'codebase';
+  items: ReportTargetItem[];
+}
+export interface ReportReadFile {
+  repoId: string;
+  repoName: string;
+  path: string;
+}
+export interface CommitReviewSelection {
+  repoId: string;
+  repoName: string;
+  commitOid: string;
+  subject: string;
+  author: string;
+  time: string;
+}
+export interface CodebaseReviewSelection {
+  repoId: string;
+  repoName: string;
+  paths: string[];
+}
+export interface ReportSummary {
+  id: string;
+  reviewId: string;
+  workspaceId: string;
+  createdAt: string;
+  coverage: Coverage;
+  metadata?: Record<string, unknown>;
+}
+export interface Report extends ReportSummary {
+  rawMarkdown: string;
+  snapshots: Snapshot[];
+  metadata: Record<string, unknown>;
+}
+export interface ReviewOrchestrationState {
+  mode: 'multi';
+  startedAt: number;
+  updatedAt: number;
+  phases: AgentPhase[];
+  lanes: AgentLane[];
+  tools: AgentToolEvent[];
+}
+export interface ReportOrchestrationLaneMeta {
+  id: string;
+  name: string;
+  role: string;
+  kind: 'lead' | 'sub';
+  status: LaneStatus;
+  filesCount: number;
+  findings?: number;
+  durationMs?: number;
+  summary?: string;
+}
+export interface ReportOrchestrationMeta {
+  mode: 'multi';
+  strategySummary?: string;
+  durationMs: number;
+  specialistCount: number;
+  candidateFindings?: number;
+  confirmedFindings?: number;
+  uncertainFindings?: number;
+  filteredFindings?: number;
+  lanes: ReportOrchestrationLaneMeta[];
+  rejectedFindings?: { title: string; reason: string; confidence?: number }[];
+}
+export interface Task {
+  taskId: string;
+  workspaceId: string;
+  state: string;
+  version?: number;
+  reportId?: string | null;
+  reviewId?: string;
+  preview?: string;
+  progress?: string;
+  error?: AppError | null;
+  snapshotIds?: string[];
+  usage?: Record<string, unknown>;
+  toolCalls?: number;
+  orchestration?: ReviewOrchestrationState;
+}
+export type SkillSource = 'folder' | 'zip' | 'git' | 'builtin' | 'custom';
+export type SkillEngine = 'native';
+export const SKILL_CAP_IDS = ['readonly', 'subagent', 'bash', 'write', 'interactive', 'sandbox'] as const;
+export type SkillCapId = (typeof SKILL_CAP_IDS)[number];
+
+const LEGACY_SKILL_CAP_MAP: Record<string, SkillCapId> = {
+  readonly: 'readonly',
+  只读工具: 'readonly',
+  subagent: 'subagent',
+  子代理: 'subagent',
+  bash: 'bash',
+  Bash: 'bash',
+  write: 'write',
+  写文件: 'write',
+  interactive: 'interactive',
+  交互提问: 'interactive',
+  sandbox: 'sandbox',
+  沙箱: 'sandbox',
+};
+
+/** 将技能能力标签归一化为稳定的英文枚举 ID（兼容旧版 skills.json 写入的中文标签）。 */
+export function normalizeSkillCap(raw: string): SkillCapId | null {
+  return LEGACY_SKILL_CAP_MAP[raw] ?? null;
+}
+export interface SkillDependencyCheck {
+  compatibility?: string;
+  hasScripts: boolean;
+  manifestFiles: string[];
+  detectedTools: { name: string; available: boolean }[];
+}
+export interface Skill {
+  id: string;
+  name: string;
+  slug?: string;
+  description: string;
+  source: SkillSource;
+  engine: SkillEngine;
+  enabled: boolean;
+  caps: string[];
+  origin?: string;
+  gitUrl?: string;
+  gitRef?: string;
+  subpath?: string;
+  commitSha?: string;
+  customName?: boolean;
+  customDescription?: boolean;
+  dependencies?: SkillDependencyCheck;
+  updatedAt: string;
+}
+export type LaneStatus = 'idle' | 'running' | 'done' | 'failed';
+export interface AgentLane {
+  id: string;
+  name: string;
+  role: string;
+  kind: 'lead' | 'sub';
+  status: LaneStatus;
+  detail?: string;
+  files: string[];
+  findings?: number;
+  result?: string;
+  startedAt?: number;
+  endedAt?: number;
+}
+export interface AgentToolEvent {
+  id: string;
+  laneId: string;
+  kind: string;
+  title: string;
+  status: string;
+  command?: string;
+  locations?: string[];
+  at: number;
+}
+export interface AgentPhase {
+  label: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+export interface MessageStreamEvent {
+  requestId: string;
+  repoId: string;
+  workspaceId?: string;
+  phase: 'preparing' | 'streaming' | 'done' | 'cancelled' | 'error';
+  text: string;
+}
+export interface WorkspaceActivationResult {
+  workspaceId: string | null;
+  focusedExisting: boolean;
+  closedCurrentWindow: boolean;
+}
+export type WindowBootMode = 'restore' | 'empty';
+interface AppEventMeta {
+  seq: number;
+  sessionId: string;
+}
+export type AppEvent =
+  | (AppEventMeta & {
+      topic: 'review.updated';
+      workspaceId?: string;
+      task: Task;
+    })
+  | (AppEventMeta & {
+      topic: 'message.stream';
+      workspaceId?: string;
+      messageStream: MessageStreamEvent;
+    })
+  | (AppEventMeta & {
+      topic: 'repository.invalidated';
+      workspaceId?: string;
+    })
+  | (AppEventMeta & {
+      topic: 'app.closing';
+      closing: boolean;
+      error?: AppError;
+    })
+  | (AppEventMeta & {
+      topic: 'app.flushDrafts';
+      requestId: string;
+    })
+  | (AppEventMeta & {
+      topic: 'window.state';
+      maximized: boolean;
+      fullScreen: boolean;
+    })
+  | (AppEventMeta & {
+      topic: 'settings.changed';
+      key: 'shell' | 'exclusions' | 'consistencyMode' | 'capabilities';
+      value: unknown;
+    })
+  | (AppEventMeta & {
+      topic: 'profiles.changed';
+    })
+  | (AppEventMeta & {
+      topic: 'skills.changed';
+    })
+  | (AppEventMeta & {
+      topic: 'workspaces.changed';
+    })
+  | (AppEventMeta & {
+      topic: 'windows.workspacesChanged';
+      opened: Record<string, string>;
+    });
+export interface Capabilities {
+  git: { path: string; version: string } | null;
+  gitError: AppError | null;
+  platform: string;
+  version: string;
+}
+export interface Discovery {
+  repositoryIds: string[];
+  complete: boolean;
+  limitations: string[];
+  directoriesScanned: number;
+}
+export interface RuleContent {
+  prompt: string;
+}
+export type PreviewTarget = { origin?: 'left' | 'right' } & (
+  | {
+      kind: 'change';
+      repoId: string;
+      pathKey: string;
+      oldPathKey?: string;
+      group: 'index' | 'worktree' | 'untracked';
+      title: string;
+      position: 'drawer';
+    }
+  | { kind: 'working'; workspaceId: string; pathKey: string; title: string; position: 'drawer' }
+  | { kind: 'commit'; repoId: string; commitOid: string; pathKey: string; title: string; position: 'drawer' }
+  | {
+      kind: 'snapshot';
+      snapshotId: string;
+      pathKey: string;
+      line?: number;
+      endLine?: number;
+      jumpNonce?: number;
+      title: string;
+      position: 'drawer';
+    }
+  | {
+      kind: 'reportFile';
+      reportId: string;
+      repoId: string;
+      path: string;
+      line?: number;
+      endLine?: number;
+      anchors?: string[];
+      jumpNonce?: number;
+      title: string;
+      position: 'drawer';
+    }
+  | { kind: 'report'; reportId: string; title: string; position: 'drawer' }
+);

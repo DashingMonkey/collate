@@ -1,0 +1,122 @@
+{
+  "appTitle": "Collate · Code Review",
+  "actions": {
+    "close": "Close",
+    "cancel": "Cancel",
+    "save": "Save",
+    "delete": "Delete",
+    "remove": "Remove",
+    "add": "Add",
+    "edit": "Edit",
+    "copy": "Copy",
+    "done": "Done",
+    "retry": "Retry",
+    "back": "Back",
+    "clear": "Clear",
+    "undo": "Undo",
+    "loading": "Loading…",
+    "processing": "Processing…",
+    "default": "Default"
+  },
+  "theme": {
+    "dark": "Dark · Obsidian",
+    "light": "Light · Alabaster",
+    "shortDark": "Dark",
+    "shortLight": "Light",
+    "switchLabel": "Toggle color theme"
+  },
+  "accent": {
+    "copper": {
+      "name": "Warm Copper",
+      "description": "Default · Crafted workbench"
+    },
+    "cyan": {
+      "name": "Glacier Cyan",
+      "description": "Crisp and luminous"
+    },
+    "cobalt": {
+      "name": "Optical Cobalt",
+      "description": "Deep and steady"
+    }
+  },
+  "locale": {
+    "system": "System",
+    "zh-CN": "简体中文",
+    "en": "English"
+  },
+  "aiLanguage": {
+    "ui": "Follow UI Language",
+    "zh-CN": "简体中文",
+    "en": "English"
+  },
+  "presets": {
+    "deepseek": "DeepSeek",
+    "glm": "Zhipu GLM",
+    "openai": "OpenAI",
+    "openrouter": "OpenRouter",
+    "dashscope": "Alibaba Cloud Bailian",
+    "volcengine": "Volcengine Ark",
+    "siliconflow": "SiliconFlow",
+    "ollama": "Ollama (Local)",
+    "lmstudio": "LM Studio (Local)",
+    "compatible": "Custom OpenAI-Compatible"
+  },
+  "counts": {
+    "files_one": "{{count}} file",
+    "files_other": "{{count}} files",
+    "repos_one": "{{count}} repo",
+    "repos_other": "{{count}} repos",
+    "reports_one": "{{count}} report",
+    "reports_other": "{{count}} reports",
+    "toolCalls_one": "{{count}} call",
+    "toolCalls_other": "{{count}} calls",
+    "toolCallsFull_one": "{{count}} tool call",
+    "toolCallsFull_other": "{{count}} tool calls",
+    "items_one": "{{count}} item",
+    "items_other": "{{count}} items",
+    "dirs_one": "{{count}} dir",
+    "dirs_other": "{{count}} dirs",
+    "findings_one": "{{count}} finding",
+    "findings_other": "{{count}} findings",
+    "conflicts_one": "{{count}} conflict",
+    "conflicts_other": "{{count}} conflicts",
+    "moreFiles_one": "+{{count}} file",
+    "moreFiles_other": "+{{count}} files",
+    "models_one": "{{count}} model",
+    "models_other": "{{count}} models",
+    "changes_one": "{{count}} change",
+    "changes_other": "{{count}} changes"
+  },
+  "usage": {
+    "liveTotal": "Cumulative Usage",
+    "reviewTotal": "Review Usage",
+    "liveAria": "Cumulative usage {{total}} tokens",
+    "reviewAria": "Review usage {{total}} tokens",
+    "input": "Input",
+    "cachedHit": "Cache Hit",
+    "output": "Output",
+    "reasoning": "↳ Reasoning",
+    "noSplit": "Provider did not return input/output token breakdown",
+    "toolCalls": "Tool Calls",
+    "model": "Model",
+    "liveNote": "Updated live after each completed round",
+    "summaryInput": "Input {{input}}",
+    "summaryInputCached": "Input {{input}} ({{cached}} cached)",
+    "summaryOutput": "Output {{output}}",
+    "summaryOutputReasoning": "Output {{output}} ({{reasoning}} reasoning)",
+    "summaryTotal": "Total {{total}} tokens",
+    "consumedPrefix": "Used",
+    "consumedBeforeAbort": "Used {{total}} tokens before abort",
+    "consumedBeforeAbortSplit": " (Input {{input}} / Output {{output}})"
+  },
+  "fatal": {
+    "title": "Workbench temporarily unavailable",
+    "hint": "Saved reports and drafts remain on disk; background tasks are not cancelled by a UI error.",
+    "reload": "Reload UI"
+  },
+  "toast": {
+    "regionLabel": "Notifications",
+    "close": "Dismiss notification",
+    "repeated": "Repeated {{count}} times"
+  }
+}

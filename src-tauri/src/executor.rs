@@ -1,0 +1,4184 @@
+use crate::{
+    core_bridge::CoreHandle,
+    credentials::{ProfileCredentialService, ResolveKeyOverride, normalize_api_key},
+    i18n::{Locale, ai_t, collate_error, current_ai_locale, desktop_t, desktop_t_params},
+    orchestrator::{
+        ReviewOrchestrationState, SubagentCoordinator, SubagentCoordinatorOptions,
+        ToolExecutionOutcome, now_ms,
+    },
+    prompts::{
+        ReviewMode, RuleInferSample, build_context_tools, build_readonly_tools,
+        build_subagent_tool, commit_message_messages, diagram_repair_messages, forbidden_tool_hint,
+        review_system_prompt, review_user_task_label, rule_infer_messages, tool_arg_error_hint,
+    },
+    provider::{
+        ChatMessage, CompleteOptions, ProfileConfig, RemoteModelInfo, ToolCall, ToolDefinition,
+        ToolDefinitionFunction, complete, compute_effective_tool_budget,
+        contains_leaked_tool_markup, fetch_models, is_excluded,
+    },
+    rules::{
+        clean_code_fence, clean_streaming_code_fence, default_review_template,
+        extract_message_rule_prompt, is_builtin_default_review_template,
+    },
+    skills::SkillStore,
+};
+use collate_core::{
+    error::AppError,
+    model::{Content, Snapshot},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use similar::TextDiff;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Notify, OnceCell};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const DEFAULT_EXCLUSIONS: &[&str] = &[".env*", "*.pem", "*.key", "id_rsa", "id_ed25519"];
+const MAX_CONSECUTIVE_INVALID_TOOL_ROUNDS: usize = 3;
+pub const MAX_LEAD_SOFT_ROUNDS: usize = 200;
+const MESSAGE_STREAM_THROTTLE_MS: u64 = 40;
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let bytes = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn add_usage(total: &Map<String, Value>, next: &Map<String, Value>) -> Map<String, Value> {
+    let mut result = total.clone();
+    for (key, value) in next {
+        if let Some(n) = value.as_f64()
+            && n.is_finite()
+        {
+            let prev = result.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let sum = prev + n;
+            if sum.fract() == 0.0 && sum >= 0.0 && sum <= u64::MAX as f64 {
+                result.insert(key.clone(), json!(sum as u64));
+            } else {
+                result.insert(key.clone(), json!(sum));
+            }
+        } else if let Some(obj) = value.as_object() {
+            let prev_obj = result
+                .get(key)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            result.insert(key.clone(), Value::Object(add_usage(&prev_obj, obj)));
+        }
+    }
+    result
+}
+
+pub fn unified_patch(
+    path: &str,
+    old_path: Option<&str>,
+    change: &str,
+    before: &Content,
+    after: &Content,
+) -> String {
+    let effective_old = old_path.unwrap_or(path);
+    let old_name = if before.kind == "absent" {
+        "/dev/null".to_string()
+    } else {
+        format!("a/{effective_old}")
+    };
+    let new_name = if after.kind == "absent" {
+        "/dev/null".to_string()
+    } else {
+        format!("b/{path}")
+    };
+    let mut lines = vec![format!("diff --git a/{effective_old} b/{path}")];
+    if let Some(op) = old_path
+        && op != path
+    {
+        let verb = if change == "copied" { "copy" } else { "rename" };
+        lines.push(format!("{verb} from {op}"));
+        lines.push(format!("{verb} to {path}"));
+    }
+    if before.kind == "absent" {
+        lines.push(format!("new file mode {}", after.mode));
+    } else if after.kind == "absent" {
+        lines.push(format!("deleted file mode {}", before.mode));
+    } else if before.mode != after.mode {
+        lines.push(format!("old mode {}", before.mode));
+        lines.push(format!("new mode {}", after.mode));
+    }
+
+    let before_text = before.text.as_deref().unwrap_or("");
+    let after_text = after.text.as_deref().unwrap_or("");
+    let diff = TextDiff::from_lines(before_text, after_text);
+    let mut udiff = diff.unified_diff();
+    udiff.context_radius(3).header(&old_name, &new_name);
+    let rendered = udiff.to_string();
+    if !rendered.is_empty() {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out.push_str(&rendered);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSnapshot {
+    pub task_id: String,
+    pub workspace_id: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<AppError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestration: Option<ReviewOrchestrationState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageStreamEvent {
+    pub request_id: String,
+    pub repo_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    pub phase: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileRecord {
+    id: String,
+    name: String,
+    config: ProfileConfig,
+    version: u32,
+    #[serde(default)]
+    has_key: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodebaseManifestRepo {
+    repo_id: String,
+    name: String,
+    source: String,
+    head_oid: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    total_files: usize,
+    excluded_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CoverageItem {
+    snapshot_id: String,
+    path_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OmittedItem {
+    snapshot_id: String,
+    path_key: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Coverage {
+    complete: bool,
+    provided: Vec<CoverageItem>,
+    omitted: Vec<OmittedItem>,
+    limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ReadFileRecord {
+    repo_id: String,
+    repo_name: String,
+    path: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedToolResult {
+    status: String,
+    content: Value,
+    file_path: Option<String>,
+}
+
+fn is_valid_uuid(s: &str) -> bool {
+    Uuid::parse_str(s).is_ok()
+}
+
+fn normalize_optional_string(val: Option<&Value>) -> Result<Option<String>, String> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err("must be a string".to_string()),
+    }
+}
+
+fn normalize_optional_source(val: Option<&Value>) -> Result<Option<String>, String> {
+    let opt = normalize_optional_string(val)?;
+    match opt {
+        None => Ok(None),
+        Some(s) => {
+            let lower = s.to_ascii_lowercase();
+            if matches!(lower.as_str(), "index" | "working" | "head") {
+                Ok(Some(lower))
+            } else {
+                Err("source must be \"index\", \"working\", or \"head\"".to_string())
+            }
+        }
+    }
+}
+
+fn normalize_optional_prefix(val: Option<&Value>) -> Result<Option<String>, String> {
+    let opt = normalize_optional_string(val)?;
+    let Some(s) = opt else {
+        return Ok(None);
+    };
+    let replaced = s.replace('\\', "/");
+    let stripped = replaced.trim_start_matches("./").trim_matches('/');
+    if stripped.is_empty() || stripped == "." {
+        return Ok(None);
+    }
+    if stripped.chars().count() > 500 {
+        return Err("prefix exceeds 500 chars".to_string());
+    }
+    Ok(Some(stripped.to_string()))
+}
+
+fn normalize_optional_int(
+    val: Option<&Value>,
+    field: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, String> {
+    let num = match val {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| format!("{field} must be a non-negative integer"))?,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if !trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!("{field} must be an integer"));
+            }
+            trimmed
+                .parse::<u64>()
+                .map_err(|_| format!("{field} integer overflow"))?
+        }
+        Some(_) => return Err(format!("{field} must be an integer")),
+    };
+    if num < min || num > max {
+        return Err(format!("{field} must be between {min} and {max}"));
+    }
+    Ok(Some(num))
+}
+
+fn parse_tool_args_object(raw: &str) -> Result<Map<String, Value>, String> {
+    let parsed: Value =
+        serde_json::from_str(raw).map_err(|_| "arguments must be valid JSON".to_string())?;
+    parsed
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())
+}
+
+fn parse_diff_tool_args(raw: &str) -> Result<(String, String), String> {
+    let obj = parse_tool_args_object(raw)?;
+    let snapshot_id = normalize_optional_string(obj.get("snapshotId"))?
+        .filter(|s| is_valid_uuid(s))
+        .ok_or_else(|| "snapshotId: must be a valid UUID".to_string())?;
+    let path_key = normalize_optional_string(obj.get("pathKey"))?
+        .filter(|s| is_valid_uuid(s))
+        .ok_or_else(|| "pathKey: must be a valid UUID".to_string())?;
+    Ok((snapshot_id, path_key))
+}
+
+enum ParsedContextTool {
+    ListFiles {
+        repo_id: String,
+        source: Option<String>,
+        offset: Option<u64>,
+        prefix: Option<String>,
+    },
+    ReadFile {
+        repo_id: String,
+        source: Option<String>,
+        path_key: String,
+        start_line: Option<u64>,
+        end_line: Option<u64>,
+    },
+    SearchCode {
+        repo_id: String,
+        source: Option<String>,
+        query: String,
+        prefix: Option<String>,
+    },
+}
+
+impl ParsedContextTool {
+    fn tool_name(&self) -> &'static str {
+        match self {
+            Self::ListFiles { .. } => "list_files",
+            Self::ReadFile { .. } => "read_file",
+            Self::SearchCode { .. } => "search_code",
+        }
+    }
+
+    fn core_method(&self) -> &'static str {
+        match self {
+            Self::ListFiles { .. } => "context.list",
+            Self::ReadFile { .. } => "context.read",
+            Self::SearchCode { .. } => "context.search",
+        }
+    }
+
+    fn repo_id(&self) -> &str {
+        match self {
+            Self::ListFiles { repo_id, .. }
+            | Self::ReadFile { repo_id, .. }
+            | Self::SearchCode { repo_id, .. } => repo_id,
+        }
+    }
+
+    fn requested_source(&self) -> Option<&str> {
+        match self {
+            Self::ListFiles { source, .. }
+            | Self::ReadFile { source, .. }
+            | Self::SearchCode { source, .. } => source.as_deref(),
+        }
+    }
+}
+
+fn parse_context_tool_args(
+    tool: &str,
+    raw: &str,
+    mode: ReviewMode,
+) -> Result<ParsedContextTool, String> {
+    let obj = parse_tool_args_object(raw)?;
+    let repo_id = normalize_optional_string(obj.get("repoId"))?
+        .filter(|s| is_valid_uuid(s))
+        .ok_or_else(|| "repoId: must be a valid UUID".to_string())?;
+    let source = normalize_optional_source(obj.get("source"))?;
+    if mode == ReviewMode::Staged && source.as_deref() == Some("head") {
+        return Err("source must be \"index\" or \"working\" in staged review".to_string());
+    }
+    match tool {
+        "list_files" => {
+            let offset = normalize_optional_int(obj.get("offset"), "offset", 0, 1_000_000)?;
+            let prefix = normalize_optional_prefix(obj.get("prefix"))?;
+            Ok(ParsedContextTool::ListFiles {
+                repo_id,
+                source,
+                offset,
+                prefix,
+            })
+        }
+        "read_file" => {
+            let path_key = normalize_optional_string(obj.get("pathKey"))?
+                .filter(|s| is_valid_uuid(s))
+                .ok_or_else(|| "pathKey: must be a valid UUID".to_string())?;
+            let start_line =
+                normalize_optional_int(obj.get("startLine"), "startLine", 1, 10_000_000)?;
+            let end_line = normalize_optional_int(obj.get("endLine"), "endLine", 1, 10_000_000)?;
+            if let (Some(s), Some(e)) = (start_line, end_line)
+                && e < s
+            {
+                return Err("endLine must be >= startLine".to_string());
+            }
+            Ok(ParsedContextTool::ReadFile {
+                repo_id,
+                source,
+                path_key,
+                start_line,
+                end_line,
+            })
+        }
+        _ => {
+            let query = obj
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|s| {
+                    let len = s.chars().count();
+                    (2..=200).contains(&len)
+                })
+                .ok_or_else(|| "query: must be a string between 2 and 200 chars".to_string())?
+                .to_string();
+            let prefix = normalize_optional_prefix(obj.get("prefix"))?;
+            Ok(ParsedContextTool::SearchCode {
+                repo_id,
+                source,
+                query,
+                prefix,
+            })
+        }
+    }
+}
+
+fn resolve_context_source(
+    mode: ReviewMode,
+    repo_id: &str,
+    requested: Option<&str>,
+    repo_sources: &HashMap<String, String>,
+) -> String {
+    match mode {
+        ReviewMode::Codebase => requested
+            .map(String::from)
+            .or_else(|| repo_sources.get(repo_id).cloned())
+            .unwrap_or_else(|| "working".to_string()),
+        ReviewMode::Commit => match requested {
+            Some("head") | None => "index".to_string(),
+            Some(other) => other.to_string(),
+        },
+        ReviewMode::Staged => requested.unwrap_or("index").to_string(),
+    }
+}
+
+fn mark_read_diff_seen(
+    seen: &Arc<Mutex<HashSet<String>>>,
+    snapshot_id: &str,
+    path_key: &str,
+) -> bool {
+    let sig = format!("read_diff:{snapshot_id}:{path_key}");
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    !guard.insert(sig)
+}
+
+struct RunningReview {
+    task: Arc<Mutex<TaskSnapshot>>,
+    cancel: CancellationToken,
+    done_flag: Arc<AtomicBool>,
+    done_notify: Arc<Notify>,
+    review_id: Arc<Mutex<Option<String>>>,
+}
+
+impl RunningReview {
+    async fn wait_done(&self) {
+        while !self.done_flag.load(Ordering::SeqCst) {
+            let notified = self.done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.done_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct ReviewRuntime {
+    core: CoreHandle,
+    snapshots: Vec<Snapshot>,
+    profile: ProfileRecord,
+    review_id: String,
+    review_mode: ReviewMode,
+    ai_locale: Locale,
+    repo_names: HashMap<String, String>,
+    repo_sources: HashMap<String, String>,
+    calls: Arc<AtomicUsize>,
+    fetched_diffs: Mutex<HashSet<String>>,
+    read_files: Mutex<HashMap<String, ReadFileRecord>>,
+    limitations: Mutex<Vec<String>>,
+    diff_cache: Mutex<HashMap<String, Arc<OnceCell<CachedToolResult>>>>,
+    context_cache: Mutex<HashMap<String, Arc<OnceCell<CachedToolResult>>>>,
+}
+
+impl ReviewRuntime {
+    async fn execute_readonly_tool_call(
+        &self,
+        tool_call: ToolCall,
+        agent_seen_calls: Arc<Mutex<HashSet<String>>>,
+        on_progress_detail: Arc<dyn Fn(String) + Send + Sync>,
+        allow_subagent: bool,
+    ) -> ToolExecutionOutcome {
+        let tool_name = tool_call.function.name.as_str();
+        let is_codebase = self.review_mode == ReviewMode::Codebase;
+        let is_commit = self.review_mode == ReviewMode::Commit;
+
+        if tool_name == "read_diff" {
+            if is_codebase {
+                return ToolExecutionOutcome {
+                    valid: false,
+                    duplicate: false,
+                    protocol_error: Some(collate_error(
+                        "FORBIDDEN_TOOL",
+                        "executor.codebaseNoDiffTool",
+                        &[],
+                    )),
+                    content: json!({
+                        "error": {
+                            "code": "FORBIDDEN_TOOL",
+                            "message": ai_t("errors", "executor.codebaseNoDiffTool", &[], self.ai_locale),
+                        }
+                    })
+                    .to_string(),
+                    kind: Some("read".to_string()),
+                    title: Some("read_diff".to_string()),
+                    file_path: None,
+                    status: Some("failed".to_string()),
+                };
+            }
+            let (snapshot_id, path_key) = match parse_diff_tool_args(&tool_call.function.arguments)
+            {
+                Ok(pair) => pair,
+                Err(detail) => {
+                    return ToolExecutionOutcome {
+                        valid: false,
+                        duplicate: false,
+                        protocol_error: Some(collate_error(
+                            "PROVIDER_PROTOCOL_ERROR",
+                            "executor.invalidReadDiffArgs",
+                            &[],
+                        )),
+                        content: json!({
+                            "error": {
+                                "code": "INVALID_ARGUMENT",
+                                "message": tool_arg_error_hint("read_diff", self.review_mode, &detail, self.ai_locale),
+                            }
+                        })
+                        .to_string(),
+                        kind: Some("read".to_string()),
+                        title: Some("read_diff".to_string()),
+                        file_path: None,
+                        status: Some("failed".to_string()),
+                    };
+                }
+            };
+            let snap = self.snapshots.iter().find(|s| s.id == snapshot_id);
+            let file = snap.and_then(|s| s.files.iter().find(|f| f.path_key == path_key));
+            let (Some(snap), Some(file)) = (snap, file) else {
+                return ToolExecutionOutcome {
+                    valid: true,
+                    duplicate: false,
+                    protocol_error: None,
+                    content: json!({
+                        "error": {
+                            "code": "FORBIDDEN_PATH",
+                            "message": ai_t("errors", "executor.fileNotInReviewSnapshot", &[], self.ai_locale),
+                        }
+                    })
+                    .to_string(),
+                    kind: Some("read".to_string()),
+                    title: Some("read_diff".to_string()),
+                    file_path: None,
+                    status: Some("failed".to_string()),
+                };
+            };
+            if is_excluded(&file.display_path, &self.profile.config.exclusions)
+                || file
+                    .old_display_path
+                    .as_deref()
+                    .is_some_and(|op| is_excluded(op, &self.profile.config.exclusions))
+            {
+                return ToolExecutionOutcome {
+                    valid: true,
+                    duplicate: false,
+                    protocol_error: None,
+                    content: json!({
+                        "error": {
+                            "code": "EXCLUDED_CONTENT",
+                            "message": ai_t("errors", "executor.fileExcluded", &[], self.ai_locale),
+                        }
+                    })
+                    .to_string(),
+                    kind: Some("read".to_string()),
+                    title: Some(format!("read_diff {}", file.display_path)),
+                    file_path: None,
+                    status: Some("failed".to_string()),
+                };
+            }
+            if file.before.binary
+                || file.after.binary
+                || file.before.kind == "gitlink"
+                || file.after.kind == "gitlink"
+            {
+                return ToolExecutionOutcome {
+                    valid: true,
+                    duplicate: false,
+                    protocol_error: None,
+                    content: json!({
+                        "error": {
+                            "code": "UNSUPPORTED_CAPABILITY",
+                            "message": ai_t("errors", "executor.nonTextNoDiff", &[], self.ai_locale),
+                        }
+                    })
+                    .to_string(),
+                    kind: Some("read".to_string()),
+                    title: Some(format!("read_diff {}", file.display_path)),
+                    file_path: None,
+                    status: Some("failed".to_string()),
+                };
+            }
+            let diff_key = format!("{}:{}", snap.id, file.path_key);
+            if mark_read_diff_seen(&agent_seen_calls, &snap.id, &file.path_key) {
+                return ToolExecutionOutcome {
+                    valid: true,
+                    duplicate: true,
+                    protocol_error: None,
+                    content: json!({
+                        "notice": ai_t("desktop", "reportAudit.duplicateToolCallNotice", &[], self.ai_locale),
+                    })
+                    .to_string(),
+                    kind: Some("read".to_string()),
+                    title: Some(format!("read_diff {}", file.display_path)),
+                    file_path: None,
+                    status: Some("completed".to_string()),
+                };
+            }
+            let count_s = self.calls.load(Ordering::SeqCst).to_string();
+            (on_progress_detail)(desktop_t_params(
+                "executor.readingDiff",
+                &[("path", &file.display_path), ("count", &count_s)],
+            ));
+
+            let cell = {
+                let mut guard = self.diff_cache.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(
+                    guard
+                        .entry(diff_key.clone())
+                        .or_insert_with(|| Arc::new(OnceCell::new())),
+                )
+            };
+            let resolved = cell
+                .get_or_init(|| async {
+                    match self
+                        .core
+                        .call(
+                            "snapshot.diff",
+                            json!({ "snapshotId": snap.id, "pathKey": file.path_key }),
+                        )
+                        .await
+                    {
+                        Ok(val) => {
+                            let before: Content = val
+                                .get("before")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_else(Content::absent);
+                            let after: Content = val
+                                .get("after")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_else(Content::absent);
+                            self.fetched_diffs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(diff_key.clone());
+                            let patch = unified_patch(
+                                &file.display_path,
+                                file.old_display_path.as_deref(),
+                                &file.change,
+                                &before,
+                                &after,
+                            );
+                            CachedToolResult {
+                                status: "completed".to_string(),
+                                file_path: Some(file.display_path.clone()),
+                                content: json!({
+                                    "snapshotId": snap.id,
+                                    "repoId": snap.repo_id,
+                                    "path": file.display_path,
+                                    "oldPath": file.old_display_path,
+                                    "change": file.change,
+                                    "truncated": before.truncated || after.truncated,
+                                    "patch": patch,
+                                }),
+                            }
+                        }
+                        Err(e) => {
+                            self.limitations
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .push(ai_t(
+                                    "desktop",
+                                    "reportAudit.limitationDiffReadFailed",
+                                    &[("path", &file.display_path), ("code", &e.code)],
+                                    self.ai_locale,
+                                ));
+                            CachedToolResult {
+                                status: "failed".to_string(),
+                                file_path: None,
+                                content: json!({ "error": { "code": e.code, "message": e.message } }),
+                            }
+                        }
+                    }
+                })
+                .await;
+
+            return ToolExecutionOutcome {
+                valid: true,
+                duplicate: false,
+                protocol_error: None,
+                content: resolved.content.to_string(),
+                kind: Some("read".to_string()),
+                title: Some(format!("read_diff {}", file.display_path)),
+                file_path: resolved.file_path.clone(),
+                status: Some(resolved.status.clone()),
+            };
+        }
+
+        if !matches!(tool_name, "list_files" | "read_file" | "search_code") {
+            return ToolExecutionOutcome {
+                valid: false,
+                duplicate: false,
+                protocol_error: Some(collate_error(
+                    "FORBIDDEN_TOOL",
+                    "executor.forbiddenTool",
+                    &[],
+                )),
+                content: json!({
+                    "error": {
+                        "code": "FORBIDDEN_TOOL",
+                        "message": forbidden_tool_hint(tool_name, self.review_mode, self.ai_locale, allow_subagent),
+                    }
+                })
+                .to_string(),
+                kind: Some("search".to_string()),
+                title: Some(tool_name.to_string()),
+                file_path: None,
+                status: Some("failed".to_string()),
+            };
+        }
+
+        let ctx_call = match parse_context_tool_args(
+            tool_name,
+            &tool_call.function.arguments,
+            self.review_mode,
+        ) {
+            Ok(v) => v,
+            Err(detail) => {
+                return ToolExecutionOutcome {
+                    valid: false,
+                    duplicate: false,
+                    protocol_error: Some(collate_error(
+                        "PROVIDER_PROTOCOL_ERROR",
+                        "executor.invalidContextToolArgs",
+                        &[],
+                    )),
+                    content: json!({
+                        "error": {
+                            "code": "INVALID_ARGUMENT",
+                            "message": tool_arg_error_hint(tool_name, self.review_mode, &detail, self.ai_locale),
+                        }
+                    })
+                    .to_string(),
+                    kind: Some(if tool_name == "read_file" {
+                        "read".to_string()
+                    } else {
+                        "search".to_string()
+                    }),
+                    title: Some(tool_name.to_string()),
+                    file_path: None,
+                    status: Some("failed".to_string()),
+                };
+            }
+        };
+
+        let resolved_source = resolve_context_source(
+            self.review_mode,
+            ctx_call.repo_id(),
+            ctx_call.requested_source(),
+            &self.repo_sources,
+        );
+
+        let core_payload = match &ctx_call {
+            ParsedContextTool::ListFiles {
+                repo_id,
+                offset,
+                prefix,
+                ..
+            } => {
+                let mut m = Map::new();
+                m.insert("repoId".to_string(), json!(repo_id));
+                m.insert("source".to_string(), json!(resolved_source));
+                if let Some(o) = offset {
+                    m.insert("offset".to_string(), json!(o));
+                }
+                if let Some(p) = prefix {
+                    m.insert("prefix".to_string(), json!(p));
+                }
+                Value::Object(m)
+            }
+            ParsedContextTool::ReadFile {
+                repo_id,
+                path_key,
+                start_line,
+                end_line,
+                ..
+            } => {
+                let mut m = Map::new();
+                m.insert("repoId".to_string(), json!(repo_id));
+                m.insert("source".to_string(), json!(resolved_source));
+                m.insert("pathKey".to_string(), json!(path_key));
+                if let Some(s) = start_line {
+                    m.insert("startLine".to_string(), json!(s));
+                }
+                if let Some(e) = end_line {
+                    m.insert("endLine".to_string(), json!(e));
+                }
+                Value::Object(m)
+            }
+            ParsedContextTool::SearchCode {
+                repo_id,
+                query,
+                prefix,
+                ..
+            } => {
+                let mut m = Map::new();
+                m.insert("repoId".to_string(), json!(repo_id));
+                m.insert("source".to_string(), json!(resolved_source));
+                m.insert("query".to_string(), json!(query));
+                if let Some(p) = prefix {
+                    m.insert("prefix".to_string(), json!(p));
+                }
+                Value::Object(m)
+            }
+        };
+
+        let payload_str = core_payload.to_string();
+        let call_sig = format!("{}:{payload_str}", ctx_call.tool_name());
+        {
+            let mut guard = agent_seen_calls.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.insert(call_sig) {
+                return ToolExecutionOutcome {
+                    valid: true,
+                    duplicate: true,
+                    protocol_error: None,
+                    content: json!({
+                        "notice": ai_t("desktop", "reportAudit.duplicateToolCallNotice", &[], self.ai_locale),
+                    })
+                    .to_string(),
+                    kind: Some(if ctx_call.tool_name() == "read_file" {
+                        "read".to_string()
+                    } else {
+                        "search".to_string()
+                    }),
+                    title: Some(ctx_call.tool_name().to_string()),
+                    file_path: None,
+                    status: Some("completed".to_string()),
+                };
+            }
+        }
+
+        let count_s = self.calls.load(Ordering::SeqCst).to_string();
+        (on_progress_detail)(desktop_t_params(
+            if is_codebase {
+                "executor.exploringStep"
+            } else {
+                "executor.readingContextStep"
+            },
+            &[("count", &count_s)],
+        ));
+
+        let cache_key = format!("{}:{payload_str}", ctx_call.core_method());
+        let cell = {
+            let mut guard = self.context_cache.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                guard
+                    .entry(cache_key)
+                    .or_insert_with(|| Arc::new(OnceCell::new())),
+            )
+        };
+        let core_method = ctx_call.core_method();
+        let repo_id_owned = ctx_call.repo_id().to_string();
+        let resolved = cell
+            .get_or_init(|| async {
+                let mut req = core_payload.clone();
+                if let Some(obj) = req.as_object_mut() {
+                    obj.insert("reviewId".to_string(), json!(self.review_id));
+                }
+                match self.core.call(core_method, req).await {
+                    Ok(result) => {
+                        let mut file_path = None;
+                        if core_method == "context.read"
+                            && let Some(fp) = result.get("path").and_then(Value::as_str)
+                            && result.get("kind").and_then(Value::as_str) != Some("absent")
+                        {
+                            file_path = Some(fp.to_string());
+                            let repo_name = self
+                                .repo_names
+                                .get(&repo_id_owned)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.read_files
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(
+                                    format!("{repo_id_owned}:{fp}"),
+                                    ReadFileRecord {
+                                        repo_id: repo_id_owned.clone(),
+                                        repo_name,
+                                        path: fp.to_string(),
+                                    },
+                                );
+                        }
+                        CachedToolResult {
+                            status: "completed".to_string(),
+                            content: result,
+                            file_path,
+                        }
+                    }
+                    Err(e) => {
+                        self.limitations
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .push(ai_t(
+                                "desktop",
+                                "reportAudit.limitationContextReadFailed",
+                                &[("code", &e.code)],
+                                self.ai_locale,
+                            ));
+                        let msg = if e.code == "FORBIDDEN_PATH" {
+                            ai_t("errors", "executor.pathOutOfTaskScope", &[], self.ai_locale)
+                        } else {
+                            e.message.clone()
+                        };
+                        CachedToolResult {
+                            status: "failed".to_string(),
+                            content: json!({ "error": { "code": e.code, "message": msg } }),
+                            file_path: None,
+                        }
+                    }
+                }
+            })
+            .await;
+
+        let source_tag = if is_codebase {
+            if resolved_source == "working" {
+                "codebase-working-tree"
+            } else {
+                "codebase-head-tree"
+            }
+        } else if resolved_source == "working" {
+            "frozen-working; not part of staged changes"
+        } else if is_commit {
+            "fixed-commit-tree"
+        } else {
+            "fixed-index-context"
+        };
+
+        let title = match &ctx_call {
+            ParsedContextTool::SearchCode { query, .. } => {
+                let short: String = query.chars().take(32).collect();
+                format!("search_code \"{short}\"")
+            }
+            ParsedContextTool::ListFiles { prefix, .. } => match prefix {
+                Some(p) => format!("list_files {p}"),
+                None => "list_files".to_string(),
+            },
+            ParsedContextTool::ReadFile { .. } => match &resolved.file_path {
+                Some(fp) => format!("read_file {fp}"),
+                None => "read_file".to_string(),
+            },
+        };
+
+        ToolExecutionOutcome {
+            valid: true,
+            duplicate: false,
+            protocol_error: None,
+            content: json!({ "source": source_tag, "result": resolved.content }).to_string(),
+            kind: Some(if ctx_call.tool_name() == "read_file" {
+                "read".to_string()
+            } else {
+                "search".to_string()
+            }),
+            title: Some(title),
+            file_path: resolved.file_path.clone(),
+            status: Some(resolved.status.clone()),
+        }
+    }
+}
+
+pub type ReviewEmitFn = Arc<dyn Fn(Value) + Send + Sync>;
+pub type MessageStreamEmitFn = Arc<dyn Fn(MessageStreamEvent) + Send + Sync>;
+
+struct AuxiliaryTask {
+    workspace_id: Option<String>,
+    cancel: CancellationToken,
+    done_flag: Arc<AtomicBool>,
+    done_notify: Arc<Notify>,
+}
+
+impl AuxiliaryTask {
+    async fn wait_done(&self) {
+        while !self.done_flag.load(Ordering::SeqCst) {
+            let notified = self.done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.done_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// 原生 Rust LLM 流式执行器：管理审查任务、提交消息流式生成、规则归纳、图表修复与连通性测试。
+pub struct Executor {
+    core: CoreHandle,
+    credentials: Arc<ProfileCredentialService>,
+    skills: Arc<SkillStore>,
+    emit_review: ReviewEmitFn,
+    emit_message_stream: MessageStreamEmitFn,
+    running: Arc<Mutex<HashMap<String, Arc<RunningReview>>>>,
+    auxiliary: Arc<Mutex<HashMap<String, Arc<AuxiliaryTask>>>>,
+    message_tasks: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    early_cancelled_messages: Arc<Mutex<HashMap<String, Instant>>>,
+    cancelling_all: Arc<AtomicBool>,
+}
+
+impl Executor {
+    pub fn new(
+        core: CoreHandle,
+        credentials: Arc<ProfileCredentialService>,
+        skills: Arc<SkillStore>,
+        emit_review: ReviewEmitFn,
+        emit_message_stream: MessageStreamEmitFn,
+    ) -> Self {
+        Self {
+            core,
+            credentials,
+            skills,
+            emit_review,
+            emit_message_stream,
+            running: Arc::new(Mutex::new(HashMap::new())),
+            auxiliary: Arc::new(Mutex::new(HashMap::new())),
+            message_tasks: Arc::new(Mutex::new(HashMap::new())),
+            early_cancelled_messages: Arc::new(Mutex::new(HashMap::new())),
+            cancelling_all: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn has_active_tasks(&self) -> bool {
+        let has_running = !self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let has_aux = !self
+            .auxiliary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        has_running || has_aux
+    }
+
+    pub fn has_active_tasks_for_workspace(&self, workspace_id: &str) -> bool {
+        let has_running = {
+            let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().any(|r| {
+                r.task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .workspace_id
+                    == workspace_id
+            })
+        };
+        if has_running {
+            return true;
+        }
+        let guard = self.auxiliary.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .any(|aux| aux.workspace_id.as_deref() == Some(workspace_id))
+    }
+
+    async fn resolve_exclusions(&self, profile: &ProfileRecord) -> Vec<String> {
+        if let Ok(saved) = self
+            .core
+            .call("settings.get", json!({ "key": "exclusions" }))
+            .await
+            && let Some(arr) = saved.as_array()
+            && arr.iter().all(Value::is_string)
+        {
+            return arr
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+        }
+        if !profile.config.exclusions.is_empty() {
+            return profile.config.exclusions.clone();
+        }
+        DEFAULT_EXCLUSIONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    async fn load_profile(
+        &self,
+        id: &str,
+        model_override: Option<&str>,
+    ) -> Result<ProfileRecord, AppError> {
+        let profiles_val = self.core.call("profiles.list", json!({})).await?;
+        let profiles: Vec<ProfileRecord> = serde_json::from_value(profiles_val).map_err(|e| {
+            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+        })?;
+        let mut profile = profiles.into_iter().find(|p| p.id == id).ok_or_else(|| {
+            collate_error("EXECUTOR_NOT_CONFIGURED", "profiles.notConfigured", &[])
+        })?;
+        if profile.config.max_input_bytes == 0 {
+            return Err(collate_error(
+                "POLICY_REQUIRED",
+                "profiles.policyRequired",
+                &[],
+            ));
+        }
+        profile.config.exclusions = self.resolve_exclusions(&profile).await;
+        if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+            profile.config.model = m.to_string();
+        }
+        Ok(profile)
+    }
+
+    fn new_auxiliary_token(
+        &self,
+        workspace_id: Option<String>,
+    ) -> Result<(String, CancellationToken), AppError> {
+        if self.cancelling_all.load(Ordering::SeqCst) {
+            return Err(collate_error("CANCELLED", "executor.closingCancelled", &[]));
+        }
+        let id = Uuid::new_v4().to_string();
+        let token = CancellationToken::new();
+        let aux = Arc::new(AuxiliaryTask {
+            workspace_id: workspace_id.filter(|s| !s.is_empty()),
+            cancel: token.clone(),
+            done_flag: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(Notify::new()),
+        });
+        self.auxiliary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), aux);
+        Ok((id, token))
+    }
+
+    fn remove_auxiliary_token(&self, id: &str) {
+        let removed = self
+            .auxiliary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        if let Some(aux) = removed {
+            aux.done_flag.store(true, Ordering::SeqCst);
+            aux.done_notify.notify_waiters();
+        }
+    }
+
+    pub fn cancel_message(&self, request_id: &str) -> bool {
+        let token = self
+            .message_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(request_id)
+            .cloned();
+        if let Some(t) = token {
+            t.cancel();
+            return true;
+        }
+        let now = Instant::now();
+        {
+            let mut guard = self
+                .early_cancelled_messages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(5));
+            guard.insert(request_id.to_string(), now);
+        }
+        false
+    }
+
+    pub async fn cancel(&self, id: &str) {
+        let target = {
+            let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(id).cloned().or_else(|| {
+                guard
+                    .values()
+                    .find(|r| {
+                        r.review_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_deref()
+                            == Some(id)
+                    })
+                    .cloned()
+            })
+        };
+        let Some(running) = target else {
+            return;
+        };
+        let snap = {
+            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+            t.state = "cancel_requested".to_string();
+            serde_json::to_value(&*t).unwrap_or(Value::Null)
+        };
+        (self.emit_review)(snap);
+        running.cancel.cancel();
+        running.wait_done().await;
+    }
+
+    pub async fn cancel_workspace(&self, workspace_id: &str) {
+        let aux_list: Vec<Arc<AuxiliaryTask>> = self
+            .auxiliary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|aux| aux.workspace_id.as_deref() == Some(workspace_id))
+            .cloned()
+            .collect();
+        for aux in &aux_list {
+            aux.cancel.cancel();
+        }
+        let running_list: Vec<Arc<RunningReview>> = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|r| {
+                r.task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .workspace_id
+                    == workspace_id
+            })
+            .cloned()
+            .collect();
+        for running in &running_list {
+            let snap = {
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                t.state = "cancel_requested".to_string();
+                serde_json::to_value(&*t).unwrap_or(Value::Null)
+            };
+            (self.emit_review)(snap);
+            running.cancel.cancel();
+        }
+        for running in &running_list {
+            running.wait_done().await;
+        }
+        for aux in &aux_list {
+            aux.wait_done().await;
+        }
+    }
+
+    pub async fn cancel_all(&self) {
+        self.cancelling_all.store(true, Ordering::SeqCst);
+        let aux_list: Vec<Arc<AuxiliaryTask>> = self
+            .auxiliary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for aux in &aux_list {
+            aux.cancel.cancel();
+        }
+        let running_list: Vec<Arc<RunningReview>> = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for running in &running_list {
+            let snap = {
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                t.state = "cancel_requested".to_string();
+                serde_json::to_value(&*t).unwrap_or(Value::Null)
+            };
+            (self.emit_review)(snap);
+            running.cancel.cancel();
+        }
+        for running in &running_list {
+            running.wait_done().await;
+        }
+        for aux in &aux_list {
+            aux.wait_done().await;
+        }
+    }
+
+    pub fn resume_accepting(&self) {
+        self.cancelling_all.store(false, Ordering::SeqCst);
+    }
+
+    pub async fn tasks(&self, workspace_id: &str) -> Result<Value, AppError> {
+        let saved = self
+            .core
+            .call("reviews.listTasks", json!({ "workspaceId": workspace_id }))
+            .await?;
+        let live_entries: Vec<(String, Option<String>, Value)> = {
+            let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .filter_map(|r| {
+                    let t = r.task.lock().unwrap_or_else(|e| e.into_inner());
+                    if t.workspace_id != workspace_id {
+                        return None;
+                    }
+                    let rev_id = r
+                        .review_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    Some((t.task_id.clone(), rev_id, serde_json::to_value(&*t).ok()?))
+                })
+                .collect()
+        };
+        let mut out: Vec<Value> = live_entries.iter().map(|(_, _, v)| v.clone()).collect();
+        let mut live_ids: HashSet<&str> = HashSet::new();
+        for (tid, rid, _) in &live_entries {
+            live_ids.insert(tid.as_str());
+            if let Some(rev) = rid.as_deref() {
+                live_ids.insert(rev);
+            }
+        }
+        if let Some(arr) = saved.as_array() {
+            for item in arr {
+                let tid = item.get("taskId").and_then(Value::as_str).unwrap_or("");
+                if !live_ids.contains(tid) {
+                    out.push(item.clone());
+                }
+            }
+        }
+        Ok(Value::Array(out))
+    }
+
+    pub fn start(self: &Arc<Self>, params: Value) -> Result<Value, AppError> {
+        if self.cancelling_all.load(Ordering::SeqCst) {
+            return Err(collate_error("CANCELLED", "executor.closingCancelled", &[]));
+        }
+        let workspace_id = params
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let repositories = params
+            .get("repositories")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty() && a.len() <= 100)
+            .cloned()
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        let intent = params
+            .get("intent")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let profile_id = params
+            .get("profileId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let skill_id = params
+            .get("skillId")
+            .and_then(Value::as_str)
+            .map(String::from);
+
+        let review_mode = classify_review_targets(&repositories)?;
+        let task_id = Uuid::new_v4().to_string();
+        let initial_progress = match review_mode {
+            ReviewMode::Commit => desktop_t("executor.capturingCommit"),
+            ReviewMode::Codebase => desktop_t("executor.scanningRepo"),
+            ReviewMode::Staged => desktop_t("executor.capturingStaged"),
+        };
+
+        let initial_task = TaskSnapshot {
+            task_id: task_id.clone(),
+            workspace_id: workspace_id.clone(),
+            state: "capturing".to_string(),
+            report_id: None,
+            review_id: None,
+            preview: Some(String::new()),
+            progress: Some(initial_progress),
+            error: None,
+            usage: None,
+            tool_calls: None,
+            orchestration: None,
+        };
+        let initial_json = serde_json::to_value(&initial_task).unwrap_or(Value::Null);
+
+        let running_entry = Arc::new(RunningReview {
+            task: Arc::new(Mutex::new(initial_task)),
+            cancel: CancellationToken::new(),
+            done_flag: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(Notify::new()),
+            review_id: Arc::new(Mutex::new(None)),
+        });
+
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.clone(), Arc::clone(&running_entry));
+        (self.emit_review)(initial_json.clone());
+
+        let exec = Arc::clone(self);
+        let running_bg = Arc::clone(&running_entry);
+        let task_id_bg = task_id.clone();
+        tokio::spawn(async move {
+            let outcome = exec
+                .run_review(
+                    workspace_id,
+                    repositories,
+                    intent,
+                    profile_id,
+                    model,
+                    skill_id,
+                    Arc::clone(&running_bg),
+                )
+                .await;
+            if let Err(err) = outcome {
+                let cancelled = running_bg.cancel.is_cancelled();
+                let next_state = if cancelled { "cancelled" } else { "failed" };
+                {
+                    let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+                    t.state = next_state.to_string();
+                    t.error = Some(err.clone());
+                }
+                let maybe_rev_id = running_bg
+                    .review_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(rev_id) = maybe_rev_id {
+                    let method = if cancelled {
+                        "reviews.cancel"
+                    } else {
+                        "reviews.fail"
+                    };
+                    match exec
+                        .core
+                        .call(method, json!({ "reviewId": rev_id, "error": err }))
+                        .await
+                    {
+                        Ok(auth) => {
+                            let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(s) = auth.get("state").and_then(Value::as_str) {
+                                t.state = s.to_string();
+                            }
+                            if let Some(rid) = auth.get("reportId").and_then(Value::as_str) {
+                                t.report_id = Some(rid.to_string());
+                            }
+                        }
+                        Err(_) => {
+                            let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+                            t.error = Some(collate_error(
+                                "STORAGE_ERROR",
+                                "storage.saveFailedAfterFinish",
+                                &[],
+                            ));
+                        }
+                    }
+                }
+                let snap = {
+                    let t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+                    serde_json::to_value(&*t).unwrap_or(Value::Null)
+                };
+                (exec.emit_review)(snap);
+            }
+            exec.running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&task_id_bg);
+            running_bg.done_flag.store(true, Ordering::SeqCst);
+            running_bg.done_notify.notify_waiters();
+        });
+
+        Ok(initial_json)
+    }
+
+    fn emit_task_snapshot(&self, running: &RunningReview) {
+        let snap = {
+            let t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_value(&*t).unwrap_or(Value::Null)
+        };
+        (self.emit_review)(snap);
+    }
+
+    fn build_manifest(
+        snapshots: &[Snapshot],
+        profile: &ProfileRecord,
+        locale: Locale,
+    ) -> Result<(Vec<Value>, Coverage), AppError> {
+        let mut coverage = Coverage {
+            complete: true,
+            provided: Vec::new(),
+            omitted: Vec::new(),
+            limitations: vec![ai_t(
+                "desktop",
+                "reportAudit.limitationNotTested",
+                &[],
+                locale,
+            )],
+        };
+        let mut payload = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let mut files = Vec::with_capacity(snapshot.files.len());
+            for file in &snapshot.files {
+                let reason = if is_excluded(&file.display_path, &profile.config.exclusions)
+                    || file
+                        .old_display_path
+                        .as_deref()
+                        .is_some_and(|op| is_excluded(op, &profile.config.exclusions))
+                {
+                    ai_t("desktop", "reportAudit.omittedExcluded", &[], locale)
+                } else if file.before.binary || file.after.binary {
+                    ai_t("desktop", "reportAudit.omittedBinary", &[], locale)
+                } else if file.before.kind == "gitlink" || file.after.kind == "gitlink" {
+                    ai_t("desktop", "reportAudit.omittedGitlink", &[], locale)
+                } else {
+                    String::new()
+                };
+                if !reason.is_empty() {
+                    coverage.complete = false;
+                    coverage.omitted.push(OmittedItem {
+                        snapshot_id: snapshot.id.clone(),
+                        path_key: file.path_key.clone(),
+                        reason: reason.clone(),
+                    });
+                    files.push(json!({
+                        "pathKey": file.path_key,
+                        "path": file.display_path,
+                        "oldPath": file.old_display_path,
+                        "change": file.change,
+                        "omitted": reason,
+                    }));
+                } else {
+                    coverage.provided.push(CoverageItem {
+                        snapshot_id: snapshot.id.clone(),
+                        path_key: file.path_key.clone(),
+                    });
+                    files.push(json!({
+                        "pathKey": file.path_key,
+                        "path": file.display_path,
+                        "oldPath": file.old_display_path,
+                        "change": file.change,
+                        "beforeBytes": file.before.byte_length,
+                        "afterBytes": file.after.byte_length,
+                    }));
+                }
+            }
+            payload.push(json!({
+                "repoId": snapshot.repo_id,
+                "name": snapshot.repository_display_name,
+                "snapshotId": snapshot.id,
+                "targetKind": snapshot.target_kind.as_deref().unwrap_or("staged"),
+                "commitOid": snapshot.commit_oid,
+                "commitSubject": snapshot.commit_subject,
+                "headOid": snapshot.head_oid,
+                "indexTreeOid": snapshot.index_tree_oid,
+                "files": files,
+            }));
+        }
+        if coverage.provided.is_empty() {
+            let sep = if locale == Locale::En { "; " } else { "；" };
+            let mut uniq = Vec::new();
+            for o in &coverage.omitted {
+                if !uniq.contains(&o.reason) {
+                    uniq.push(o.reason.clone());
+                }
+            }
+            let reasons = uniq.join(sep);
+            return Err(collate_error(
+                "CONTENT_LIMIT",
+                "executor.noReadableFiles",
+                &[("reasons", &reasons)],
+            ));
+        }
+        Ok((payload, coverage))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_review(
+        &self,
+        workspace_id: String,
+        repositories: Vec<Value>,
+        intent: String,
+        profile_id: String,
+        model: Option<String>,
+        skill_id: Option<String>,
+        running: Arc<RunningReview>,
+    ) -> Result<(), AppError> {
+        let review_started_at = Instant::now();
+        let cancel = running.cancel.clone();
+        let ai_locale = current_ai_locale();
+
+        let review_mode = classify_review_targets(&repositories)?;
+        let is_commit = review_mode == ReviewMode::Commit;
+        let is_codebase = review_mode == ReviewMode::Codebase;
+
+        let profile = self.load_profile(&profile_id, model.as_deref()).await?;
+        let key = self.credentials.resolve_key(&profile.id, None).await?;
+        let custom_skill_id = skill_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && *id != "builtin:multi-agent");
+        let custom_skill = match custom_skill_id {
+            Some(sid) => {
+                let (skill_name, skill_prompt) =
+                    self.skills.get_native_prompt(sid)?.ok_or_else(|| {
+                        collate_error("INVALID_ARGUMENT", "executor.nativeSkillUnavailable", &[])
+                    })?;
+                Some((sid.to_string(), skill_name, skill_prompt))
+            }
+            None => None,
+        };
+        if cancel.is_cancelled() {
+            return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+        }
+
+        let task_id = running
+            .task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task_id
+            .clone();
+        let mut snapshots: Vec<Snapshot> = Vec::new();
+        let created_val: Value;
+        let source_payload: Value;
+        let coverage: Coverage;
+        let codebase_manifest: Vec<CodebaseManifestRepo>;
+
+        if is_codebase {
+            created_val = self
+                .core
+                .call(
+                    "reviews.create",
+                    json!({
+                        "reviewId": task_id,
+                        "workspaceId": workspace_id,
+                        "mode": "codebase",
+                        "targets": repositories,
+                        "intent": intent,
+                        "profileId": profile.id,
+                        "policy": { "exclusions": profile.config.exclusions },
+                    }),
+                )
+                .await?;
+            let manifest_val = created_val
+                .get("manifest")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            codebase_manifest = serde_json::from_value(manifest_val.clone()).unwrap_or_default();
+            source_payload = manifest_val;
+            coverage = Coverage {
+                complete: false,
+                provided: Vec::new(),
+                omitted: Vec::new(),
+                limitations: vec![ai_t(
+                    "desktop",
+                    "reportAudit.limitationNotTested",
+                    &[],
+                    ai_locale,
+                )],
+            };
+        } else {
+            let snaps_val = self
+                .core
+                .call(
+                    "snapshot.captureBatch",
+                    json!({
+                        "workspaceId": workspace_id,
+                        "repositories": repositories,
+                    }),
+                )
+                .await?;
+            if cancel.is_cancelled() {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+            snapshots = serde_json::from_value(snaps_val).map_err(|e| {
+                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+            })?;
+            let (payload_vec, cov) = Self::build_manifest(&snapshots, &profile, ai_locale)?;
+            coverage = cov;
+            source_payload = Value::Array(payload_vec);
+            let snap_ids: Vec<&str> = snapshots.iter().map(|s| s.id.as_str()).collect();
+            created_val = self
+                .core
+                .call(
+                    "reviews.create",
+                    json!({
+                        "reviewId": task_id,
+                        "workspaceId": workspace_id,
+                        "snapshotIds": snap_ids,
+                        "intent": intent,
+                        "profileId": profile.id,
+                        "policy": { "exclusions": profile.config.exclusions },
+                    }),
+                )
+                .await?;
+            codebase_manifest = Vec::new();
+        }
+
+        let created_review_id = created_val
+            .get("reviewId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+            .to_string();
+        let created_version = created_val
+            .get("version")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+
+        {
+            *running.review_id.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(created_review_id.clone());
+            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+            t.review_id = Some(created_review_id.clone());
+        }
+        if cancel.is_cancelled() {
+            return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+        }
+        {
+            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+            t.state = "running".to_string();
+            t.progress = Some(if is_commit {
+                desktop_t("executor.analyzingCommit")
+            } else if is_codebase {
+                desktop_t("executor.exploringCodebase")
+            } else {
+                desktop_t("executor.analyzingSnapshot")
+            });
+        }
+        self.emit_task_snapshot(&running);
+
+        let requirement = if let Some((_, _, ref skill_prompt)) = custom_skill {
+            skill_prompt.clone()
+        } else {
+            let rule_content = created_val
+                .pointer("/rule/content")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = rule_content.as_object()
+                && let Some(tmpl) = obj.get("template").and_then(Value::as_str)
+                && is_builtin_default_review_template(tmpl)
+            {
+                let mut cloned = obj.clone();
+                cloned.insert(
+                    "template".to_string(),
+                    json!(default_review_template(ai_locale)),
+                );
+                Value::Object(cloned).to_string()
+            } else {
+                rule_content.to_string()
+            }
+        };
+
+        let mut repo_names = HashMap::new();
+        let mut repo_sources = HashMap::new();
+        if is_codebase {
+            for m in &codebase_manifest {
+                repo_names.insert(m.repo_id.clone(), m.name.clone());
+                repo_sources.insert(m.repo_id.clone(), m.source.clone());
+            }
+        } else {
+            for s in &snapshots {
+                repo_names.insert(s.repo_id.clone(), s.repository_display_name.clone());
+            }
+        }
+        let total_scope_files: usize = codebase_manifest.iter().map(|m| m.total_files).sum();
+        let total_excluded_files: usize = codebase_manifest.iter().map(|m| m.excluded_count).sum();
+        let effective_max_tool_calls = compute_effective_tool_budget(profile.config.max_tool_calls);
+        let tools_enabled = effective_max_tool_calls != Some(0);
+
+        let first_turn_json = if is_codebase {
+            json!({
+                "task": review_user_task_label(ReviewMode::Codebase, ai_locale),
+                "mode": "codebase",
+                "intent": intent,
+                "repositories": source_payload,
+                "verifiedFacts": [],
+            })
+            .to_string()
+        } else {
+            json!({
+                "task": review_user_task_label(review_mode, ai_locale),
+                "mode": review_mode.as_str(),
+                "intent": intent,
+                "snapshots": source_payload,
+                "contextRepositories": created_val.get("context").cloned().unwrap_or(Value::Null),
+                "verifiedFacts": [],
+            })
+            .to_string()
+        };
+
+        let mut messages = vec![
+            ChatMessage::system(review_system_prompt(
+                review_mode,
+                &requirement,
+                ai_locale,
+                tools_enabled,
+            )),
+            ChatMessage::user(first_turn_json.clone()),
+        ];
+
+        let run_val = self
+            .core
+            .call(
+                "runs.create",
+                json!({
+                    "kind": "review",
+                    "ownerId": created_review_id,
+                    "profileId": profile.id,
+                    "profileSnapshot": profile,
+                    "inputHash": sha256_hex(&serde_json::to_string(&messages).unwrap_or_default()),
+                }),
+            )
+            .await?;
+        let run_id = run_val
+            .get("runId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+            .to_string();
+
+        let active_tools = if is_codebase {
+            build_context_tools(ReviewMode::Codebase, ai_locale)
+        } else {
+            build_readonly_tools(review_mode, ai_locale)
+        };
+        let mut lead_tools = Vec::new();
+        if tools_enabled {
+            lead_tools.extend(active_tools.clone());
+            lead_tools.push(build_subagent_tool(ai_locale));
+        }
+
+        let review_target = if is_codebase {
+            json!({
+                "kind": "codebase",
+                "items": codebase_manifest.iter().map(|m| json!({
+                    "repoId": m.repo_id,
+                    "repoName": m.name,
+                    "commitOid": m.head_oid,
+                    "commitSubject": null,
+                    "fileCount": m.total_files,
+                    "source": m.source,
+                    "paths": m.paths,
+                })).collect::<Vec<_>>(),
+            })
+        } else {
+            json!({
+                "kind": review_mode.as_str(),
+                "items": snapshots.iter().map(|s| json!({
+                    "repoId": s.repo_id,
+                    "repoName": s.repository_display_name,
+                    "commitOid": s.commit_oid,
+                    "commitSubject": s.commit_subject,
+                    "fileCount": s.files.len(),
+                })).collect::<Vec<_>>(),
+            })
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let usage_total = Arc::new(Mutex::new(Map::<String, Value>::new()));
+        let seen_tool_calls = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+        let runtime = Arc::new(ReviewRuntime {
+            core: self.core.clone(),
+            snapshots: snapshots.clone(),
+            profile: profile.clone(),
+            review_id: created_review_id.clone(),
+            review_mode,
+            ai_locale,
+            repo_names,
+            repo_sources,
+            calls: Arc::clone(&calls),
+            fetched_diffs: Mutex::new(HashSet::new()),
+            read_files: Mutex::new(HashMap::new()),
+            limitations: Mutex::new(coverage.limitations.clone()),
+            diff_cache: Mutex::new(HashMap::new()),
+            context_cache: Mutex::new(HashMap::new()),
+        });
+
+        let rt_for_coord = Arc::clone(&runtime);
+        let exec_tool_fn: crate::orchestrator::ToolExecFn = Arc::new(move |tc, seen, on_detail| {
+            let rt = Arc::clone(&rt_for_coord);
+            Box::pin(async move {
+                rt.execute_readonly_tool_call(tc, seen, on_detail, false)
+                    .await
+            })
+        });
+
+        let usage_for_coord = Arc::clone(&usage_total);
+        let running_for_usage = Arc::clone(&running);
+        let on_usage: crate::orchestrator::UsageCallback = Arc::new(move |delta| {
+            let next_map = {
+                let mut u = usage_for_coord.lock().unwrap_or_else(|e| e.into_inner());
+                *u = add_usage(&u, &delta);
+                u.clone()
+            };
+            if !next_map.is_empty() {
+                let mut t = running_for_usage
+                    .task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                t.usage = Some(next_map);
+            }
+        });
+
+        let calls_for_coord = Arc::clone(&calls);
+        let running_for_calls = Arc::clone(&running);
+        let on_tool_count: crate::orchestrator::ToolCountCallback = Arc::new(move |delta| {
+            let next_total = calls_for_coord.fetch_add(delta, Ordering::SeqCst) + delta;
+            let mut t = running_for_calls
+                .task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            t.tool_calls = Some(next_total);
+        });
+
+        let running_for_prog = Arc::clone(&running);
+        let emit_for_prog = Arc::clone(&self.emit_review);
+        let on_progress: crate::orchestrator::ProgressCallback = Arc::new(move |progress, orch| {
+            let snap = {
+                let mut t = running_for_prog
+                    .task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                t.progress = Some(progress);
+                t.orchestration = Some(orch);
+                serde_json::to_value(&*t).unwrap_or(Value::Null)
+            };
+            (emit_for_prog)(snap);
+        });
+
+        let coordinator = Arc::new(SubagentCoordinator::new(SubagentCoordinatorOptions {
+            mode: review_mode,
+            profile_config: profile.config.clone(),
+            api_key: key.clone(),
+            ai_locale,
+            requirement: requirement.clone(),
+            first_turn_json,
+            readonly_tools: active_tools,
+            effective_lead_budget: effective_max_tool_calls,
+            cancel: cancel.clone(),
+            execute_tool_call: exec_tool_fn,
+            on_usage,
+            on_tool_call_count: on_tool_count,
+            on_progress,
+            max_soft_rounds: None,
+        }));
+
+        let loop_result: Result<(), AppError> = async {
+            let mut rounds: usize = 0;
+            let mut lead_calls: usize = 0;
+            let mut consecutive_invalid_rounds: usize = 0;
+            let mut consecutive_duplicate_rounds: usize = 0;
+            let mut budget_notice_rounds: usize = 0;
+            let mut wrap_up_prompted = false;
+            let mut leaked_markup_retried = false;
+            let mut loop_guard_triggered = false;
+            let mut soft_round_limit_reached = false;
+            let mut last_emit_ms: u64 = 0;
+
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                }
+                rounds += 1;
+                if tools_enabled && rounds >= MAX_LEAD_SOFT_ROUNDS {
+                    soft_round_limit_reached = true;
+                }
+                {
+                    let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                    t.preview = Some(String::new());
+                }
+                let budget_allows = match effective_max_tool_calls {
+                    Some(limit) => limit > 0 && lead_calls < limit,
+                    None => true,
+                };
+                let allow_tools = tools_enabled
+                    && budget_allows
+                    && !leaked_markup_retried
+                    && !loop_guard_triggered
+                    && !soft_round_limit_reached;
+
+                if tools_enabled
+                    && (loop_guard_triggered || soft_round_limit_reached)
+                    && !wrap_up_prompted
+                {
+                    wrap_up_prompted = true;
+                    let wrap_key = if loop_guard_triggered {
+                        "reportAudit.loopGuardWrapUpPrompt"
+                    } else {
+                        "reportAudit.roundLimitWrapUpPrompt"
+                    };
+                    messages.push(ChatMessage::user(ai_t(
+                        "desktop", wrap_key, &[], ai_locale,
+                    )));
+                }
+
+                let round_tools = if allow_tools {
+                    lead_tools.as_slice()
+                } else {
+                    &[]
+                };
+                let result = complete(
+                    &profile.config,
+                    &key,
+                    &messages,
+                    round_tools,
+                    &cancel,
+                    |text| {
+                        let now = now_ms();
+                        let should_emit = now.saturating_sub(last_emit_ms) > 80;
+                        let snap = {
+                            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                            t.preview.get_or_insert_with(String::new).push_str(text);
+                            if should_emit {
+                                Some(serde_json::to_value(&*t).unwrap_or(Value::Null))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(s) = snap {
+                            last_emit_ms = now;
+                            (self.emit_review)(s);
+                        }
+                    },
+                    CompleteOptions::default(),
+                )
+                .await?;
+
+                let next_usage = {
+                    let mut u = usage_total.lock().unwrap_or_else(|e| e.into_inner());
+                    *u = add_usage(&u, &result.usage);
+                    u.clone()
+                };
+                let cur_calls = calls.load(Ordering::SeqCst);
+                let tool_calls = result.message.tool_calls.clone().unwrap_or_default();
+                let content_text = result.message.content.clone().unwrap_or_default();
+                {
+                    let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                    if !next_usage.is_empty() {
+                        t.usage = Some(next_usage.clone());
+                    }
+                    t.tool_calls = Some(cur_calls);
+                }
+                if !tool_calls.is_empty() {
+                    self.emit_task_snapshot(&running);
+                }
+                messages.push(result.message);
+
+                if tool_calls.is_empty() {
+                    let markdown = content_text.trim();
+                    if markdown.is_empty() {
+                        return Err(collate_error(
+                            "INCOMPLETE_OUTPUT",
+                            "executor.emptyReportOutput",
+                            &[],
+                        ));
+                    }
+                    if contains_leaked_tool_markup(markdown) {
+                        if !leaked_markup_retried {
+                            leaked_markup_retried = true;
+                            messages.push(ChatMessage::user(ai_t(
+                                "desktop",
+                                "reportAudit.leakedMarkupRetryPrompt",
+                                &[],
+                                ai_locale,
+                            )));
+                            continue;
+                        }
+                        return Err(collate_error(
+                            "INCOMPLETE_OUTPUT",
+                            "executor.leakedToolMarkup",
+                            &[],
+                        ));
+                    }
+
+                    if cancel.is_cancelled() {
+                        return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                    }
+                    let orchestration_meta = coordinator.build_report_meta();
+                    {
+                        let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                        t.state = "finalizing".to_string();
+                        t.progress = Some(desktop_t("executor.savingReport"));
+                    }
+                    self.emit_task_snapshot(&running);
+
+                    let mut final_limitations = runtime
+                        .limitations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    final_limitations.extend(coordinator.get_limitations());
+                    if loop_guard_triggered {
+                        final_limitations.push(ai_t(
+                            "desktop",
+                            "reportAudit.limitationLoopGuardTriggered",
+                            &[],
+                            ai_locale,
+                        ));
+                    } else if soft_round_limit_reached {
+                        let rounds_s = MAX_LEAD_SOFT_ROUNDS.to_string();
+                        final_limitations.push(ai_t(
+                            "desktop",
+                            "reportAudit.limitationRoundLimitReached",
+                            &[("rounds", &rounds_s)],
+                            ai_locale,
+                        ));
+                    }
+
+                    let fetched_count = runtime
+                        .fetched_diffs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len();
+                    let read_files_vec: Vec<Value> = runtime
+                        .read_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .map(|r| {
+                            json!({
+                                "repoId": r.repo_id,
+                                "repoName": r.repo_name,
+                                "path": r.path,
+                            })
+                        })
+                        .collect();
+                    let total_calls_now = calls.load(Ordering::SeqCst);
+                    let calls_s = total_calls_now.to_string();
+
+                    if is_codebase {
+                        if profile.config.max_tool_calls == 0 {
+                            final_limitations.push(ai_t(
+                                "desktop",
+                                "reportAudit.limitationMaxToolsZeroCodebase",
+                                &[],
+                                ai_locale,
+                            ));
+                        } else {
+                            let read_s = read_files_vec.len().to_string();
+                            let total_s = total_scope_files.to_string();
+                            final_limitations.push(ai_t(
+                                "desktop",
+                                "reportAudit.limitationReadFiles",
+                                &[("read", &read_s), ("total", &total_s), ("calls", &calls_s)],
+                                ai_locale,
+                            ));
+                        }
+                        if total_excluded_files > 0 {
+                            let ex_s = total_excluded_files.to_string();
+                            final_limitations.push(ai_t(
+                                "desktop",
+                                "reportAudit.limitationExcludedFiles",
+                                &[("count", &ex_s)],
+                                ai_locale,
+                            ));
+                        }
+                    } else {
+                        if profile.config.max_tool_calls == 0 {
+                            final_limitations.push(ai_t(
+                                "desktop",
+                                "reportAudit.limitationMaxToolsZeroDiff",
+                                &[],
+                                ai_locale,
+                            ));
+                        } else {
+                            let fetched_s = fetched_count.to_string();
+                            let prov_s = coverage.provided.len().to_string();
+                            final_limitations.push(ai_t(
+                                "desktop",
+                                "reportAudit.limitationFetchedDiffs",
+                                &[("fetched", &fetched_s), ("total", &prov_s), ("calls", &calls_s)],
+                                ai_locale,
+                            ));
+                        }
+                        if !coverage.omitted.is_empty() {
+                            let om_s = coverage.omitted.len().to_string();
+                            final_limitations.push(ai_t(
+                                "desktop",
+                                "reportAudit.limitationOmittedDiffs",
+                                &[("count", &om_s)],
+                                ai_locale,
+                            ));
+                        }
+                    }
+
+                    let audit_heading = ai_t("desktop", "reportAudit.heading", &[], ai_locale);
+                    let bullets = final_limitations
+                        .iter()
+                        .map(|s| format!("- {s}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let final_markdown =
+                        format!("{markdown}\n\n---\n\n## {audit_heading}\n\n{bullets}\n");
+
+                    let mut metadata = Map::new();
+                    metadata.insert("profileId".to_string(), json!(profile.id));
+                    metadata.insert("profileVersion".to_string(), json!(profile.version));
+                    metadata.insert("model".to_string(), json!(profile.config.model));
+                    if let Some((ref sid, ref skill_name, _)) = custom_skill {
+                        metadata.insert("skillId".to_string(), json!(sid));
+                        metadata.insert("skillName".to_string(), json!(skill_name));
+                    }
+                    metadata.insert("usage".to_string(), Value::Object(next_usage.clone()));
+                    metadata.insert("toolCalls".to_string(), json!(total_calls_now));
+                    let duration_ms = (review_started_at.elapsed().as_millis() as u64).max(1);
+                    metadata.insert("durationMs".to_string(), json!(duration_ms));
+                    metadata.insert("fetchedDiffCount".to_string(), json!(fetched_count));
+                    if is_codebase {
+                        metadata.insert("fetchedFileCount".to_string(), json!(read_files_vec.len()));
+                        metadata.insert("totalScopeFiles".to_string(), json!(total_scope_files));
+                        metadata.insert("readFiles".to_string(), Value::Array(read_files_vec));
+                    }
+                    metadata.insert("reviewTarget".to_string(), review_target.clone());
+                    metadata.insert("promptVersion".to_string(), json!("review-v4"));
+                    if let Some(meta) = orchestration_meta {
+                        metadata.insert(
+                            "orchestration".to_string(),
+                            serde_json::to_value(meta).unwrap_or(Value::Null),
+                        );
+                    }
+
+                    let final_cov = Coverage {
+                        complete: coverage.complete,
+                        provided: coverage.provided.clone(),
+                        omitted: coverage.omitted.clone(),
+                        limitations: final_limitations,
+                    };
+                    let finished = self
+                        .core
+                        .call(
+                            "reviews.finish",
+                            json!({
+                                "reviewId": created_review_id,
+                                "expectedVersion": created_version,
+                                "rawMarkdown": final_markdown,
+                                "coverage": final_cov,
+                                "metadata": Value::Object(metadata),
+                            }),
+                        )
+                        .await?;
+                    {
+                        let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(s) = finished.get("state").and_then(Value::as_str) {
+                            t.state = s.to_string();
+                        }
+                        t.report_id = finished
+                            .get("reportId")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        t.progress = Some(desktop_t("executor.archived"));
+                    }
+                    let input_versions = if is_codebase {
+                        json!({ "targets": repositories })
+                    } else {
+                        json!({ "snapshotIds": snapshots.iter().map(|s| &s.id).collect::<Vec<_>>() })
+                    };
+                    self.core
+                        .call(
+                            "runs.finish",
+                            json!({
+                                "runId": run_id,
+                                "state": "completed",
+                                "usage": next_usage,
+                                "inputVersions": input_versions,
+                                "output": final_markdown,
+                            }),
+                        )
+                        .await?;
+                    self.emit_task_snapshot(&running);
+                    return Ok(());
+                }
+
+                let mut round_valid_calls: usize = 0;
+                let mut round_invalid_calls: usize = 0;
+                let mut round_duplicate_calls: usize = 0;
+                let mut round_budget_blocked_calls: usize = 0;
+                let mut last_protocol_error: Option<AppError> = None;
+                let mut round_outcomes: Vec<String> = vec![String::new(); tool_calls.len()];
+                let mut spawn_indices: Vec<usize> = Vec::new();
+                let mut spawn_calls: Vec<ToolCall> = Vec::new();
+
+                for (i, tc) in tool_calls.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                    }
+                    let exceeded = effective_max_tool_calls.is_some_and(|lim| lead_calls >= lim);
+                    if leaked_markup_retried
+                        || loop_guard_triggered
+                        || soft_round_limit_reached
+                        || exceeded
+                    {
+                        round_budget_blocked_calls += 1;
+                        let blocked_key = if loop_guard_triggered {
+                            "reportAudit.loopGuardNotice"
+                        } else if soft_round_limit_reached {
+                            "reportAudit.roundLimitNotice"
+                        } else {
+                            "reportAudit.leakedMarkupRetryPrompt"
+                        };
+                        round_outcomes[i] = json!({
+                            "notice": ai_t("desktop", blocked_key, &[], ai_locale),
+                        })
+                        .to_string();
+                        continue;
+                    }
+                    lead_calls += 1;
+                    let total_now = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    {
+                        let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                        t.tool_calls = Some(total_now);
+                    }
+                    if tc.function.name == "spawn_subagent" {
+                        spawn_indices.push(i);
+                        spawn_calls.push(tc.clone());
+                        continue;
+                    }
+                    let running_detail = Arc::clone(&running);
+                    let coord_detail = Arc::clone(&coordinator);
+                    let emit_detail = Arc::clone(&self.emit_review);
+                    let detail_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |detail: String| {
+                        let snap = {
+                            let mut t = running_detail.task.lock().unwrap_or_else(|e| e.into_inner());
+                            t.progress = Some(detail.clone());
+                            serde_json::to_value(&*t).unwrap_or(Value::Null)
+                        };
+                        coord_detail.set_lead_detail(&detail);
+                        (emit_detail)(snap);
+                    });
+                    let outcome = runtime
+                        .execute_readonly_tool_call(
+                            tc.clone(),
+                            Arc::clone(&seen_tool_calls),
+                            detail_cb,
+                            true,
+                        )
+                        .await;
+                    if outcome.valid {
+                        round_valid_calls += 1;
+                        if outcome.duplicate {
+                            round_duplicate_calls += 1;
+                        }
+                    } else {
+                        round_invalid_calls += 1;
+                        if let Some(err) = outcome.protocol_error {
+                            last_protocol_error = Some(err);
+                        }
+                    }
+                    round_outcomes[i] = outcome.content;
+                }
+
+                if !spawn_calls.is_empty() {
+                    let sub_outcomes = coordinator.spawn_batch(&spawn_calls).await?;
+                    for (j, outcome) in sub_outcomes.into_iter().enumerate() {
+                        round_outcomes[spawn_indices[j]] = outcome.content;
+                        if outcome.valid {
+                            round_valid_calls += 1;
+                        } else {
+                            round_invalid_calls += 1;
+                            if let Some(err) = outcome.protocol_error {
+                                last_protocol_error = Some(err);
+                            }
+                        }
+                    }
+                }
+
+                for (i, tc) in tool_calls.into_iter().enumerate() {
+                    messages.push(ChatMessage::tool(tc.id, std::mem::take(&mut round_outcomes[i])));
+                }
+
+                if round_duplicate_calls > 0
+                    && round_duplicate_calls == round_valid_calls
+                    && round_invalid_calls == 0
+                {
+                    consecutive_duplicate_rounds += 1;
+                    if consecutive_duplicate_rounds >= 3 {
+                        loop_guard_triggered = true;
+                    }
+                } else {
+                    consecutive_duplicate_rounds = 0;
+                }
+                if round_budget_blocked_calls > 0
+                    && round_valid_calls == 0
+                    && round_invalid_calls == 0
+                {
+                    budget_notice_rounds += 1;
+                    if budget_notice_rounds >= 2 {
+                        return Err(collate_error(
+                            "CONTENT_LIMIT",
+                            "executor.toolBudgetReached",
+                            &[],
+                        ));
+                    }
+                } else {
+                    budget_notice_rounds = 0;
+                }
+                if round_valid_calls > 0 {
+                    consecutive_invalid_rounds = 0;
+                } else if round_invalid_calls > 0 {
+                    consecutive_invalid_rounds += 1;
+                    if consecutive_invalid_rounds >= MAX_CONSECUTIVE_INVALID_TOOL_ROUNDS
+                        && let Some(err) = last_protocol_error
+                    {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        .await;
+
+        if let Err(err) = loop_result {
+            let final_usage = usage_total
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let input_versions = if is_codebase {
+                json!({ "targets": repositories })
+            } else {
+                json!({ "snapshotIds": snapshots.iter().map(|s| &s.id).collect::<Vec<_>>() })
+            };
+            let _ = self
+                .core
+                .call(
+                    "runs.finish",
+                    json!({
+                        "runId": run_id,
+                        "state": if cancel.is_cancelled() { "cancelled" } else { "failed" },
+                        "error": err,
+                        "usage": final_usage,
+                        "inputVersions": input_versions,
+                    }),
+                )
+                .await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn build_message_source(
+        &self,
+        snapshot: &Snapshot,
+        profile: &ProfileRecord,
+        cancel: &CancellationToken,
+        locale: Locale,
+    ) -> Result<(String, String), AppError> {
+        let mut file_lines = Vec::with_capacity(snapshot.files.len());
+        let mut patches = Vec::new();
+
+        for file in &snapshot.files {
+            if cancel.is_cancelled() {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+            let mut reason = if is_excluded(&file.display_path, &profile.config.exclusions)
+                || file
+                    .old_display_path
+                    .as_deref()
+                    .is_some_and(|op| is_excluded(op, &profile.config.exclusions))
+            {
+                ai_t("desktop", "reportAudit.omittedExcluded", &[], locale)
+            } else if file.before.binary || file.after.binary {
+                ai_t("desktop", "reportAudit.omittedBinary", &[], locale)
+            } else if file.before.kind == "gitlink" || file.after.kind == "gitlink" {
+                ai_t("desktop", "reportAudit.omittedGitlink", &[], locale)
+            } else {
+                String::new()
+            };
+
+            let diff_pair = if reason.is_empty() {
+                let val = self
+                    .core
+                    .call(
+                        "snapshot.diff",
+                        json!({ "snapshotId": snapshot.id, "pathKey": file.path_key }),
+                    )
+                    .await?;
+                let before: Content = val
+                    .get("before")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_else(Content::absent);
+                let after: Content = val
+                    .get("after")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_else(Content::absent);
+                if before.truncated || after.truncated {
+                    reason = ai_t("desktop", "reportAudit.omittedTruncated", &[], locale);
+                    None
+                } else {
+                    Some((before, after))
+                }
+            } else {
+                None
+            };
+
+            let base_line = match file.old_display_path.as_deref() {
+                Some(op) if op != file.display_path => {
+                    format!("- [{}] {op} -> {}", file.change, file.display_path)
+                }
+                _ => format!("- [{}] {}", file.change, file.display_path),
+            };
+            if !reason.is_empty() {
+                file_lines.push(format!("{base_line} ({reason})"));
+            } else {
+                file_lines.push(base_line);
+                if let Some((before, after)) = diff_pair {
+                    let patch = unified_patch(
+                        &file.display_path,
+                        file.old_display_path.as_deref(),
+                        &file.change,
+                        &before,
+                        &after,
+                    );
+                    if !patch.is_empty() {
+                        patches.push(patch);
+                    }
+                }
+            }
+        }
+        Ok((file_lines.join("\n"), patches.join("\n")))
+    }
+
+    pub async fn message(&self, params: Value) -> Result<Value, AppError> {
+        let workspace_id = params
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let repo_id = params
+            .get("repoId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let profile_id = params
+            .get("profileId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let expected_edit_version = params
+            .get("expectedEditVersion")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let request_id = params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let emit_stream = |phase: &str, text: String| {
+            (self.emit_message_stream)(MessageStreamEvent {
+                request_id: request_id.clone(),
+                repo_id: repo_id.clone(),
+                workspace_id: Some(workspace_id.clone()),
+                phase: phase.to_string(),
+                text,
+            });
+        };
+
+        let early_cancelled = {
+            let mut guard = self
+                .early_cancelled_messages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(5));
+            guard.remove(&request_id).is_some()
+        };
+        if early_cancelled {
+            emit_stream("cancelled", String::new());
+            return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+        }
+
+        let (aux_id, cancel) = self.new_auxiliary_token(Some(workspace_id.clone()))?;
+        self.message_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.clone(), cancel.clone());
+
+        emit_stream("preparing", String::new());
+
+        let streamed_raw = Arc::new(Mutex::new(String::new()));
+        let mut run_id_opt: Option<String> = None;
+        let mut input_versions_opt: Option<Value> = None;
+
+        let inner: Result<Value, AppError> = async {
+            let profile = self.load_profile(&profile_id, model.as_deref()).await?;
+            let key = self.credentials.resolve_key(&profile.id, None).await?;
+            if cancel.is_cancelled() {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+            let ai_locale = current_ai_locale();
+            let snaps_val = self
+                .core
+                .call(
+                    "snapshot.captureBatch",
+                    json!({
+                        "workspaceId": workspace_id,
+                        "repositories": [{ "repoId": repo_id }],
+                    }),
+                )
+                .await?;
+            if cancel.is_cancelled() {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+            let snapshots: Vec<Snapshot> = serde_json::from_value(snaps_val).map_err(|e| {
+                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+            })?;
+            let snapshot = snapshots
+                .first()
+                .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?;
+
+            let (file_list, diff_body) = self
+                .build_message_source(snapshot, &profile, &cancel, ai_locale)
+                .await?;
+            if cancel.is_cancelled() {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+
+            let mut draft = self
+                .core
+                .call("messages.getDraft", json!({ "repoId": repo_id }))
+                .await?;
+            if draft.is_null() {
+                draft = self
+                    .core
+                    .call(
+                        "messages.saveDraft",
+                        json!({
+                            "repoId": repo_id,
+                            "snapshotId": snapshot.id,
+                            "expectedEditVersion": 0,
+                            "text": "",
+                        }),
+                    )
+                    .await?;
+            }
+            let draft_ver = draft.get("editVersion").and_then(Value::as_u64).unwrap_or(0);
+            if expected_edit_version != 0 && draft_ver != expected_edit_version {
+                return Err(collate_error(
+                    "STATE_CHANGED",
+                    "messages.draftChangedRegenerate",
+                    &[],
+                ));
+            }
+            let draft_id = draft
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+                .to_string();
+
+            let rule = self
+                .core
+                .call("rules.get", json!({ "repoId": repo_id, "kind": "message" }))
+                .await?;
+            if cancel.is_cancelled() {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+            let rule_id = rule
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let rule_content = rule.get("content").cloned().unwrap_or_else(|| json!({}));
+            let rule_prompt = extract_message_rule_prompt(&rule_content, Some(ai_locale))
+                .trim()
+                .to_string();
+            let branch = snapshot
+                .branch_ref
+                .as_deref()
+                .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("detached HEAD");
+
+            let messages = commit_message_messages(
+                ai_locale,
+                &rule_prompt,
+                &snapshot.repository_display_name,
+                branch,
+                &file_list,
+                &diff_body,
+            );
+            let run_val = self
+                .core
+                .call(
+                    "runs.create",
+                    json!({
+                        "kind": "message",
+                        "ownerId": draft_id,
+                        "profileId": profile.id,
+                        "profileSnapshot": profile,
+                        "inputHash": sha256_hex(&serde_json::to_string(&messages).unwrap_or_default()),
+                    }),
+                )
+                .await?;
+            let run_id = run_val
+                .get("runId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+                .to_string();
+            let input_versions = json!({
+                "snapshotId": snapshot.id,
+                "draftEditVersion": expected_edit_version,
+                "ruleVersionId": rule_id,
+            });
+            run_id_opt = Some(run_id.clone());
+            input_versions_opt = Some(input_versions.clone());
+            if cancel.is_cancelled() {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+
+            // 40ms 节流与尾刷协程：保证首段立即可见且末尾内容不遗漏。
+            let throttle_state = Arc::new(Mutex::new((String::new(), 0u64, false)));
+            let flush_notify = Arc::new(Notify::new());
+            let flush_stop = Arc::new(AtomicBool::new(false));
+            let flusher = {
+                let raw_c = Arc::clone(&streamed_raw);
+                let ts_c = Arc::clone(&throttle_state);
+                let notify_c = Arc::clone(&flush_notify);
+                let stop_c = Arc::clone(&flush_stop);
+                let cancel_c = cancel.clone();
+                let emit_c = Arc::clone(&self.emit_message_stream);
+                let req_c = request_id.clone();
+                let repo_c = repo_id.clone();
+                let ws_c = workspace_id.clone();
+                tokio::spawn(async move {
+                    while !stop_c.load(Ordering::SeqCst) {
+                        notify_c.notified().await;
+                        if stop_c.load(Ordering::SeqCst) || cancel_c.is_cancelled() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(MESSAGE_STREAM_THROTTLE_MS)).await;
+                        if stop_c.load(Ordering::SeqCst) || cancel_c.is_cancelled() {
+                            break;
+                        }
+                        let cleaned = {
+                            let r = raw_c.lock().unwrap_or_else(|e| e.into_inner());
+                            clean_streaming_code_fence(&r)
+                        };
+                        let emit_now = {
+                            let mut ts = ts_c.lock().unwrap_or_else(|e| e.into_inner());
+                            ts.2 = false;
+                            if !cleaned.is_empty() && cleaned != ts.0 {
+                                ts.0 = cleaned.clone();
+                                ts.1 = now_ms();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if emit_now {
+                            (emit_c)(MessageStreamEvent {
+                                request_id: req_c.clone(),
+                                repo_id: repo_c.clone(),
+                                workspace_id: Some(ws_c.clone()),
+                                phase: "streaming".to_string(),
+                                text: cleaned,
+                            });
+                        }
+                    }
+                })
+            };
+
+            let comp_res = complete(
+                &profile.config,
+                &key,
+                &messages,
+                &[],
+                &cancel,
+                |chunk| {
+                    let cleaned = {
+                        let mut r = streamed_raw.lock().unwrap_or_else(|e| e.into_inner());
+                        r.push_str(chunk);
+                        clean_streaming_code_fence(&r)
+                    };
+                    if cleaned.is_empty() || cancel.is_cancelled() {
+                        return;
+                    }
+                    let now = now_ms();
+                    let (should_emit_now, should_wake) = {
+                        let mut ts = throttle_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if cleaned == ts.0 {
+                            (false, false)
+                        } else if ts.0.is_empty()
+                            || now.saturating_sub(ts.1) >= MESSAGE_STREAM_THROTTLE_MS
+                        {
+                            ts.0 = cleaned.clone();
+                            ts.1 = now;
+                            ts.2 = false;
+                            (true, false)
+                        } else if !ts.2 {
+                            ts.2 = true;
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
+                    };
+                    if should_emit_now {
+                        (self.emit_message_stream)(MessageStreamEvent {
+                            request_id: request_id.clone(),
+                            repo_id: repo_id.clone(),
+                            workspace_id: Some(workspace_id.clone()),
+                            phase: "streaming".to_string(),
+                            text: cleaned,
+                        });
+                    } else if should_wake {
+                        flush_notify.notify_one();
+                    }
+                },
+                CompleteOptions::default(),
+            )
+            .await;
+
+            flush_stop.store(true, Ordering::SeqCst);
+            flush_notify.notify_one();
+            let _ = flusher.await;
+
+            let result = comp_res?;
+            let candidate = clean_code_fence(result.message.content.as_deref().unwrap_or(""));
+            if candidate.is_empty() {
+                return Err(collate_error(
+                    "INCOMPLETE_OUTPUT",
+                    "messages.modelReturnedEmpty",
+                    &[],
+                ));
+            }
+            self.core
+                .call(
+                    "runs.finish",
+                    json!({
+                        "runId": run_id,
+                        "state": "completed",
+                        "output": candidate,
+                        "usage": result.usage,
+                        "inputVersions": input_versions,
+                    }),
+                )
+                .await?;
+            emit_stream("done", candidate.clone());
+            Ok(json!({
+                "candidate": candidate,
+                "runId": run_id,
+                "snapshotId": snapshot.id,
+                "expectedEditVersion": expected_edit_version,
+                "ruleVersionId": rule_id,
+            }))
+        }
+        .await;
+
+        self.remove_auxiliary_token(&aux_id);
+        {
+            let mut guard = self.message_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&request_id);
+        }
+
+        match inner {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                let cancelled = cancel.is_cancelled();
+                let partial = if cancelled {
+                    let raw = streamed_raw
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    clean_code_fence(&clean_streaming_code_fence(&raw))
+                } else {
+                    String::new()
+                };
+                let final_error = if cancelled {
+                    collate_error("CANCELLED", "core.cancelled", &[])
+                } else {
+                    err
+                };
+                if let (Some(rid), Some(iv)) = (run_id_opt, input_versions_opt) {
+                    let mut payload = json!({
+                        "runId": rid,
+                        "state": if cancelled { "cancelled" } else { "failed" },
+                        "error": final_error,
+                        "inputVersions": iv,
+                    });
+                    if !partial.is_empty()
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("output".to_string(), json!(partial));
+                    }
+                    let _ = self.core.call("runs.finish", payload).await;
+                }
+                emit_stream(if cancelled { "cancelled" } else { "error" }, partial);
+                Err(final_error)
+            }
+        }
+    }
+
+    pub async fn infer(
+        &self,
+        params: Value,
+        workspace_id: Option<String>,
+    ) -> Result<Value, AppError> {
+        let repo_id = params
+            .get("repoId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let profile_id = params
+            .get("profileId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(5, 50);
+
+        let ai_locale = current_ai_locale();
+        let profile = self.load_profile(&profile_id, model.as_deref()).await?;
+        let key = self.credentials.resolve_key(&profile.id, None).await?;
+
+        let samples_resp = self
+            .core
+            .call(
+                "git.commitSamples",
+                json!({ "repoId": repo_id, "limit": limit }),
+            )
+            .await?;
+        let repo_name = samples_resp
+            .get("repoName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let raw_samples = samples_resp
+            .get("samples")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if raw_samples.is_empty() {
+            return Err(collate_error(
+                "EMPTY_HISTORY",
+                "executor.emptyHistorySamples",
+                &[],
+            ));
+        }
+        let mut samples = Vec::with_capacity(raw_samples.len());
+        let mut sample_oids = Vec::with_capacity(raw_samples.len());
+        for s in raw_samples {
+            let oid = s
+                .get("oid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let message = s
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let file_count = s.get("fileCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let filtered_files: Vec<String> = s
+                .get("files")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|f| !is_excluded(f, &profile.config.exclusions))
+                .map(String::from)
+                .collect();
+            sample_oids.push(oid.clone());
+            samples.push(RuleInferSample {
+                oid,
+                message,
+                filtered_files,
+                file_count,
+            });
+        }
+        let messages = rule_infer_messages(ai_locale, &repo_name, &samples);
+
+        let (aux_id, cancel) = self.new_auxiliary_token(workspace_id)?;
+        let mut run_id_opt: Option<String> = None;
+        let res: Result<Value, AppError> = async {
+            let run_val = self
+                .core
+                .call(
+                    "runs.create",
+                    json!({
+                        "kind": "rule-inference",
+                        "ownerId": repo_id,
+                        "profileId": profile.id,
+                        "profileSnapshot": profile,
+                        "inputHash": sha256_hex(&serde_json::to_string(&messages).unwrap_or_default()),
+                    }),
+                )
+                .await?;
+            let run_id = run_val
+                .get("runId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+                .to_string();
+            run_id_opt = Some(run_id.clone());
+
+            let result = complete(
+                &profile.config,
+                &key,
+                &messages,
+                &[],
+                &cancel,
+                |_| {},
+                CompleteOptions::default(),
+            )
+            .await?;
+            let prompt = clean_code_fence(result.message.content.as_deref().unwrap_or(""));
+            if prompt.is_empty() {
+                return Err(collate_error(
+                    "INCOMPLETE_OUTPUT",
+                    "executor.emptyInferredRule",
+                    &[],
+                ));
+            }
+            self.core
+                .call(
+                    "runs.finish",
+                    json!({
+                        "runId": run_id,
+                        "state": "completed",
+                        "output": prompt,
+                        "usage": result.usage,
+                        "inputVersions": { "sampleOids": sample_oids },
+                    }),
+                )
+                .await?;
+            Ok(json!({
+                "content": { "prompt": prompt },
+                "sampleOids": sample_oids,
+                "actualCount": samples.len(),
+                "runId": run_id,
+            }))
+        }
+        .await;
+
+        self.remove_auxiliary_token(&aux_id);
+        if let Err(ref err) = res
+            && let Some(rid) = run_id_opt
+        {
+            let _ = self
+                .core
+                .call(
+                    "runs.finish",
+                    json!({
+                        "runId": rid,
+                        "state": if cancel.is_cancelled() { "cancelled" } else { "failed" },
+                        "error": err,
+                    }),
+                )
+                .await;
+        }
+        res
+    }
+
+    pub async fn repair_diagram(
+        &self,
+        params: Value,
+        workspace_id: Option<String>,
+    ) -> Result<Value, AppError> {
+        let profile_id = params
+            .get("profileId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        let model = params.get("model").and_then(Value::as_str);
+        let source = params
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        let error = params.get("error").and_then(Value::as_str);
+
+        let ai_locale = current_ai_locale();
+        let profile = self.load_profile(profile_id, model).await?;
+        let key = self.credentials.resolve_key(&profile.id, None).await?;
+        let messages = diagram_repair_messages(ai_locale, source, error);
+
+        let (aux_id, cancel) = self.new_auxiliary_token(workspace_id)?;
+        let res = complete(
+            &profile.config,
+            &key,
+            &messages,
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await;
+        self.remove_auxiliary_token(&aux_id);
+
+        let comp = res?;
+        let repaired = clean_code_fence(comp.message.content.as_deref().unwrap_or(""));
+        if repaired.is_empty() {
+            return Err(collate_error(
+                "INCOMPLETE_OUTPUT",
+                "executor.emptyDiagramRepair",
+                &[],
+            ));
+        }
+        Ok(json!({ "source": repaired }))
+    }
+
+    pub async fn test_profile(
+        &self,
+        params: Value,
+        workspace_id: Option<String>,
+    ) -> Result<Value, AppError> {
+        let id = params
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        let capability = params
+            .get("capability")
+            .and_then(Value::as_str)
+            .filter(|c| matches!(*c, "generation" | "tools" | "all"))
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        let model_override = params.get("model").and_then(Value::as_str);
+
+        let profile = self.load_profile(id, model_override).await?;
+        let key = self.credentials.resolve_key(id, None).await?;
+        let (aux_id, cancel) = self.new_auxiliary_token(workspace_id)?;
+
+        let ping_tool = ToolDefinition {
+            kind: "function".to_string(),
+            function: ToolDefinitionFunction {
+                name: "ping".to_string(),
+                description: "Return the test value pong.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false,
+                }),
+            },
+        };
+
+        let res: Result<Value, AppError> = async {
+            if capability == "all" {
+                match complete(
+                    &profile.config,
+                    &key,
+                    &[ChatMessage::user(
+                        "Call the ping tool once with {}. This is a connectivity test with no source code.",
+                    )],
+                    std::slice::from_ref(&ping_tool),
+                    &cancel,
+                    |_| {},
+                    CompleteOptions::default(),
+                )
+                .await
+                {
+                    Ok(comp) => {
+                        let called = comp
+                            .message
+                            .tool_calls
+                            .as_ref()
+                            .and_then(|v| v.first())
+                            .is_some_and(|c| c.function.name == "ping");
+                        let detail = desktop_t_params(
+                            if called {
+                                "executor.testConnectedWithTools"
+                            } else {
+                                "executor.testConnectedNoToolCall"
+                            },
+                            &[("model", &profile.config.model)],
+                        );
+                        Ok(json!({
+                            "ok": true,
+                            "capability": "all",
+                            "toolsSupported": called,
+                            "detail": detail,
+                        }))
+                    }
+                    Err(err) => {
+                        if cancel.is_cancelled()
+                            || matches!(
+                                err.code.as_str(),
+                                "AUTH_REQUIRED" | "RATE_LIMITED" | "NETWORK_ERROR" | "CONTENT_LIMIT"
+                            )
+                        {
+                            return Err(err);
+                        }
+                        complete(
+                            &profile.config,
+                            &key,
+                            &[ChatMessage::user(
+                                "Reply with pong. This is a connectivity test with no source code.",
+                            )],
+                            &[],
+                            &cancel,
+                            |_| {},
+                            CompleteOptions::default(),
+                        )
+                        .await?;
+                        let detail = desktop_t_params(
+                            "executor.testConnectedNoToolsSupport",
+                            &[("model", &profile.config.model)],
+                        );
+                        Ok(json!({
+                            "ok": true,
+                            "capability": "all",
+                            "toolsSupported": false,
+                            "detail": detail,
+                        }))
+                    }
+                }
+            } else {
+                let prompt = if capability == "tools" {
+                    "Call the ping tool once with {}. This is a connectivity test with no source code."
+                } else {
+                    "Reply with pong. This is a connectivity test with no source code."
+                };
+                let tools = if capability == "tools" {
+                    std::slice::from_ref(&ping_tool)
+                } else {
+                    &[]
+                };
+                let comp = complete(
+                    &profile.config,
+                    &key,
+                    &[ChatMessage::user(prompt)],
+                    tools,
+                    &cancel,
+                    |_| {},
+                    CompleteOptions::default(),
+                )
+                .await?;
+                if capability == "tools"
+                    && comp
+                        .message
+                        .tool_calls
+                        .as_ref()
+                        .and_then(|v| v.first())
+                        .is_none_or(|c| c.function.name != "ping")
+                {
+                    return Err(collate_error(
+                        "UNSUPPORTED_CAPABILITY",
+                        "executor.toolsCapabilityFailed",
+                        &[],
+                    ));
+                }
+                let mut obj = Map::new();
+                obj.insert("ok".to_string(), json!(true));
+                obj.insert("capability".to_string(), json!(capability));
+                if capability == "tools" {
+                    obj.insert("toolsSupported".to_string(), json!(true));
+                }
+                Ok(Value::Object(obj))
+            }
+        }
+        .await;
+
+        self.remove_auxiliary_token(&aux_id);
+        res
+    }
+
+    pub async fn list_models(
+        &self,
+        params: Value,
+        workspace_id: Option<String>,
+    ) -> Result<Vec<RemoteModelInfo>, AppError> {
+        let base_url = params
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "provider.invalidUrl", &[]))?;
+        let id = params.get("id").and_then(Value::as_str);
+        let api_key = params.get("apiKey").and_then(Value::as_str);
+        let auth_mode = params.get("authMode").and_then(Value::as_str);
+        let env_var = params.get("envVar").and_then(Value::as_str);
+
+        let (aux_id, cancel) = self.new_auxiliary_token(workspace_id)?;
+        let res = async {
+            let resolved_key = if auth_mode == Some("none") {
+                String::new()
+            } else if auth_mode == Some("env") {
+                let Some(pid) = id.filter(|s| !s.is_empty()) else {
+                    return Err(collate_error(
+                        "FORBIDDEN_IPC",
+                        "profiles.envFetchRequiresSaved",
+                        &[],
+                    ));
+                };
+                self.credentials
+                    .resolve_key(
+                        pid,
+                        Some(&ResolveKeyOverride {
+                            expected_auth_mode: Some("env".to_string()),
+                            expected_env_var: env_var.map(String::from),
+                            expected_base_url: Some(base_url.to_string()),
+                        }),
+                    )
+                    .await?
+            } else if let Some(raw_key) = api_key.filter(|k| !k.trim().is_empty()) {
+                normalize_api_key(raw_key)?
+            } else if let Some(pid) = id.filter(|s| !s.is_empty()) {
+                self.credentials
+                    .resolve_key(
+                        pid,
+                        Some(&ResolveKeyOverride {
+                            expected_auth_mode: None,
+                            expected_env_var: None,
+                            expected_base_url: Some(base_url.to_string()),
+                        }),
+                    )
+                    .await?
+            } else {
+                String::new()
+            };
+            fetch_models(base_url, &resolved_key, &cancel).await
+        }
+        .await;
+        self.remove_auxiliary_token(&aux_id);
+        res
+    }
+}
+
+fn classify_review_targets(repositories: &[Value]) -> Result<ReviewMode, AppError> {
+    let has_commit = |r: &Value| r.get("commitOid").is_some_and(|v| !v.is_null());
+    let has_source = |r: &Value| r.get("source").is_some_and(|v| !v.is_null());
+    let is_commit = repositories.iter().all(|r| has_commit(r) && !has_source(r));
+    let is_codebase = repositories.iter().all(|r| has_source(r) && !has_commit(r));
+    let is_staged = repositories
+        .iter()
+        .all(|r| !has_commit(r) && !has_source(r));
+    if is_commit {
+        Ok(ReviewMode::Commit)
+    } else if is_codebase {
+        Ok(ReviewMode::Codebase)
+    } else if is_staged {
+        Ok(ReviewMode::Staged)
+    } else {
+        Err(collate_error(
+            "INVALID_ARGUMENT",
+            "executor.mixedTargetTypes",
+            &[],
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credentials::CredentialVault;
+    use std::process::Command;
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_staged_repo(root: &std::path::Path) -> std::path::PathBuf {
+        let repo = root.join("demo-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Tester"]);
+        git(&repo, &["config", "user.email", "tester@example.com"]);
+        std::fs::write(repo.join("app.ts"), "export const x = 1;\n").unwrap();
+        git(&repo, &["add", "app.ts"]);
+        git(&repo, &["commit", "-m", "feat(core): initial commit"]);
+        std::fs::write(
+            repo.join("app.ts"),
+            "export const x = 2;\nexport const y = 3;\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "app.ts"]);
+        repo
+    }
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if expected_total.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                let cl = headers
+                    .lines()
+                    .find_map(|l| {
+                        let lower = l.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(pos + 4 + cl);
+            }
+            if let Some(total) = expected_total
+                && buf.len() >= total
+            {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    fn sse_response(chunks: &[&str]) -> String {
+        let mut body = String::new();
+        for c in chunks {
+            body.push_str("data: ");
+            body.push_str(c);
+            body.push_str("\n\n");
+        }
+        body.push_str("data: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    #[test]
+    fn generates_valid_unified_patch() {
+        let before = Content {
+            kind: "text".to_string(),
+            blob_id: None,
+            git_oid: None,
+            byte_length: 6,
+            binary: false,
+            mode: "100644".to_string(),
+            text: Some("a\nb\n".to_string()),
+            truncated: false,
+        };
+        let after = Content {
+            kind: "text".to_string(),
+            blob_id: None,
+            git_oid: None,
+            byte_length: 6,
+            binary: false,
+            mode: "100644".to_string(),
+            text: Some("a\nc\n".to_string()),
+            truncated: false,
+        };
+        let patch = unified_patch("foo.txt", None, "modified", &before, &after);
+        assert!(patch.contains("diff --git a/foo.txt b/foo.txt"));
+        assert!(patch.contains("--- a/foo.txt"));
+        assert!(patch.contains("+++ b/foo.txt"));
+        assert!(patch.contains("-b"));
+        assert!(patch.contains("+c"));
+    }
+
+    #[tokio::test]
+    async fn end_to_end_review_with_tools_subagent_and_streaming_message() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let saved_prof = creds
+            .save(json!({
+                "name": "LocalFake",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "fake-llm",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_prof["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let stream_events = Arc::new(Mutex::new(Vec::<MessageStreamEvent>::new()));
+
+        let re_c = Arc::clone(&review_events);
+        let se_c = Arc::clone(&stream_events);
+        let executor = Arc::new(Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(move |ev| {
+                re_c.lock().unwrap().push(ev);
+            }),
+            Arc::new(move |ev| {
+                se_c.lock().unwrap().push(ev);
+            }),
+        ));
+
+        // 模拟服务端依次处理：
+        // 1) 主代理首轮调用 read_diff + spawn_subagent
+        // 2) 子代理输出专项摘要
+        // 3) 主代理输出最终 Markdown 报告
+        // 4) 流式提交消息生成
+        // 5) 规则归纳
+        // 6) Mermaid 图表修复
+        // 7) 连通性测试（all）
+        let server = tokio::spawn(async move {
+            for step in 0..7 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                let body_idx = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                let req_json: Value = serde_json::from_str(&req[body_idx..]).unwrap();
+
+                let resp = match step {
+                    0 => {
+                        // 从首轮 user JSON 解析 snapshotId 与 pathKey
+                        let user_str = req_json["messages"][1]["content"].as_str().unwrap();
+                        let user_val: Value = serde_json::from_str(user_str).unwrap();
+                        let snap_id = user_val["snapshots"][0]["snapshotId"].as_str().unwrap();
+                        let path_key = user_val["snapshots"][0]["files"][0]["pathKey"]
+                            .as_str()
+                            .unwrap();
+                        let diff_args =
+                            json!({ "snapshotId": snap_id, "pathKey": path_key }).to_string();
+                        let sub_args =
+                            json!({ "name": "LogicCheck", "focus": "Verify app.ts change" })
+                                .to_string();
+                        let delta_payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        { "index": 0, "id": "call_diff", "type": "function", "function": { "name": "read_diff", "arguments": diff_args } },
+                                        { "index": 1, "id": "call_sub", "type": "function", "function": { "name": "spawn_subagent", "arguments": sub_args } }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130 }
+                        })
+                        .to_string();
+                        sse_response(&[&delta_payload])
+                    }
+                    1 => {
+                        // 子代理绝不能收到 spawn_subagent 工具
+                        let tools = req_json["tools"].as_array().unwrap();
+                        assert!(
+                            !tools
+                                .iter()
+                                .any(|t| t["function"]["name"] == "spawn_subagent")
+                        );
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "Subagent checked app.ts: no issues." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 20 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    }
+                    2 => {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "# Review Report\n\n**PASSED**\n- Updated constant x and added y." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 50 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    }
+                    3 => {
+                        // 流式提交消息分 2 块输出
+                        let c1 = json!({
+                            "choices": [{ "index": 0, "delta": { "content": "```text\nfeat(core): " } }]
+                        })
+                        .to_string();
+                        let c2 = json!({
+                            "choices": [{ "index": 0, "delta": { "content": "更新常量 x 并新增 y\n```" }, "finish_reason": "stop" }],
+                            "usage": { "total_tokens": 15 }
+                        })
+                        .to_string();
+                        sse_response(&[&c1, &c2])
+                    }
+                    4 => {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "1. 使用 Conventional Commits 格式" },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    }
+                    5 => {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "```mermaid\nflowchart TD\nA[\"Start\"] --> B[\"End\"]\n```" },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    }
+                    _ => {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_ping",
+                                        "type": "function",
+                                        "function": { "name": "ping", "arguments": "{}" }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    }
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        // 1. 启动多代理审查并等待归档完成
+        let started = executor
+            .start(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "检查常量改动",
+                "profileId": profile_id,
+            }))
+            .unwrap();
+        let task_id = started["taskId"].as_str().unwrap().to_string();
+        for _ in 0..200 {
+            let done = review_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["taskId"] == task_id && e["state"] == "completed");
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let completed_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == task_id && e["state"] == "completed")
+            .cloned()
+            .expect("review should complete");
+        let report_id = completed_ev["reportId"].as_str().unwrap();
+        // 全生命周期 taskId 与 reviewId 严格一致：完成后经由 SQLite 轮询读回仍匹配最初的 taskId。
+        assert_eq!(completed_ev["reviewId"].as_str(), Some(task_id.as_str()));
+        let persisted_tasks = executor.tasks(&ws_id).await.unwrap();
+        let persisted = persisted_tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["taskId"] == task_id)
+            .expect("persisted tasks should retain original taskId after completion");
+        assert_eq!(persisted["state"], json!("completed"));
+        assert_eq!(persisted["reportId"], json!(report_id));
+        let report = core
+            .call("reports.get", json!({ "reportId": report_id }))
+            .await
+            .unwrap();
+        assert!(
+            report["rawMarkdown"]
+                .as_str()
+                .unwrap()
+                .contains("**PASSED**")
+        );
+        assert_eq!(report["metadata"]["orchestration"]["mode"], json!("multi"));
+        assert_eq!(
+            report["metadata"]["orchestration"]["specialistCount"],
+            json!(1)
+        );
+
+        // 2. 流式提交消息生成
+        let msg_res = executor
+            .message(json!({
+                "workspaceId": ws_id,
+                "repoId": repo_id,
+                "profileId": profile_id,
+                "expectedEditVersion": 0,
+                "requestId": "req-msg-1",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            msg_res["candidate"],
+            json!("feat(core): 更新常量 x 并新增 y")
+        );
+        let phases: Vec<String> = stream_events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.phase.clone())
+            .collect();
+        assert_eq!(phases.first().map(String::as_str), Some("preparing"));
+        assert_eq!(phases.last().map(String::as_str), Some("done"));
+
+        // 3. 规则归纳
+        let infer_res = executor
+            .infer(
+                json!({
+                    "repoId": repo_id,
+                    "profileId": profile_id,
+                    "limit": 10,
+                }),
+                Some(ws_id.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            infer_res["content"]["prompt"],
+            json!("1. 使用 Conventional Commits 格式")
+        );
+
+        // 4. Mermaid 修复
+        let diag_res = executor
+            .repair_diagram(
+                json!({
+                    "profileId": profile_id,
+                    "source": "flowchart TD\nA(broken --> B",
+                    "error": "parse error",
+                }),
+                Some(ws_id.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            diag_res["source"]
+                .as_str()
+                .unwrap()
+                .starts_with("flowchart TD")
+        );
+
+        // 5. 连通性测试
+        let test_res = executor
+            .test_profile(
+                json!({
+                    "id": profile_id,
+                    "capability": "all",
+                }),
+                Some(ws_id.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_res["ok"], json!(true));
+        assert_eq!(test_res["toolsSupported"], json!(true));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_message_mid_stream_preserves_partial_text() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let saved_prof = creds
+            .save(json!({
+                "name": "SlowFake",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "fake-llm",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 10,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_prof["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let stream_events = Arc::new(Mutex::new(Vec::<MessageStreamEvent>::new()));
+        let se_c = Arc::clone(&stream_events);
+        let executor = Arc::new(Executor::new(
+            core,
+            creds,
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(move |ev| {
+                se_c.lock().unwrap().push(ev);
+            }),
+        ));
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            sock.write_all(header.as_bytes()).await.unwrap();
+            let first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"feat(ui): 流式半截内容\"}}]}\n\n";
+            let chunk = format!("{:x}\r\n{}\r\n", first.len(), first);
+            sock.write_all(chunk.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            // 挂起等待客户端取消
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let exec_c = Arc::clone(&executor);
+        let req_id = "req-cancel-1".to_string();
+        let msg_task = tokio::spawn(async move {
+            exec_c
+                .message(json!({
+                    "workspaceId": ws_id,
+                    "repoId": repo_id,
+                    "profileId": profile_id,
+                    "expectedEditVersion": 0,
+                    "requestId": req_id,
+                }))
+                .await
+        });
+
+        // 等首段 streaming 事件到达后取消
+        for _ in 0..100 {
+            if stream_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.phase == "streaming" && e.text.contains("流式半截内容"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(executor.cancel_message("req-cancel-1"));
+        let err = msg_task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "CANCELLED");
+
+        let last = stream_events.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.phase, "cancelled");
+        assert_eq!(last.text, "feat(ui): 流式半截内容");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_models_rejects_unsaved_or_cross_origin_env_credentials() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let executor = Executor::new(
+            core,
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        // 未携带已保存 profile id 时，严禁解析环境变量并发往任意地址。
+        let unsaved_err = executor
+            .list_models(
+                json!({
+                    "baseUrl": "https://attacker.example.com/v1",
+                    "authMode": "env",
+                    "envVar": "OPENAI_API_KEY"
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(unsaved_err.code, "FORBIDDEN_IPC");
+        assert_eq!(
+            unsaved_err.i18n_key.as_deref(),
+            Some("profiles.envFetchRequiresSaved")
+        );
+
+        // 已保存 env profile 跨源请求同样必须拒绝。
+        let saved = creds
+            .save(json!({
+                "name": "EnvSaved",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "model": "gpt-4o",
+                    "authMode": "env",
+                    "envVar": "OPENAI_API_KEY",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let pid = saved["id"].as_str().unwrap();
+        let cross_err = executor
+            .list_models(
+                json!({
+                    "id": pid,
+                    "baseUrl": "https://attacker.example.com/v1",
+                    "authMode": "env",
+                    "envVar": "OPENAI_API_KEY"
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cross_err.code, "FORBIDDEN_IPC");
+        assert_eq!(
+            cross_err.i18n_key.as_deref(),
+            Some("profiles.crossOriginForbidden")
+        );
+
+        // 修改了未保存的环境变量名也必须拒绝。
+        let changed_var_err = executor
+            .list_models(
+                json!({
+                    "id": pid,
+                    "baseUrl": "https://api.openai.com/v1",
+                    "authMode": "env",
+                    "envVar": "DEEPSEEK_API_KEY"
+                }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(changed_var_err.code, "FORBIDDEN_IPC");
+        assert_eq!(
+            changed_var_err.i18n_key.as_deref(),
+            Some("profiles.envFetchRequiresSaved")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_workspace_only_cancels_target_workspace_tasks() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let executor = Arc::new(Executor::new(
+            core,
+            creds,
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        ));
+
+        // 同时注册工作空间 A 与工作空间 B 的活跃辅助任务。
+        let (aux_a_id, token_a) = executor
+            .new_auxiliary_token(Some("ws-a".to_string()))
+            .unwrap();
+        let (aux_b_id, token_b) = executor
+            .new_auxiliary_token(Some("ws-b".to_string()))
+            .unwrap();
+        assert!(executor.has_active_tasks_for_workspace("ws-a"));
+        assert!(executor.has_active_tasks_for_workspace("ws-b"));
+        assert!(!executor.has_active_tasks_for_workspace("ws-c"));
+
+        // 模拟 ws-a 任务在收到取消令牌后自动清理退出。
+        let exec_a = Arc::clone(&executor);
+        let tok_a_bg = token_a.clone();
+        let aux_a_bg = aux_a_id.clone();
+        let cleanup_a = tokio::spawn(async move {
+            tok_a_bg.cancelled().await;
+            exec_a.remove_auxiliary_token(&aux_a_bg);
+        });
+
+        executor.cancel_workspace("ws-a").await;
+        cleanup_a.await.unwrap();
+
+        // ws-a 已取消并清空，ws-b 必须保持完全不受影响。
+        assert!(token_a.is_cancelled());
+        assert!(!executor.has_active_tasks_for_workspace("ws-a"));
+        assert!(!token_b.is_cancelled());
+        assert!(executor.has_active_tasks_for_workspace("ws-b"));
+
+        executor.remove_auxiliary_token(&aux_b_id);
+        assert!(!executor.has_active_tasks());
+    }
+
+    #[tokio::test]
+    async fn run_review_rejects_target_with_both_commit_and_source() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let events_sink = Arc::clone(&events);
+        let executor = Arc::new(Executor::new(
+            core,
+            creds,
+            skills,
+            Arc::new(move |ev| {
+                events_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(ev);
+            }),
+            Arc::new(|_| {}),
+        ));
+
+        let err = executor
+            .start(json!({
+                "workspaceId": "ws-1",
+                "repositories": [{
+                    "repoId": "repo-1",
+                    "commitOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "source": "working"
+                }],
+                "intent": "check",
+                "profileId": "profile-1"
+            }))
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        assert_eq!(err.i18n_key.as_deref(), Some("executor.mixedTargetTypes"));
+        assert!(!executor.has_active_tasks_for_workspace("ws-1"));
+        assert!(events.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // 字段显式为 null 不应误判为混用目标。
+        let mode = classify_review_targets(&[json!({
+            "repoId": "repo-1",
+            "commitOid": null,
+            "source": "working"
+        })])
+        .unwrap();
+        assert_eq!(mode, ReviewMode::Codebase);
+    }
+}

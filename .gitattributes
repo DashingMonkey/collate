@@ -1,0 +1,23 @@
+# 换行统一：仓库内一律 LF。
+# 主要在 macOS 上开发，Windows 只承担构建，统一 LF 可以避免跨平台 diff 噪音。
+* text=auto eol=lf
+
+# Windows 批处理必须是 CRLF，否则 cmd.exe 解析异常（当前未入库，保留规则以防后续加入）。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制资源：不做换行转换与文本 diff。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.dmg binary
+*.zip binary
+*.exe binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary

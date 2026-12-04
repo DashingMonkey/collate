@@ -1,0 +1,1271 @@
+use crate::{
+    error::{AppError, Result, invalid, invalid_i18n},
+    git::{Git, PREVIEW_BYTES, valid_oid},
+    model::*,
+    store::{Store, encode},
+    util::*,
+};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+mod operations;
+mod persistence;
+mod reviews;
+
+pub struct Service {
+    pub store: Store,
+    pub git: Option<Git>,
+    pub git_error: Option<AppError>,
+    pub session: String,
+    revision: u32,
+    histories: HashMap<String, (String, Vec<String>, usize, u32)>,
+}
+pub fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| s.len() < 1024 * 1024)
+        .ok_or_else(|| {
+            invalid_i18n(
+                "generic.missingOrInvalidParam",
+                format!("缺少或无效参数 {key}"),
+            )
+            .with_params([("key", key)])
+        })
+}
+pub fn strings(v: &Value, key: &str) -> Result<Vec<String>> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .filter(|a| a.len() <= 10000)
+        .ok_or_else(|| invalid(key))?
+        .iter()
+        .map(|s| s.as_str().map(String::from).ok_or_else(|| invalid(key)))
+        .collect()
+}
+pub fn number(v: &Value, key: &str) -> Result<u32> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| invalid(key))
+}
+pub fn optional_string<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+pub fn value<T: serde::Serialize>(v: T) -> Result<Value> {
+    Ok(serde_json::to_value(v)?)
+}
+
+impl Service {
+    pub fn open(root: &Path) -> Result<Self> {
+        let store = Store::open(root)?;
+        let setting = store.setting("gitPath")?;
+        let (git, git_error) = match Git::locate(setting.as_str()) {
+            Ok(g) => (Some(g), None),
+            Err(e) => (None, Some(e)),
+        };
+        let service = Self {
+            store,
+            git,
+            git_error,
+            session: id(),
+            revision: 0,
+            histories: HashMap::new(),
+        };
+        service.seed_rules()?;
+        if service.store.setting("consistencyMode")?.is_null() {
+            service
+                .store
+                .set_setting("consistencyMode", &json!("normal-verify"))?;
+        }
+        Ok(service)
+    }
+    pub fn git(&self) -> Result<&Git> {
+        self.git.as_ref().ok_or_else(|| {
+            self.git_error
+                .clone()
+                .unwrap_or_else(|| AppError::i18n("GIT_NOT_FOUND", "git.unavailable", "Git 不可用"))
+        })
+    }
+    pub fn handle(&mut self, method: &str, p: Value) -> Result<Value> {
+        if !p.is_object() {
+            return Err(invalid_i18n("core.paramsMustBeObject", "params 必须是对象"));
+        }
+        match method {
+            "core.hello" => {
+                if p["protocolMajor"] != 1 {
+                    return Err(AppError::i18n(
+                        "PROTOCOL_MISMATCH",
+                        "core.protocolMajorMismatch",
+                        "Core 协议主版本不兼容",
+                    ));
+                }
+                Ok(
+                    json!({"protocolMajor":1,"protocolMinor":0,"coreSessionId":self.session,"coreBuildId":env!("CARGO_PKG_VERSION"),"dbSchemaVersion":3,"platform":std::env::consts::OS,"supportedMethods":METHODS,"limits":{"maxFrameBytes":1048576,"maxResponseFrameBytes":33554432,"maxChunkBytes":196608,"maxPageSize":100}}),
+                )
+            }
+            "app.capabilities" => Ok(
+                json!({"git":self.git.as_ref().map(|g|json!({"path":display_path(&g.executable),"version":g.version})),"gitError":self.git_error,"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION")}),
+            ),
+            "settings.get" => self.store.setting(string(&p, "key")?),
+            "settings.set" => {
+                let key = string(&p, "key")?;
+                if key == "gitPath" {
+                    return Err(AppError::i18n(
+                        "FORBIDDEN_IPC",
+                        "settings.forbiddenKey",
+                        "不允许直接读写该设置项",
+                    ));
+                }
+                self.store.set_setting(key, &p["value"])?;
+                Ok(Value::Null)
+            }
+            "git.configure" => {
+                let custom = optional_string(&p, "path").filter(|s| !s.is_empty());
+                self.store.set_setting("gitPath", &json!(custom))?;
+                match Git::locate(custom) {
+                    Ok(g) => {
+                        self.git = Some(g);
+                        self.git_error = None;
+                    }
+                    Err(e) => {
+                        self.git = None;
+                        self.git_error = Some(e);
+                    }
+                }
+                self.handle("app.capabilities", json!({}))
+            }
+            "workspace.open" => self.open_workspace(string(&p, "path")?),
+            "workspace.list" => value(self.workspaces()?),
+            "workspace.forget" => {
+                self.store.db.execute(
+                    "UPDATE workspaces SET forgotten_at=?1 WHERE id=?2",
+                    params![now(), string(&p, "workspaceId")?],
+                )?;
+                Ok(Value::Null)
+            }
+            "repository.discover" => self.discover(string(&p, "workspaceId")?),
+            "repository.list" => value(self.repositories(string(&p, "workspaceId")?)?),
+            "repository.tree" => self.repository_tree(&p),
+            "files.list" => self.list_files(
+                string(&p, "workspaceId")?,
+                optional_string(&p, "pathKey"),
+                p["showIgnored"] == true,
+            ),
+            "files.read" => {
+                let ws = string(&p, "workspaceId")?;
+                let root = self.workspace_root(ws)?;
+                let path = self.store.path(ws, string(&p, "pathKey")?)?;
+                // Ordinary Explorer is also usable when Git is missing.
+                value(self.read_working(&root, &path)?)
+            }
+            "git.status" => {
+                self.revision = self.revision.wrapping_add(1);
+                value(self.git()?.status(
+                    &self.store,
+                    string(&p, "repoId")?,
+                    &self.session,
+                    self.revision,
+                )?)
+            }
+            "git.diff" => {
+                let group = string(&p, "group")?;
+                if !["index", "worktree", "untracked"].contains(&group) {
+                    return Err(invalid("group"));
+                }
+                value(self.git()?.file_diff(
+                    &self.store,
+                    string(&p, "repoId")?,
+                    string(&p, "pathKey")?,
+                    group,
+                    optional_string(&p, "oldPathKey"),
+                )?)
+            }
+            "git.stage" | "git.unstage" => self.stage_operation(&p, method == "git.unstage"),
+            "git.history" => self.history(&p),
+            "git.commitSamples" => self.commit_samples(&p),
+            "git.commitFiles" => {
+                value(self.commit_files(string(&p, "repoId")?, string(&p, "commitOid")?)?)
+            }
+            "git.commitDetail" => {
+                value(self.commit_detail(string(&p, "repoId")?, string(&p, "commitOid")?)?)
+            }
+            "git.commitDiff" => {
+                let repo = string(&p, "repoId")?;
+                let oid = string(&p, "commitOid")?;
+                let key = string(&p, "pathKey")?;
+                let files = self.commit_files(repo, oid)?;
+                let file = files
+                    .into_iter()
+                    .find(|f| f.path_key == key)
+                    .ok_or_else(|| invalid_i18n("git.fileNotInCommit", "文件不属于所选提交"))?;
+                let root = Git::paths(&self.store, repo)?.root;
+                let read = |c: Content| -> Result<Content> {
+                    match c.git_oid {
+                        Some(oid) => self.git()?.object(&self.store, &root, &oid, &c.mode, false),
+                        None => Ok(c),
+                    }
+                };
+                value(Diff {
+                    before: read(file.before)?,
+                    after: read(file.after)?,
+                    path: file.display_path,
+                    old_path: file.old_display_path,
+                })
+            }
+            "snapshot.captureBatch" => self.capture_batch(&p),
+            "snapshot.get" => value(self.snapshot(string(&p, "snapshotId")?)?),
+            "snapshot.diff" => {
+                let snapshot = self.snapshot(string(&p, "snapshotId")?)?;
+                let file = snapshot
+                    .files
+                    .iter()
+                    .find(|f| Some(f.path_key.as_str()) == p["pathKey"].as_str())
+                    .ok_or_else(|| {
+                        invalid_i18n("snapshot.fileNotInSnapshot", "快照不包含该文件")
+                    })?;
+                value(Diff {
+                    before: self.store.hydrate(&file.before, PREVIEW_BYTES)?,
+                    after: self.store.hydrate(&file.after, PREVIEW_BYTES)?,
+                    path: file.display_path.clone(),
+                    old_path: file.old_display_path.clone(),
+                })
+            }
+            "rules.get" => value(self.rule(
+                optional_string(&p, "repoId"),
+                optional_string(&p, "kind").unwrap_or("message"),
+            )?),
+            "rules.save" => self.save_rule(&p),
+            "rules.reset" => {
+                self.store.db.execute("DELETE FROM rule_bindings WHERE repo_id=?1 AND rule_kind=?2 AND version=?3",params![string(&p,"repoId")?,string(&p,"kind")?,number(&p,"expectedVersion")?])?.eq(&1).then_some(()).ok_or_else(||AppError::i18n("STATE_CHANGED","rules.updatedReload","规则已更新，请重新加载"))?;
+                Ok(Value::Null)
+            }
+            "messages.getDraft" => value(self.draft(string(&p, "repoId")?)?),
+            "messages.saveDraft" => self.save_draft(&p),
+            "profiles.list"
+            | "profiles.save"
+            | "profiles.disable"
+            | "profiles.secretRef"
+            | "profiles.secretRefs"
+            | "profiles.secretMap"
+            | "profiles.credential" => self.profiles(method, &p),
+            "reviews.create" | "reviews.finish" | "reviews.fail" | "reviews.cancel"
+            | "reviews.inspect" | "reviews.listTasks" | "reviews.skip" => {
+                self.review_method(method, &p)
+            }
+            "reports.list"
+            | "reports.get"
+            | "reports.delete"
+            | "reports.deleteBatch"
+            | "reports.readFile" => self.report_method(method, &p),
+            "context.list" | "context.read" | "context.search" => self.context_method(method, &p),
+            "runs.create" | "runs.finish" | "runs.get" => self.run_method(method, &p),
+            "commits.prepare" => self.prepare_commit(&p),
+            "commits.execute" => self.execute_commit(&p),
+            "git.fetch" | "git.pull" | "git.push" => self.sync_operation(method, &p),
+            "git.reset" => self.reset_operation(&p),
+            "operations.inspect" => value(self.operation(string(&p, "operationId")?)?),
+            "operations.list" => self.list_operations(optional_string(&p, "repoId")),
+            "operations.reconcile" => self.reconcile(&p),
+            _ => Err(AppError::i18n(
+                "UNSUPPORTED_CAPABILITY",
+                "generic.unimplementedMethod",
+                format!("未实现的业务方法：{method}"),
+            )
+            .with_params([("method", method)])),
+        }
+    }
+    pub fn workspace_root(&self, ws: &str) -> Result<PathBuf> {
+        let bytes: Vec<u8> = self
+            .store
+            .db
+            .query_row(
+                "SELECT root_path_bytes FROM workspaces WHERE id=?1",
+                [ws],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| AppError::i18n("NOT_FOUND", "workspace.notFound", "工作空间不存在"))?;
+        Ok(PathBuf::from(os(&bytes)))
+    }
+    fn open_workspace(&self, path: &str) -> Result<Value> {
+        let root = Path::new(path).canonicalize()?;
+        if !root.is_dir() {
+            return Err(invalid_i18n("workspace.selectDirectory", "请选择目录"));
+        }
+        let raw_path = raw(root.as_os_str());
+        let identity = digest(&raw_path);
+        let existing: Option<String> = self
+            .store
+            .db
+            .query_row(
+                "SELECT id FROM workspaces WHERE root_identity=?1",
+                [&identity],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let ws = existing.unwrap_or_else(id);
+        let t = now();
+        let name = root
+            .file_name()
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy();
+        self.store.db.execute("INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(root_identity) DO UPDATE SET display_name=excluded.display_name,root_display_path=excluded.root_display_path,forgotten_at=NULL,availability='available',updated_at=excluded.updated_at",params![ws,name,display_path(&root),raw_path,identity,t])?;
+        let discovery = self.discover(&ws);
+        Ok(json!({"workspaceId":ws,"discovery":discovery.as_ref().ok(),"error":discovery.err()}))
+    }
+    fn register_repository(
+        &self,
+        ws: &str,
+        git: &Git,
+        ws_root: &Path,
+        dir: &Path,
+        sort_order: usize,
+    ) -> Result<Option<String>> {
+        let (paths, format) = git.identity(dir)?;
+        if !paths.root.starts_with(ws_root) || !within_default_scan_depth(ws_root, &paths.root) {
+            return Ok(None);
+        }
+        let identity = digest(&raw(paths.root.as_os_str()));
+        let existing: Option<String> = self
+            .store
+            .db
+            .query_row(
+                "SELECT id FROM repositories WHERE worktree_identity=?1",
+                [&identity],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let repo = existing.unwrap_or_else(id);
+        let mut unsupported = Vec::new();
+        if git
+            .optional(&paths.root, &["config", "--bool", "core.sparseCheckout"])
+            .as_deref()
+            == Some("true")
+        {
+            unsupported.push("sparse-checkout");
+        }
+        if paths.root.join(".gitmodules").exists() {
+            unsupported.push("submodule");
+        }
+        let t = now();
+        self.store.db.execute(
+            "INSERT INTO repositories VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(worktree_identity) DO UPDATE SET display_name=excluded.display_name,root_display_path=excluded.root_display_path,git_dir_bytes=excluded.git_dir_bytes,common_dir_identity=excluded.common_dir_identity,common_dir_bytes=excluded.common_dir_bytes,capabilities_json=excluded.capabilities_json,updated_at=excluded.updated_at",
+            params![
+                repo,
+                paths.root.file_name().unwrap_or_default().to_string_lossy(),
+                display_path(&paths.root),
+                raw(paths.root.as_os_str()),
+                identity,
+                raw(paths.git_dir.as_os_str()),
+                digest(&raw(paths.common_dir.as_os_str())),
+                raw(paths.common_dir.as_os_str()),
+                format,
+                json!({"unsupportedFeatures":unsupported}).to_string(),
+                t
+            ],
+        )?;
+        let sort_order = i64::try_from(sort_order)
+            .map_err(|e| AppError::new("INVALID_ARGUMENT", e.to_string()))?;
+        self.store.db.execute(
+            "INSERT INTO workspace_repositories VALUES (?1,?2,?3) ON CONFLICT(workspace_id,repo_id) DO UPDATE SET sort_order=excluded.sort_order",
+            params![ws, repo, sort_order],
+        )?;
+        Ok(Some(repo))
+    }
+    fn prune_missing_repositories(&self, ws: &str) -> Result<usize> {
+        let Some(ws_dir) = self
+            .workspace_root(ws)
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|p| p.is_dir())
+        else {
+            // 工作空间根目录当前不可达（如外接盘或网络盘未挂载），禁止误判为仓库已删而清空绑定。
+            return Ok(0);
+        };
+        let mut stmt = self.store.db.prepare(
+            "SELECT r.id, r.root_path_bytes, r.git_dir_bytes \
+             FROM repositories r \
+             JOIN workspace_repositories w ON w.repo_id = r.id \
+             WHERE w.workspace_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map([ws], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut removed = 0usize;
+        for (repo_id, root_bytes, git_dir_bytes) in rows {
+            let root = PathBuf::from(os(&root_bytes));
+            let git_dir = PathBuf::from(os(&git_dir_bytes));
+            let out_of_depth = !within_default_scan_depth(&ws_dir, &root);
+            if repository_is_missing_on_disk(&root, &git_dir) || out_of_depth {
+                removed += self.store.db.execute(
+                    "DELETE FROM workspace_repositories WHERE workspace_id = ?1 AND repo_id = ?2",
+                    params![ws, repo_id],
+                )?;
+            }
+        }
+        Ok(removed)
+    }
+    /// 与磁盘上两层目录（工作空间根 + 直接子目录）轻量同步仓库列表：
+    /// 1. 仅当工作空间根目录可达时，移除已删除（或已删 `.git` / 超出默认两层深度）的仓库绑定；
+    /// 2. 仅对磁盘上新出现的 `.git` 目录调用 Git 身份校验并登记，已有仓库零 Git 子进程开销。
+    fn sync_workspace_repositories(&self, ws: &str) -> Result<()> {
+        let Some(ws_dir) = self
+            .workspace_root(ws)?
+            .canonicalize()
+            .ok()
+            .filter(|p| p.is_dir())
+        else {
+            // 工作空间根目录当前不可达（如外接盘或网络盘未挂载），保留已有仓库绑定。
+            return Ok(());
+        };
+        let mut stmt = self.store.db.prepare(
+            "SELECT r.id, r.root_path_bytes, r.git_dir_bytes, w.sort_order \
+             FROM repositories r \
+             JOIN workspace_repositories w ON w.repo_id = r.id \
+             WHERE w.workspace_id = ?1 \
+             ORDER BY w.sort_order, r.display_name",
+        )?;
+        let rows = stmt
+            .query_map([ws], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut known_roots = std::collections::HashSet::new();
+        let mut next_order = 0usize;
+        for (repo_id, root_bytes, git_dir_bytes, sort_order) in rows {
+            let root = PathBuf::from(os(&root_bytes));
+            let git_dir = PathBuf::from(os(&git_dir_bytes));
+            let out_of_depth = !within_default_scan_depth(&ws_dir, &root);
+            if repository_is_missing_on_disk(&root, &git_dir) || out_of_depth {
+                self.store.db.execute(
+                    "DELETE FROM workspace_repositories WHERE workspace_id = ?1 AND repo_id = ?2",
+                    params![ws, repo_id],
+                )?;
+                continue;
+            }
+            known_roots.insert(root_bytes);
+            if let Ok(order) = usize::try_from(sort_order) {
+                next_order = next_order.max(order.saturating_add(1));
+            }
+        }
+
+        let Some(git) = &self.git else {
+            return Ok(());
+        };
+        let mut candidates = Vec::new();
+        if ws_dir.join(".git").exists() {
+            candidates.push(ws_dir.clone());
+        }
+        if let Ok(entries) = fs::read_dir(&ws_dir) {
+            let mut children = Vec::new();
+            for entry in entries.flatten() {
+                let Ok(ty) = entry.file_type() else {
+                    continue;
+                };
+                if !ty.is_dir() || ty.is_symlink() || should_skip_scan_dir(&entry.file_name()) {
+                    continue;
+                }
+                let child = entry.path();
+                if child.join(".git").exists() {
+                    children.push(child);
+                }
+            }
+            children.sort();
+            candidates.extend(children);
+        }
+        for candidate in candidates {
+            let Ok(canon) = candidate.canonicalize() else {
+                continue;
+            };
+            let raw_bytes = raw(canon.as_os_str());
+            if known_roots.contains(&raw_bytes) {
+                continue;
+            }
+            if let Ok(Some(_)) = self.register_repository(ws, git, &ws_dir, &canon, next_order) {
+                known_roots.insert(raw_bytes);
+                next_order += 1;
+            }
+        }
+        Ok(())
+    }
+    fn workspaces(&self) -> Result<Vec<Workspace>> {
+        let mut stmt=self.store.db.prepare("SELECT id,display_name,root_display_path,created_at,forgotten_at FROM workspaces ORDER BY updated_at DESC")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut all = Vec::new();
+        for (id, name, path, created, forgotten) in rows {
+            if forgotten.is_none() {
+                self.prune_missing_repositories(&id)?;
+            }
+            let mut ids=self.store.db.prepare("SELECT repo_id FROM workspace_repositories WHERE workspace_id=?1 ORDER BY sort_order,repo_id")?;
+            all.push(Workspace {
+                id: id.clone(),
+                display_name: name,
+                availability: if self.workspace_root(&id)?.exists() {
+                    "available"
+                } else {
+                    "missing"
+                }
+                .into(),
+                root_display_path: strip_windows_verbatim(&path),
+                repository_ids: ids
+                    .query_map([&id], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?,
+                created_at: created,
+                forgotten: forgotten.is_some(),
+            });
+        }
+        Ok(all)
+    }
+    pub fn repositories(&self, ws: &str) -> Result<Vec<Repository>> {
+        self.sync_workspace_repositories(ws)?;
+        let mut stmt=self.store.db.prepare("SELECT r.id,r.display_name,r.root_display_path,r.common_dir_identity,r.object_format,r.capabilities_json FROM repositories r JOIN workspace_repositories w ON w.repo_id=r.id WHERE w.workspace_id=?1 ORDER BY w.sort_order,r.display_name")?;
+        let rows = stmt.query_map([ws], |r| {
+            Ok(Repository {
+                id: r.get(0)?,
+                display_name: r.get(1)?,
+                root_display_path: strip_windows_verbatim(&r.get::<_, String>(2)?),
+                common_directory_identity: r.get(3)?,
+                object_format: r.get(4)?,
+                unsupported_features: serde_json::from_str::<Value>(&r.get::<_, String>(5)?)
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v["unsupportedFeatures"].clone()).ok())
+                    .unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+    fn discover(&self, ws: &str) -> Result<Value> {
+        let git = self.git()?;
+        let root = self.workspace_root(ws)?.canonicalize()?;
+        let mut queue = VecDeque::from([(root.clone(), 0usize)]);
+        let mut count = 0;
+        let start = Instant::now();
+        let mut limitations = Vec::new();
+        let mut found = Vec::new();
+        while let Some((dir, depth)) = queue.pop_front() {
+            count += 1;
+            if count > 10000 || start.elapsed() > Duration::from_secs(8) {
+                limitations.push("扫描达到工程限制，可重新扫描或打开更小目录".to_string());
+                break;
+            }
+            if dir == root || dir.join(".git").exists() {
+                match self.register_repository(ws, git, &root, &dir, found.len()) {
+                    Ok(Some(repo)) => {
+                        if !found.contains(&repo) {
+                            found.push(repo);
+                        }
+                    }
+                    Ok(None) => limitations
+                        .push("当前目录位于外部仓库内部；请打开仓库根目录，未扩大访问范围".into()),
+                    Err(e) if dir.join(".git").exists() => limitations.push(e.message),
+                    Err(_) => {}
+                }
+            }
+            if depth >= DEFAULT_SCAN_MAX_DEPTH {
+                continue;
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => {
+                    limitations.push(format!("无法读取目录：{}", display_path(&dir)));
+                    continue;
+                }
+            };
+            let mut children = Vec::new();
+            for entry in entries.flatten() {
+                let ty = match entry.file_type() {
+                    Ok(ty) => ty,
+                    Err(_) => {
+                        limitations
+                            .push(format!("无法读取目录条目：{}", display_path(&entry.path())));
+                        continue;
+                    }
+                };
+                if !ty.is_dir() || ty.is_symlink() || should_skip_scan_dir(&entry.file_name()) {
+                    continue;
+                }
+                children.push(entry.path());
+            }
+            children.sort();
+            for child in children {
+                queue.push_back((child, depth + 1));
+            }
+        }
+        // 同步清理已不在当前工作空间两层范围内的仓库绑定（保留 repositories 主表以维系历史报告与快照）。
+        if limitations.is_empty() {
+            let found_set: std::collections::HashSet<&str> =
+                found.iter().map(String::as_str).collect();
+            let mut stmt = self
+                .store
+                .db
+                .prepare("SELECT repo_id FROM workspace_repositories WHERE workspace_id=?1")?;
+            let existing_ids = stmt
+                .query_map([ws], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for old_id in existing_ids {
+                if !found_set.contains(old_id.as_str()) {
+                    self.store.db.execute(
+                        "DELETE FROM workspace_repositories WHERE workspace_id=?1 AND repo_id=?2",
+                        params![ws, old_id],
+                    )?;
+                }
+            }
+        } else {
+            self.prune_missing_repositories(ws)?;
+        }
+        Ok(
+            json!({"repositoryIds":found,"complete":limitations.is_empty(),"limitations":limitations,"directoriesScanned":count}),
+        )
+    }
+    fn list_files(&self, ws: &str, key: Option<&str>, show_ignored: bool) -> Result<Value> {
+        let root = self.workspace_root(ws)?;
+        let dir = if let Some(key) = key {
+            let path = checked_path(&root, &self.store.path(ws, key)?)?;
+            if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "workspace.symlinkDirForbidden",
+                    "不遍历链接目录",
+                ));
+            }
+            path
+        } else {
+            root.clone()
+        };
+        let repos = self.repositories(ws)?;
+        let repo_roots: Vec<PathBuf> = repos
+            .iter()
+            .filter_map(|repo| Git::paths(&self.store, &repo.id).ok().map(|p| p.root))
+            .collect();
+        let mut pending: Vec<(Vec<u8>, String, String, bool, bool)> = Vec::new();
+        let capability = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+        let relative_directory = dir.strip_prefix(&root).unwrap_or(Path::new("."));
+        let relative_directory = if relative_directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative_directory
+        };
+        for entry in capability.read_dir(relative_directory)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if pending.len() >= 10000 {
+                return Err(AppError::i18n(
+                    "CONTENT_LIMIT",
+                    "workspace.tooManyDirEntries",
+                    "目录条目过多，请缩小范围",
+                ));
+            }
+            let path = dir.join(entry.file_name());
+            let relative = path
+                .strip_prefix(&root)
+                .map_err(|_| invalid_i18n("workspace.pathOutOfBounds", "路径越界"))?;
+            let ty = entry.file_type()?;
+            pending.push((
+                raw(relative.as_os_str()),
+                entry.file_name().to_string_lossy().into(),
+                relative.to_string_lossy().into(),
+                ty.is_dir(),
+                ty.is_symlink(),
+            ));
+        }
+        // 单事务批量生成 path_tokens，并在内存中复用原始相对路径，避免逐项刷盘与二次 DB 往返。
+        let raw_refs: Vec<&[u8]> = pending
+            .iter()
+            .map(|(raw_rel, ..)| raw_rel.as_slice())
+            .collect();
+        let keys = self.store.tokens(ws, &raw_refs)?;
+        let mut result: Vec<FileNode> = pending
+            .iter()
+            .zip(keys)
+            .map(
+                |((_, name, display_path, directory, symlink), path_key)| FileNode {
+                    path_key,
+                    name: name.clone(),
+                    display_path: display_path.clone(),
+                    directory: *directory,
+                    symlink: *symlink,
+                    ignored: false,
+                },
+            )
+            .collect();
+        if let Some(git) = &self.git {
+            let mut groups = std::collections::HashMap::<PathBuf, Vec<(usize, Vec<u8>)>>::new();
+            for (index, (raw_rel, ..)) in pending.iter().enumerate() {
+                let path = root.join(os(raw_rel));
+                if let Some(repo_root) = repo_roots
+                    .iter()
+                    .filter(|repo_root| path.starts_with(repo_root))
+                    .max_by_key(|repo_root| repo_root.as_os_str().len())
+                {
+                    let relative = path
+                        .strip_prefix(repo_root)
+                        .map_err(|_| invalid_i18n("workspace.pathOutOfBounds", "路径越界"))?;
+                    if relative.as_os_str().is_empty() {
+                        continue;
+                    }
+                    groups
+                        .entry(repo_root.clone())
+                        .or_default()
+                        .push((index, raw(relative.as_os_str())));
+                }
+            }
+            for (repo, paths) in groups {
+                let mut input = Vec::new();
+                for (_, path) in &paths {
+                    input.extend_from_slice(path);
+                    input.push(0);
+                }
+                let out = git.run(
+                    &repo,
+                    &["check-ignore", "--stdin", "-z"],
+                    Some(&input),
+                    false,
+                )?;
+                if !out.success && !out.stderr.trim().is_empty() {
+                    return Err(crate::git::git_error(&out.stderr));
+                }
+                let ignored: std::collections::HashSet<_> = out
+                    .stdout
+                    .split(|byte| *byte == 0)
+                    .filter(|path| !path.is_empty())
+                    .collect();
+                for (index, path) in paths {
+                    result[index].ignored = ignored.contains(path.as_slice());
+                }
+            }
+        }
+        result.retain(|node| show_ignored || !node.ignored);
+        result.sort_by(|a, b| {
+            b.directory
+                .cmp(&a.directory)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        value(result)
+    }
+    fn read_working(&self, root: &Path, path: &[u8]) -> Result<Content> {
+        // working_file 只读本地文件、不执行任何命令，Git 缺失时同样可用。
+        Git::working_file(root, path)
+    }
+    fn history(&mut self, p: &Value) -> Result<Value> {
+        let repo = string(p, "repoId")?.to_string();
+        let root = Git::paths(&self.store, &repo)?.root;
+        let generation = number(p, "generation")?;
+        let (query, tips, offset) = if let Some(cursor) = optional_string(p, "cursor") {
+            let (owner, tips, offset, query_generation) =
+                self.histories.remove(cursor).ok_or_else(|| {
+                    AppError::i18n(
+                        "STATE_CHANGED",
+                        "git.historyCursorExpired",
+                        "历史游标已失效，请刷新",
+                    )
+                })?;
+            if owner != repo || query_generation != generation {
+                return Err(invalid_i18n(
+                    "git.historyCursorMismatch",
+                    "历史游标不属于此查询",
+                ));
+            }
+            (id(), tips, offset)
+        } else {
+            let tips = if p["scope"] == "all" {
+                let refs = self.git()?.text(
+                    &root,
+                    &[
+                        "for-each-ref",
+                        "--format=%(objectname)",
+                        "refs/heads",
+                        "refs/remotes",
+                        "refs/tags",
+                    ],
+                )?;
+                let mut tips: Vec<String> = refs.lines().map(String::from).collect();
+                if let Some(head) = self.git()?.head(&root) {
+                    tips.push(head);
+                }
+                tips.sort();
+                tips.dedup();
+                tips
+            } else {
+                self.git()?.head(&root).into_iter().collect()
+            };
+            (id(), tips, 0)
+        };
+        if tips.is_empty() {
+            return value(HistoryPage {
+                commits: vec![],
+                next_cursor: None,
+                generation,
+            });
+        }
+        let mut args = vec![
+            "log".to_string(),
+            "--topo-order".into(),
+            "--decorate=full".into(),
+            "-z".into(),
+            "--format=%H%x00%P%x00%an%x00%aI%x00%D%x00%s".into(),
+            "--max-count=101".into(),
+            format!("--skip={offset}"),
+        ];
+        args.extend(tips.clone());
+        args.push("--".into());
+        let bytes = self.git()?.bytes(&root, &args)?;
+        let fields: Vec<_> = bytes.split(|b| *b == 0).collect();
+        let mut commits = Vec::new();
+        for group in fields.chunks(6) {
+            if group.len() < 6 || group[0].is_empty() {
+                continue;
+            }
+            let text = |i| String::from_utf8_lossy(group[i]).into_owned();
+            commits.push(HistoryCommit {
+                oid: text(0),
+                parents: text(1).split_whitespace().map(String::from).collect(),
+                author: text(2),
+                time: text(3),
+                refs: text(4),
+                subject: text(5),
+            });
+        }
+        let next = if commits.len() > 100 {
+            commits.truncate(100);
+            if self.histories.len() >= 128 {
+                self.histories.clear();
+            }
+            self.histories
+                .insert(query.clone(), (repo, tips, offset + 100, generation));
+            Some(query)
+        } else {
+            None
+        };
+        value(HistoryPage {
+            commits,
+            next_cursor: next,
+            generation,
+        })
+    }
+    fn commit_files(&self, repo: &str, oid: &str) -> Result<Vec<SnapshotFile>> {
+        valid_oid(oid)?;
+        let git = self.git()?;
+        let root = Git::paths(&self.store, repo)?.root;
+        let parent = match git.optional(&root, &["rev-parse", "--verify", &format!("{oid}^1")]) {
+            Some(p) => p,
+            None => git.empty_tree(&root)?,
+        };
+        git.changes(&root, &parent, oid)?
+            .into_iter()
+            .map(|f| {
+                Ok(SnapshotFile {
+                    path_key: self.store.token(repo, &f.path)?,
+                    display_path: String::from_utf8_lossy(&f.path).into(),
+                    old_path_key: f
+                        .old_path
+                        .as_ref()
+                        .map(|p| self.store.token(repo, p))
+                        .transpose()?,
+                    old_display_path: f
+                        .old_path
+                        .as_ref()
+                        .map(|p| String::from_utf8_lossy(p).into()),
+                    change: f.change,
+                    before: object_metadata(&f.before_oid, &f.before_mode),
+                    after: object_metadata(&f.after_oid, &f.after_mode),
+                })
+            })
+            .collect()
+    }
+    fn commit_detail(&self, repo: &str, oid: &str) -> Result<CommitDetail> {
+        valid_oid(oid)?;
+        let git = self.git()?;
+        let root = Git::paths(&self.store, repo)?.root;
+        let (meta_bytes, stat_bytes) = std::thread::scope(|s| {
+            let meta = s.spawn(|| {
+                git.bytes(
+                    &root,
+                    &[
+                        "log",
+                        "-1",
+                        "--decorate=full",
+                        "-z",
+                        "--format=%H%x00%an%x00%ae%x00%aI%x00%P%x00%D%x00%s%x00%B",
+                        oid,
+                    ],
+                )
+            });
+            let stat = s.spawn(|| git.bytes(&root, &["show", "--stat", "--format=", oid]));
+            let meta_out = meta.join().map_err(|_| {
+                AppError::i18n(
+                    "INTERNAL_ERROR",
+                    "git.readerThreadError",
+                    "Git 读取线程异常",
+                )
+            })??;
+            let stat_out = stat.join().map_err(|_| {
+                AppError::i18n(
+                    "INTERNAL_ERROR",
+                    "git.readerThreadError",
+                    "Git 读取线程异常",
+                )
+            })??;
+            Ok::<_, AppError>((meta_out, stat_out))
+        })?;
+        let fields: Vec<_> = meta_bytes.split(|b| *b == 0).collect();
+        if fields.len() < 8 || fields[0].is_empty() {
+            return Err(AppError::i18n(
+                "GIT_PARSE_ERROR",
+                "git.commitDetailParseFailed",
+                "无法解析提交详情",
+            ));
+        }
+        let field = |i: usize| String::from_utf8_lossy(fields[i]).into_owned();
+        let truncate_chars =
+            |text: &str, max_chars: usize| -> String { text.chars().take(max_chars).collect() };
+        let message = truncate_chars(field(7).trim(), 8000);
+        let stat = truncate_chars(String::from_utf8_lossy(&stat_bytes).trim(), 12000);
+        Ok(CommitDetail {
+            oid: field(0),
+            author: field(1),
+            email: field(2),
+            time: field(3),
+            parents: field(4).split_whitespace().map(String::from).collect(),
+            refs: field(5),
+            subject: field(6),
+            message,
+            stat,
+        })
+    }
+    /// 采集最近若干条非合并提交的完整提交消息与改动文件路径，仅供主进程执行规则归纳。
+    fn commit_samples(&self, p: &Value) -> Result<Value> {
+        let repo = string(p, "repoId")?;
+        let limit = p
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, 100) as usize;
+        let repo_name: String = self
+            .store
+            .db
+            .query_row(
+                "SELECT display_name FROM repositories WHERE id=?1",
+                [repo],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                AppError::i18n(
+                    "REPOSITORY_UNAVAILABLE",
+                    "git.repoNotRegistered",
+                    "仓库未登记",
+                )
+            })?;
+        let git = self.git()?;
+        let paths = git.validate_identity(&self.store, repo)?;
+        let Some(head) = git.head(&paths.root) else {
+            return Ok(json!({ "repoName": repo_name, "samples": [] }));
+        };
+        let max_count = format!("--max-count={limit}");
+        let (msg_bytes, files_bytes) = std::thread::scope(|s| {
+            let msg = s.spawn(|| {
+                git.bytes(
+                    &paths.root,
+                    &[
+                        "log",
+                        "--no-merges",
+                        &max_count,
+                        "-z",
+                        "--format=%H%x00%s%x00%B",
+                        &head,
+                        "--",
+                    ],
+                )
+            });
+            let files = s.spawn(|| {
+                git.bytes(
+                    &paths.root,
+                    &[
+                        "log",
+                        "--no-merges",
+                        &max_count,
+                        "-z",
+                        "--name-only",
+                        "--format=%x1e%H",
+                        &head,
+                        "--",
+                    ],
+                )
+            });
+            let msg_out = msg.join().map_err(|_| {
+                AppError::i18n(
+                    "INTERNAL_ERROR",
+                    "git.readerThreadError",
+                    "Git 读取线程异常",
+                )
+            })??;
+            let files_out = files.join().map_err(|_| {
+                AppError::i18n(
+                    "INTERNAL_ERROR",
+                    "git.readerThreadError",
+                    "Git 读取线程异常",
+                )
+            })??;
+            Ok::<_, AppError>((msg_out, files_out))
+        })?;
+
+        let raw_fields: Vec<_> = msg_bytes.split(|b| *b == 0).collect();
+        let mut entries: Vec<(String, String, String)> = Vec::new();
+        let mut known_oids = std::collections::HashSet::new();
+        for group in raw_fields.chunks(3) {
+            if group.len() < 3 || group[0].is_empty() {
+                continue;
+            }
+            let oid = String::from_utf8_lossy(group[0]).into_owned();
+            let subject = String::from_utf8_lossy(group[1]).trim().to_string();
+            let message: String = String::from_utf8_lossy(group[2])
+                .trim()
+                .chars()
+                .take(2000)
+                .collect();
+            known_oids.insert(oid.clone());
+            entries.push((oid, subject, message));
+        }
+
+        let mut files_by_oid: HashMap<String, (Vec<String>, usize)> = HashMap::new();
+        let mut current_oid: Option<String> = None;
+        let mut expect_first_file = false;
+        for token in files_bytes.split(|b| *b == 0) {
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(rest) = token.strip_prefix(&[0x1e])
+                && let Ok(oid) = std::str::from_utf8(rest)
+                && known_oids.contains(oid)
+            {
+                current_oid = Some(oid.to_string());
+                expect_first_file = true;
+                continue;
+            }
+            if let Some(oid) = current_oid.as_deref() {
+                let raw_path = if expect_first_file {
+                    expect_first_file = false;
+                    token.strip_prefix(b"\n").unwrap_or(token)
+                } else {
+                    token
+                };
+                if raw_path.is_empty() {
+                    continue;
+                }
+                let entry = files_by_oid.entry(oid.to_string()).or_default();
+                entry.1 += 1;
+                if entry.0.len() < 30 {
+                    entry.0.push(String::from_utf8_lossy(raw_path).into_owned());
+                }
+            }
+        }
+
+        let samples: Vec<Value> = entries
+            .into_iter()
+            .map(|(oid, subject, message)| {
+                let (files, file_count) = files_by_oid.remove(&oid).unwrap_or_default();
+                json!({
+                    "oid": oid,
+                    "subject": subject,
+                    "message": message,
+                    "files": files,
+                    "fileCount": file_count,
+                })
+            })
+            .collect();
+        Ok(json!({ "repoName": repo_name, "samples": samples }))
+    }
+}
+
+/// 默认仓库扫描最大深度：1 表示仅扫描工作空间根目录（第 1 层）与直接子目录（第 2 层），
+/// 对齐 VS Code (`git.repositoryScanMaxDepth = 1`) 与 dsh-git-panel，
+/// 避免将深层嵌套的上游克隆或子目录测试仓库混入工作台。
+const DEFAULT_SCAN_MAX_DEPTH: usize = 1;
+const SKIP_SCAN_DIRS: &[&str] = &[
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "coverage",
+    "vendor",
+    "venv",
+    "__pycache__",
+    "bin",
+    "obj",
+];
+
+fn should_skip_scan_dir(name: &std::ffi::OsStr) -> bool {
+    let text = name.to_string_lossy();
+    text.starts_with('.') || SKIP_SCAN_DIRS.contains(&text.as_ref())
+}
+
+/// 判断已规范化的仓库根目录是否落在工作空间根目录的两层范围内（根本身或非跳过直接子目录）。
+fn within_default_scan_depth(ws_root: &Path, repo_root: &Path) -> bool {
+    if repo_root == ws_root {
+        return true;
+    }
+    repo_root.parent() == Some(ws_root)
+        && repo_root
+            .file_name()
+            .is_some_and(|name| !should_skip_scan_dir(name))
+}
+
+/// 仅当路径明确不存在或类型失效时返回 true；权限拒绝或临时 I/O 错误返回 false，避免误删。
+fn path_is_missing(path: &Path) -> bool {
+    matches!(
+        fs::metadata(path),
+        Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    )
+}
+
+/// 判断已登记仓库在磁盘上是否已被删除或不再是有效 Git 仓库目录。
+fn repository_is_missing_on_disk(root: &Path, git_dir: &Path) -> bool {
+    match fs::metadata(root) {
+        Ok(meta) if !meta.is_dir() => return true,
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return true;
+        }
+        Err(_) => return false,
+    }
+    match fs::metadata(git_dir) {
+        Ok(meta) if !meta.is_dir() => return true,
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return true;
+        }
+        Err(_) => return false,
+    }
+    path_is_missing(&root.join(".git"))
+}
+
+fn object_metadata(oid: &str, mode: &str) -> Content {
+    if mode == "000000" {
+        return Content::absent();
+    }
+    Content {
+        kind: if mode == "160000" {
+            "gitlink"
+        } else {
+            "unloaded"
+        }
+        .into(),
+        git_oid: Some(oid.into()),
+        mode: mode.into(),
+        ..Content::absent()
+    }
+}
+
+pub const METHODS: &[&str] = &[
+    "core.hello",
+    "app.capabilities",
+    "settings.get",
+    "settings.set",
+    "git.configure",
+    "workspace.open",
+    "workspace.list",
+    "workspace.forget",
+    "repository.discover",
+    "repository.list",
+    "repository.tree",
+    "files.list",
+    "files.read",
+    "git.status",
+    "git.diff",
+    "git.stage",
+    "git.unstage",
+    "git.history",
+    "git.commitSamples",
+    "git.commitFiles",
+    "git.commitDetail",
+    "git.commitDiff",
+    "snapshot.captureBatch",
+    "snapshot.get",
+    "snapshot.diff",
+    "rules.get",
+    "rules.save",
+    "rules.reset",
+    "messages.getDraft",
+    "messages.saveDraft",
+    "profiles.secretRef",
+    "profiles.secretRefs",
+    "profiles.secretMap",
+    "profiles.credential",
+    "profiles.list",
+    "profiles.save",
+    "profiles.disable",
+    "reviews.create",
+    "reviews.finish",
+    "reviews.fail",
+    "reviews.cancel",
+    "reviews.inspect",
+    "reviews.listTasks",
+    "reviews.skip",
+    "reports.list",
+    "reports.get",
+    "reports.delete",
+    "reports.deleteBatch",
+    "reports.readFile",
+    "context.list",
+    "context.read",
+    "context.search",
+    "runs.create",
+    "runs.finish",
+    "runs.get",
+    "commits.prepare",
+    "commits.execute",
+    "git.fetch",
+    "git.pull",
+    "git.push",
+    "git.reset",
+    "operations.inspect",
+    "operations.list",
+    "operations.reconcile",
+];

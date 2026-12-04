@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Collate 应用图标（M6）：纯黑极简扁平 · 暖铜橙实心月牙镜。
+       纯黑底板配极细微灰边缘，纯白实心镜身结合暖铜橙高光弧与 45° 分离粗柄。 -->
+  <rect x="40" y="40" width="944" height="944" rx="228" fill="#000000" />
+  <rect
+    x="42"
+    y="42"
+    width="940"
+    height="940"
+    rx="226"
+    fill="none"
+    stroke="#ffffff"
+    stroke-opacity="0.14"
+    stroke-width="4"
+  />
+  <!-- 实心纯白镜身与纯黑镜孔 -->
+  <circle cx="438" cy="438" r="216" fill="#ffffff" />
+  <circle cx="438" cy="438" r="114" fill="#000000" />
+  <!-- 镜内左上暖铜橙高光月牙 -->
+  <path
+    d="M 376 438 A 62 62 0 0 1 438 376"
+    fill="none"
+    stroke="#e87a3d"
+    stroke-width="32"
+    stroke-linecap="round"
+  />
+  <!-- 右下 45° 分离暖铜橙粗柄 -->
+  <line x1="654" y1="654" x2="758" y2="758" stroke="#e87a3d" stroke-width="104" stroke-linecap="round" />
+</svg>

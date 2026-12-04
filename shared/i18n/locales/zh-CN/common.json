@@ -1,0 +1,122 @@
+{
+  "appTitle": "Collate · 代码审查",
+  "actions": {
+    "close": "关闭",
+    "cancel": "取消",
+    "save": "保存",
+    "delete": "删除",
+    "remove": "移除",
+    "add": "添加",
+    "edit": "编辑",
+    "copy": "复制",
+    "done": "完成",
+    "retry": "重新尝试",
+    "back": "返回",
+    "clear": "清除",
+    "undo": "撤销",
+    "loading": "加载中…",
+    "processing": "正在处理…",
+    "default": "默认"
+  },
+  "theme": {
+    "dark": "深色 · Obsidian",
+    "light": "浅色 · Alabaster",
+    "shortDark": "深色",
+    "shortLight": "浅色",
+    "switchLabel": "切换深浅主题"
+  },
+  "accent": {
+    "copper": {
+      "name": "暖铜橙",
+      "description": "默认 · 案台工匠感"
+    },
+    "cyan": {
+      "name": "冰川青蓝",
+      "description": "清冽通透"
+    },
+    "cobalt": {
+      "name": "光学钴蓝",
+      "description": "深海沉稳"
+    }
+  },
+  "locale": {
+    "system": "跟随系统",
+    "zh-CN": "简体中文",
+    "en": "English"
+  },
+  "aiLanguage": {
+    "ui": "跟随界面语言",
+    "zh-CN": "简体中文",
+    "en": "English"
+  },
+  "presets": {
+    "deepseek": "DeepSeek",
+    "glm": "智谱 GLM",
+    "openai": "OpenAI",
+    "openrouter": "OpenRouter",
+    "dashscope": "阿里云百炼",
+    "volcengine": "火山方舟",
+    "siliconflow": "硅基流动",
+    "ollama": "Ollama（本机）",
+    "lmstudio": "LM Studio（本机）",
+    "compatible": "自定义 OpenAI 兼容"
+  },
+  "counts": {
+    "files_one": "{{count}} 个文件",
+    "files_other": "{{count}} 个文件",
+    "repos_one": "{{count}} 个仓库",
+    "repos_other": "{{count}} 个仓库",
+    "reports_one": "{{count}} 份报告",
+    "reports_other": "{{count}} 份报告",
+    "toolCalls_one": "{{count}} 次",
+    "toolCalls_other": "{{count}} 次",
+    "toolCallsFull_one": "{{count}} 次工具调用",
+    "toolCallsFull_other": "{{count}} 次工具调用",
+    "items_one": "{{count}} 项",
+    "items_other": "{{count}} 项",
+    "dirs_one": "{{count}} 目录",
+    "dirs_other": "{{count}} 目录",
+    "findings_one": "{{count}} 发现",
+    "findings_other": "{{count}} 发现",
+    "conflicts_one": "{{count}} 个冲突",
+    "conflicts_other": "{{count}} 个冲突",
+    "moreFiles_one": "+{{count}} 个文件",
+    "moreFiles_other": "+{{count}} 个文件",
+    "models_one": "{{count}} 个模型",
+    "models_other": "{{count}} 个模型",
+    "changes_one": "{{count}} 处变更",
+    "changes_other": "{{count}} 处变更"
+  },
+  "usage": {
+    "liveTotal": "当前累计用量",
+    "reviewTotal": "本次审查用量",
+    "liveAria": "当前累计用量 {{total}} tokens",
+    "reviewAria": "审查用量 {{total}} tokens",
+    "input": "输入 Input",
+    "cachedHit": "缓存命中",
+    "output": "输出 Output",
+    "reasoning": "↳ 推理思考",
+    "noSplit": "模型服务未返回输入 / 输出拆分明细",
+    "toolCalls": "工具调用",
+    "model": "模型",
+    "liveNote": "按已完成轮次实时累计",
+    "summaryInput": "输入 {{input}}",
+    "summaryInputCached": "输入 {{input}}（含缓存 {{cached}}）",
+    "summaryOutput": "输出 {{output}}",
+    "summaryOutputReasoning": "输出 {{output}}（含推理 {{reasoning}}）",
+    "summaryTotal": "合计 {{total}} tokens",
+    "consumedPrefix": "已消耗",
+    "consumedBeforeAbort": "中止前已消耗 {{total}} tokens",
+    "consumedBeforeAbortSplit": "（输入 {{input}} / 输出 {{output}}）"
+  },
+  "fatal": {
+    "title": "工作台暂时无法显示",
+    "hint": "已有报告和草稿保存在本机；后台任务不会因页面错误自动取消。",
+    "reload": "重新加载界面"
+  },
+  "toast": {
+    "regionLabel": "通知",
+    "close": "关闭通知",
+    "repeated": "重复 {{count}} 次"
+  }
+}

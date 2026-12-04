@@ -1,0 +1,1587 @@
+use super::*;
+use crate::git::PREVIEW_BYTES;
+use std::collections::{BTreeMap, HashSet};
+
+impl Service {
+    fn list_repo_paths(
+        &self,
+        repo: &str,
+        source: &str,
+        tree_oid: Option<&str>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let root = Git::paths(&self.store, repo)?.root;
+        let mut paths: Vec<Vec<u8>> = if source == "working" {
+            let bytes = self.git()?.bytes(
+                &root,
+                &[
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )?;
+            let deleted_bytes = self.git()?.bytes(&root, &["ls-files", "--deleted", "-z"])?;
+            let deleted: HashSet<&[u8]> = deleted_bytes
+                .split(|b| *b == 0)
+                .filter(|b| !b.is_empty())
+                .collect();
+            bytes
+                .split(|b| *b == 0)
+                .filter(|b| !b.is_empty() && !deleted.contains(b))
+                .map(Vec::from)
+                .collect()
+        } else {
+            let tree = tree_oid.ok_or_else(|| {
+                AppError::i18n(
+                    "EMPTY_REPOSITORY",
+                    "git.emptyRepositoryForHead",
+                    "仓库尚无提交，无法按 HEAD 版本读取",
+                )
+            })?;
+            let bytes = self
+                .git()?
+                .bytes(&root, &["ls-tree", "-r", "--name-only", "-z", tree, "--"])?;
+            bytes
+                .split(|b| *b == 0)
+                .filter(|b| !b.is_empty())
+                .map(Vec::from)
+                .collect()
+        };
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    pub(super) fn repository_tree(&self, p: &Value) -> Result<Value> {
+        let repo = string(p, "repoId")?;
+        let source = string(p, "source")?;
+        if !["working", "head"].contains(&source) {
+            return Err(invalid("source"));
+        }
+        let paths = Git::paths(&self.store, repo)?;
+        let patterns: Vec<String> = if let Some(arr) = p.get("exclusions").and_then(Value::as_array)
+        {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        } else {
+            self.store
+                .setting("exclusions")?
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let git = self.git()?;
+        let head_oid = git.head(&paths.root);
+        if source == "head" && head_oid.is_none() {
+            return value(RepositoryTree {
+                repo_id: repo.into(),
+                source: source.into(),
+                head_oid: None,
+                total_files: 0,
+                excluded_count: 0,
+                directories: vec![],
+            });
+        }
+        let tree_oid = if source == "head" {
+            let head = head_oid.as_deref().unwrap();
+            Some(git.text(
+                &paths.root,
+                &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+            )?)
+        } else {
+            None
+        };
+        let all_paths = self.list_repo_paths(repo, source, tree_oid.as_deref())?;
+        let mut total_files = 0u32;
+        let mut excluded_count = 0u32;
+        let mut dir_counts: BTreeMap<String, u32> = BTreeMap::new();
+        for raw_path in all_paths {
+            if excluded_by_patterns(&patterns, &raw_path) {
+                excluded_count += 1;
+                continue;
+            }
+            total_files += 1;
+            let rel = String::from_utf8_lossy(&raw_path).replace('\\', "/");
+            let mut end = rel.len();
+            while let Some(idx) = rel[..end].rfind('/') {
+                let dir = &rel[..idx];
+                if !dir.is_empty() {
+                    *dir_counts.entry(dir.to_string()).or_insert(0) += 1;
+                }
+                end = idx;
+            }
+        }
+        let directories = dir_counts
+            .into_iter()
+            .map(|(path, file_count)| DirectoryEntry { path, file_count })
+            .collect();
+        value(RepositoryTree {
+            repo_id: repo.into(),
+            source: source.into(),
+            head_oid,
+            total_files,
+            excluded_count,
+            directories,
+        })
+    }
+
+    fn scoped_snapshots(&self, ws: &str, ids: &[String]) -> Result<Vec<Snapshot>> {
+        let repos = self.repositories(ws)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut snaps = Vec::new();
+        if ids.is_empty() {
+            return Err(invalid_i18n("reviews.emptyScope", "审查范围不能为空"));
+        }
+        for id in ids {
+            let s = self.snapshot(id)?;
+            if !repos.iter().any(|r| r.id == s.repo_id)
+                || !seen.insert(s.repo_id.clone())
+                || s.files.is_empty()
+            {
+                return Err(invalid_i18n(
+                    "reviews.invalidSnapshotScope",
+                    "快照范围不属于空间、重复或为空",
+                ));
+            }
+            snaps.push(s);
+        }
+        Ok(snaps)
+    }
+    pub(super) fn review_method(&self, method: &str, p: &Value) -> Result<Value> {
+        match method {
+            "reviews.create" => {
+                let ws = string(p, "workspaceId")?;
+                let profile = string(p, "profileId")?;
+                let profile_exists: bool = self.store.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM executor_profiles WHERE id=?1 AND disabled_at IS NULL)",
+                    [profile],
+                    |r| r.get(0),
+                )?;
+                if !profile_exists {
+                    return Err(AppError::i18n(
+                        "EXECUTOR_NOT_CONFIGURED",
+                        "reviews.selectProvider",
+                        "请选择模型服务",
+                    ));
+                }
+                let requested_review_id =
+                    match optional_string(p, "reviewId").filter(|s| !s.is_empty()) {
+                        Some(raw_id) => {
+                            if uuid::Uuid::parse_str(raw_id).is_err() {
+                                return Err(invalid("reviewId"));
+                            }
+                            Some(raw_id.to_string())
+                        }
+                        None => None,
+                    };
+                if optional_string(p, "mode") == Some("codebase") {
+                    let allowed = self.repositories(ws)?;
+                    let targets = p["targets"]
+                        .as_array()
+                        .filter(|a| !a.is_empty() && a.len() <= 100)
+                        .ok_or_else(|| invalid("targets"))?;
+                    let patterns: Vec<String> = p["policy"]["exclusions"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let git = self.git()?;
+                    let mut seen = HashSet::new();
+                    let mut context_repos = Vec::new();
+                    let mut manifest_repos = Vec::new();
+                    let mut total_matched = 0usize;
+                    for target in targets {
+                        let repo_id = string(target, "repoId")?;
+                        if !seen.insert(repo_id) {
+                            return Err(invalid_i18n("snapshot.duplicateRepo", "重复仓库"));
+                        }
+                        let descriptor =
+                            allowed.iter().find(|r| r.id == repo_id).ok_or_else(|| {
+                                AppError::i18n(
+                                    "FORBIDDEN_PATH",
+                                    "snapshot.repoNotInWorkspace",
+                                    "仓库不属于当前工作空间",
+                                )
+                            })?;
+                        let source = string(target, "source")?;
+                        if !["working", "head"].contains(&source) {
+                            return Err(invalid("source"));
+                        }
+                        let prefixes = normalize_dir_prefixes(target.get("paths"))?;
+                        let paths = git.validate_identity(&self.store, repo_id)?;
+                        let head_oid = git.head(&paths.root);
+                        let tree_oid = if let Some(ref head) = head_oid {
+                            git.text(
+                                &paths.root,
+                                &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        if source == "head" && tree_oid.is_none() {
+                            return Err(AppError::i18n(
+                                "EMPTY_REPOSITORY",
+                                "git.repoEmptyForHead",
+                                format!(
+                                    "仓库 {} 尚无提交，无法按 HEAD 版本审查，请切换为工作区文件",
+                                    descriptor.display_name
+                                ),
+                            )
+                            .with_params([("repo", descriptor.display_name.clone())]));
+                        }
+                        let all_paths =
+                            self.list_repo_paths(repo_id, source, tree_oid.as_deref())?;
+                        let mut matched: Vec<Vec<u8>> = Vec::new();
+                        let mut excluded_count = 0usize;
+                        let mut dir_counts: BTreeMap<String, u32> = BTreeMap::new();
+                        for raw_path in all_paths {
+                            if !path_matches_prefixes(&raw_path, &prefixes) {
+                                continue;
+                            }
+                            if excluded_by_patterns(&patterns, &raw_path) {
+                                excluded_count += 1;
+                                continue;
+                            }
+                            let rel = String::from_utf8_lossy(&raw_path).replace('\\', "/");
+                            let mut end = rel.len();
+                            while let Some(idx) = rel[..end].rfind('/') {
+                                let dir = &rel[..idx];
+                                if !dir.is_empty() {
+                                    *dir_counts.entry(dir.to_string()).or_insert(0) += 1;
+                                }
+                                end = idx;
+                            }
+                            matched.push(raw_path);
+                        }
+                        total_matched += matched.len();
+                        // 浅层入口与配置文件排在前面，帮助模型首轮即可掌握项目结构。
+                        let mut sample_sorted = matched.clone();
+                        sample_sorted.sort_by(|a, b| {
+                            let da = a.iter().filter(|&&c| c == b'/').count();
+                            let db = b.iter().filter(|&&c| c == b'/').count();
+                            da.cmp(&db).then_with(|| a.cmp(b))
+                        });
+                        let sample_slice: Vec<Vec<u8>> =
+                            sample_sorted.into_iter().take(160).collect();
+                        let sample_refs: Vec<&[u8]> =
+                            sample_slice.iter().map(Vec::as_slice).collect();
+                        let sample_keys = self.store.tokens(repo_id, &sample_refs)?;
+                        let sample_files: Vec<Value> = sample_slice
+                            .iter()
+                            .zip(sample_keys)
+                            .map(|(raw_path, path_key)| {
+                                json!({
+                                    "pathKey": path_key,
+                                    "path": String::from_utf8_lossy(raw_path),
+                                })
+                            })
+                            .collect();
+                        let directories: Vec<Value> = dir_counts
+                            .into_iter()
+                            .take(120)
+                            .map(
+                                |(path, file_count)| json!({"path": path, "fileCount": file_count}),
+                            )
+                            .collect();
+                        context_repos.push(json!({
+                            "repoId": descriptor.id,
+                            "name": descriptor.display_name,
+                            "source": source,
+                            "headOid": head_oid,
+                            "treeOid": tree_oid,
+                            "paths": prefixes,
+                            "fileCount": matched.len(),
+                            "excludedCount": excluded_count,
+                        }));
+                        manifest_repos.push(json!({
+                            "repoId": descriptor.id,
+                            "name": descriptor.display_name,
+                            "source": source,
+                            "headOid": head_oid,
+                            "paths": prefixes,
+                            "totalFiles": matched.len(),
+                            "excludedCount": excluded_count,
+                            "directories": directories,
+                            "sampleFiles": sample_files,
+                            "sampleTruncated": matched.len() > 160,
+                        }));
+                    }
+                    if total_matched == 0 {
+                        return Err(AppError::i18n(
+                            "EMPTY_SCOPE",
+                            "reviews.noReviewableFilesInScope",
+                            "所选仓库与目录范围内没有可审查的文件",
+                        ));
+                    }
+                    let context = json!({
+                        "repositories": context_repos,
+                        "policy": p["policy"],
+                        "reviewMode": "codebase",
+                    });
+                    let review = requested_review_id.unwrap_or_else(id);
+                    let t = now();
+                    let rule = self.rule(None, "review")?;
+                    self.store.db.execute(
+                        "INSERT INTO review_sessions (id,workspace_id,state,intent,executor_profile_id,prompt_version,review_rule_version_id,context_manifest_json,created_at,updated_at) VALUES (?1,?2,'running',?3,?4,'review-v3',?5,?6,?7,?7)",
+                        params![review, ws, string(p, "intent")?, profile, rule.id, context.to_string(), t],
+                    )?;
+                    return Ok(json!({
+                        "taskId": review,
+                        "reviewId": review,
+                        "workspaceId": ws,
+                        "state": "running",
+                        "version": 1,
+                        "context": context,
+                        "rule": rule,
+                        "manifest": manifest_repos,
+                    }));
+                }
+                let ids = strings(p, "snapshotIds")?;
+                let snaps = self.scoped_snapshots(ws, &ids)?;
+                let is_commit_review = snaps
+                    .iter()
+                    .all(|s| s.target_kind.as_deref() == Some("commit"));
+                if !is_commit_review
+                    && snaps
+                        .iter()
+                        .any(|s| s.target_kind.as_deref() == Some("commit"))
+                {
+                    return Err(invalid_i18n(
+                        "reviews.mixedSnapshotKinds",
+                        "单次审查不能混用暂存区与历史提交快照",
+                    ));
+                }
+                let review_mode = if is_commit_review { "commit" } else { "staged" };
+                let git = self.git()?;
+                let mut context_repos = Vec::new();
+                for repo in self.repositories(ws)? {
+                    let (tree_oid, tree_source) =
+                        if let Some(snap) = snaps.iter().find(|s| s.repo_id == repo.id) {
+                            // 统一复用已冻结快照的 index_tree_oid（staged 与 commit 模式一致），
+                            // 避免二次 write-tree 带来冻结竞态或污染索引缓存。
+                            (Some(snap.index_tree_oid.clone()), "index")
+                        } else {
+                            // 工作空间内未纳入本次变更的兄弟仓库：优先只读解析 HEAD^{tree}（有引用且不写 .git），
+                            // 仅在尚无提交的空仓库时回落 write-tree，并如实记录 treeSource。
+                            let root = Git::paths(&self.store, &repo.id)?.root;
+                            if let Some(head_tree) = git.head(&root).and_then(|head| {
+                                git.text(
+                                    &root,
+                                    &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+                                )
+                                .ok()
+                            }) {
+                                (Some(head_tree), "head")
+                            } else {
+                                (git.tree(&root).ok(), "index")
+                            }
+                        };
+                    context_repos.push(json!({
+                        "repoId": repo.id,
+                        "name": repo.display_name,
+                        "treeOid": tree_oid,
+                        "treeSource": tree_source,
+                    }));
+                }
+                let context = json!({"repositories":context_repos,"policy":p["policy"],"reviewMode":review_mode});
+                let review = requested_review_id.unwrap_or_else(id);
+                let t = now();
+                let rule = self.rule(None, "review")?;
+                let tx = self.store.db.unchecked_transaction()?;
+                tx.execute("INSERT INTO review_sessions (id,workspace_id,state,intent,executor_profile_id,prompt_version,review_rule_version_id,context_manifest_json,created_at,updated_at) VALUES (?1,?2,'running',?3,?4,'review-v2',?5,?6,?7,?7)",params![review,ws,string(p,"intent")?,profile,rule.id,context.to_string(),t])?;
+                for (i, s) in snaps.iter().enumerate() {
+                    let sort_order = i64::try_from(i)
+                        .map_err(|e| AppError::new("INVALID_ARGUMENT", e.to_string()))?;
+                    tx.execute(
+                        "INSERT INTO review_snapshots VALUES (?1,?2,?3,?4)",
+                        params![review, s.id, s.repo_id, sort_order],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(
+                    json!({"taskId":review,"reviewId":review,"workspaceId":ws,"state":"running","version":1,"context":context,"rule":rule}),
+                )
+            }
+            "reviews.inspect" => {
+                let review = string(p, "reviewId")?;
+                let (ws,state,version,intent,context,error,created):(String,String,u32,String,String,Option<String>,String)=self.store.db.query_row("SELECT workspace_id,state,version,intent,context_manifest_json,last_error_json,created_at FROM review_sessions WHERE id=?1",[review],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+                let mut stmt=self.store.db.prepare("SELECT snapshot_id FROM review_snapshots WHERE review_id=?1 ORDER BY sort_order")?;
+                let ids = stmt
+                    .query_map([review], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let report: Option<String> = self
+                    .store
+                    .db
+                    .query_row("SELECT id FROM reports WHERE review_id=?1", [review], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                Ok(
+                    json!({"taskId":review,"workspaceId":ws,"state":state,"version":version,"intent":intent,"context":serde_json::from_str::<Value>(&context)?,"error":error.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,"snapshotIds":ids,"reportId":report,"createdAt":created}),
+                )
+            }
+            "reviews.listTasks" => {
+                let mut stmt=self.store.db.prepare("SELECT id FROM review_sessions WHERE workspace_id=?1 ORDER BY created_at DESC LIMIT 30")?;
+                let ids = stmt
+                    .query_map([string(p, "workspaceId")?], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                value(
+                    ids.iter()
+                        .map(|id| self.review_method("reviews.inspect", &json!({"reviewId":id})))
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            }
+            "reviews.cancel" | "reviews.fail" => {
+                let state = if method == "reviews.cancel" {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                let error = if method == "reviews.cancel" {
+                    None
+                } else {
+                    Some(p["error"].to_string())
+                };
+                self.store.db.execute("UPDATE review_sessions SET state=?1,version=version+1,last_error_json=?2,updated_at=?3,finished_at=?3 WHERE id=?4 AND state IN ('queued','preparing','running','finalizing','cancel_requested')",params![state,error,now(),string(p,"reviewId")?])?;
+                self.review_method("reviews.inspect", p)
+            }
+            "reviews.finish" => {
+                let review = string(p, "reviewId")?;
+                let markdown = string(p, "rawMarkdown")?;
+                if markdown.trim().is_empty() || markdown.len() > 512 * 1024 {
+                    return Err(invalid_i18n(
+                        "reviews.emptyOrOversizeReport",
+                        "报告为空或超限",
+                    ));
+                }
+                let task = self.review_method("reviews.inspect", &json!({"reviewId":review}))?;
+                if task["state"] == "completed" {
+                    return Ok(task);
+                }
+                let is_codebase = task["context"]["reviewMode"] == "codebase";
+                let coverage = &p["coverage"];
+                if !coverage.is_object() || !coverage["complete"].is_boolean() {
+                    return Err(invalid("coverage"));
+                }
+                let snaps = if is_codebase {
+                    let repos = task["context"]["repositories"]
+                        .as_array()
+                        .ok_or_else(|| invalid("context.repositories"))?;
+                    for key in ["provided", "omitted"] {
+                        let items = coverage[key]
+                            .as_array()
+                            .ok_or_else(|| invalid("coverage lists"))?;
+                        for item in items {
+                            let repo_id = item["repoId"].as_str().ok_or_else(|| {
+                                invalid_i18n("reviews.coverageMismatch", "覆盖记录不属于此审查")
+                            })?;
+                            let path_key = item["pathKey"].as_str().ok_or_else(|| {
+                                invalid_i18n("reviews.coverageMismatch", "覆盖记录不属于此审查")
+                            })?;
+                            let scope = repos
+                                .iter()
+                                .find(|r| r["repoId"].as_str() == Some(repo_id))
+                                .ok_or_else(|| {
+                                    invalid_i18n("reviews.coverageMismatch", "覆盖记录不属于此审查")
+                                })?;
+                            let path = self.store.path(repo_id, path_key).map_err(|_| {
+                                invalid_i18n("reviews.coverageMismatch", "覆盖记录不属于此审查")
+                            })?;
+                            let scope_prefixes = scope_dir_prefixes(scope);
+                            if (!scope_prefixes.is_empty()
+                                && !path_matches_prefixes(&path, &scope_prefixes))
+                                || excluded(&task, &path)
+                            {
+                                return Err(invalid_i18n(
+                                    "reviews.coverageMismatch",
+                                    "覆盖记录不属于此审查",
+                                ));
+                            }
+                            if key == "provided" {
+                                let has_evidence: bool = self.store.db.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM context_evidence WHERE review_id=?1 AND repo_id=?2 AND path_key=?3)",
+                                    params![review, repo_id, path_key],
+                                    |r| r.get(0),
+                                )?;
+                                if !has_evidence {
+                                    return Err(invalid_i18n(
+                                        "reviews.coverageMismatch",
+                                        "覆盖记录不属于此审查",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if coverage["complete"] == true {
+                        let expected_total: usize = repos
+                            .iter()
+                            .filter_map(|r| r["fileCount"].as_u64())
+                            .map(|n| n as usize)
+                            .sum();
+                        let covered: HashSet<(&str, &str)> = coverage["provided"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|i| Some((i["repoId"].as_str()?, i["pathKey"].as_str()?)))
+                            .collect();
+                        let omitted_empty =
+                            coverage["omitted"].as_array().is_some_and(Vec::is_empty);
+                        if expected_total == 0 || covered.len() < expected_total || !omitted_empty {
+                            return Err(invalid_i18n(
+                                "reviews.completeCoverageMismatch",
+                                "完整覆盖声明与证据不一致",
+                            ));
+                        }
+                    }
+                    Vec::new()
+                } else {
+                    // review_snapshots 已在 reviews.create 事务中绑定到本任务；即使仓库在审查中途被删，
+                    // 冻结快照仍完整可读，不应因仓库已移出 workspace_repositories 而阻断报告归档。
+                    let ids = strings(&task, "snapshotIds")?;
+                    let snaps = ids
+                        .iter()
+                        .map(|id| self.snapshot(id))
+                        .collect::<Result<Vec<_>>>()?;
+                    // Coverage references must match this exact task, not another workspace/run.
+                    for key in ["provided", "omitted"] {
+                        for item in coverage[key]
+                            .as_array()
+                            .ok_or_else(|| invalid("coverage lists"))?
+                        {
+                            if !snaps.iter().any(|s| {
+                                Some(s.id.as_str()) == item["snapshotId"].as_str()
+                                    && s.files.iter().any(|f| {
+                                        Some(f.path_key.as_str()) == item["pathKey"].as_str()
+                                    })
+                            }) {
+                                return Err(invalid_i18n(
+                                    "reviews.coverageMismatch",
+                                    "覆盖记录不属于此审查",
+                                ));
+                            }
+                        }
+                    }
+                    let covered: std::collections::HashSet<_> = coverage["provided"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|i| {
+                            (
+                                i["snapshotId"].as_str().unwrap_or(""),
+                                i["pathKey"].as_str().unwrap_or(""),
+                            )
+                        })
+                        .collect();
+                    let total: usize = snaps.iter().map(|s| s.files.len()).sum();
+                    if coverage["complete"] == true
+                        && (covered.len() != total
+                            || !coverage["omitted"].as_array().unwrap().is_empty())
+                    {
+                        return Err(invalid_i18n(
+                            "reviews.completeCoverageMismatch",
+                            "完整覆盖声明与证据不一致",
+                        ));
+                    }
+                    snaps
+                };
+                let tx = self.store.db.unchecked_transaction()?;
+                let updated=tx.execute("UPDATE review_sessions SET state='finalizing',version=version+1 WHERE id=?1 AND version=?2 AND state='running'",params![review,number(p,"expectedVersion")?])?;
+                if updated != 1 {
+                    return Err(AppError::i18n(
+                        "STATE_CHANGED",
+                        "reviews.stateChanged",
+                        "审查已取消、完成或状态发生改变",
+                    ));
+                }
+                let report = id();
+                let decision = id();
+                let t = now();
+                tx.execute(
+                    "INSERT INTO reports VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        report,
+                        review,
+                        markdown,
+                        digest(markdown.as_bytes()),
+                        coverage.to_string(),
+                        p["metadata"].to_string(),
+                        t
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO scope_decisions VALUES (?1,?2,'reviewed',?3,?4)",
+                    params![decision, string(&task, "workspaceId")?, report, t],
+                )?;
+                for s in snaps {
+                    tx.execute(
+                        "INSERT INTO decision_snapshots VALUES (?1,?2,?3)",
+                        params![decision, s.id, s.repo_id],
+                    )?;
+                }
+                tx.execute("UPDATE review_sessions SET state='completed',version=version+1,coverage_json=?1,updated_at=?2,finished_at=?2 WHERE id=?3",params![coverage.to_string(),t,review])?;
+                tx.commit()?;
+                self.review_method("reviews.inspect", &json!({"reviewId":review}))
+            }
+            "reviews.skip" => {
+                let ws = string(p, "workspaceId")?;
+                let snaps = self.scoped_snapshots(ws, &strings(p, "snapshotIds")?)?;
+                let decision = id();
+                let tx = self.store.db.unchecked_transaction()?;
+                tx.execute(
+                    "INSERT INTO scope_decisions VALUES (?1,?2,'skipped',NULL,?3)",
+                    params![decision, ws, now()],
+                )?;
+                for s in snaps {
+                    tx.execute(
+                        "INSERT INTO decision_snapshots VALUES (?1,?2,?3)",
+                        params![decision, s.id, s.repo_id],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(json!({"id":decision,"kind":"skipped"}))
+            }
+            _ => Err(invalid("review method")),
+        }
+    }
+    pub(super) fn report_method(&self, method: &str, p: &Value) -> Result<Value> {
+        match method {
+            "reports.list" => {
+                let mut stmt=self.store.db.prepare("SELECT r.id,r.review_id,r.created_at,r.coverage_json,r.metadata_json,s.workspace_id FROM reports r JOIN review_sessions s ON s.id=r.review_id WHERE (?1 IS NULL OR s.workspace_id=?1) AND (?2 IS NULL OR r.created_at || r.id < ?2) ORDER BY r.created_at DESC,r.id DESC LIMIT 101")?;
+                let rows = stmt.query_map(
+                    params![
+                        optional_string(p, "workspaceId"),
+                        optional_string(p, "cursor")
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    },
+                )?;
+                let mut reports = Vec::new();
+                for row in rows {
+                    let (id, review, time, coverage, metadata, ws) = row?;
+                    reports.push(json!({"id":id,"reviewId":review,"createdAt":time,"workspaceId":ws,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":serde_json::from_str::<Value>(&metadata)?}));
+                }
+                let next = if reports.len() > 100 {
+                    reports.truncate(100);
+                    reports.last().map(|r| {
+                        format!(
+                            "{}{}",
+                            r["createdAt"].as_str().unwrap(),
+                            r["id"].as_str().unwrap()
+                        )
+                    })
+                } else {
+                    None
+                };
+                Ok(json!({"items":reports,"nextCursor":next}))
+            }
+            "reports.get" => {
+                let report = string(p, "reportId")?;
+                let (review,markdown,coverage,metadata,time):(String,String,String,String,String)=self.store.db.query_row("SELECT review_id,raw_markdown,coverage_json,metadata_json,created_at FROM reports WHERE id=?1",[report],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+                let task = self.review_method("reviews.inspect", &json!({"reviewId":review}))?;
+                let snaps = strings(&task, "snapshotIds")?
+                    .iter()
+                    .map(|id| self.snapshot(id))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(
+                    json!({"id":report,"reviewId":review,"rawMarkdown":markdown,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":serde_json::from_str::<Value>(&metadata)?,"createdAt":time,"snapshots":snaps,"workspaceId":task["workspaceId"]}),
+                )
+            }
+            "reports.delete" => {
+                let report = string(p, "reportId")?;
+                let tx = self.store.db.unchecked_transaction()?;
+                // Keep immutable snapshots referenced by drafts/operations/other reports.
+                tx.execute("DELETE FROM scope_decisions WHERE report_id=?1", [report])?;
+                tx.execute("DELETE FROM reports WHERE id=?1", [report])?;
+                tx.commit()?;
+                Ok(Value::Null)
+            }
+            "reports.deleteBatch" => {
+                let ids = strings(p, "reportIds")?;
+                if ids.is_empty() || ids.len() > 500 {
+                    return Err(invalid("reportIds"));
+                }
+                let tx = self.store.db.unchecked_transaction()?;
+                let mut deleted = 0usize;
+                for report in &ids {
+                    tx.execute("DELETE FROM scope_decisions WHERE report_id=?1", [report])?;
+                    deleted += tx.execute("DELETE FROM reports WHERE id=?1", [report])?;
+                }
+                tx.commit()?;
+                Ok(json!({ "deleted": deleted }))
+            }
+            "reports.readFile" => {
+                let report = string(p, "reportId")?;
+                let repo_id = string(p, "repoId")?;
+                let raw = string(p, "path")?
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string();
+                let path_bytes = raw.as_bytes();
+                safe_relative(path_bytes)?;
+                let (review_id, context_str): (String, String) = self.store.db.query_row(
+                    "SELECT r.review_id, s.context_manifest_json FROM reports r JOIN review_sessions s ON s.id=r.review_id WHERE r.id=?1",
+                    [report],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let context: Value = serde_json::from_str(&context_str)?;
+                let scope = context["repositories"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|r| r["repoId"] == repo_id))
+                    .ok_or_else(|| {
+                        AppError::i18n(
+                            "FORBIDDEN_PATH",
+                            "reviews.fileNotInReportScope",
+                            "文件不属于该报告的审查范围",
+                        )
+                    })?;
+                let fake_task = json!({"context": &context});
+                if excluded(&fake_task, path_bytes) {
+                    return Err(AppError::i18n(
+                        "EXCLUDED_CONTENT",
+                        "reviews.fileExcludedByPolicy",
+                        "文件被本次任务的发送规则排除",
+                    ));
+                }
+                let scope_prefixes = scope_dir_prefixes(scope);
+                if !scope_prefixes.is_empty() && !path_matches_prefixes(path_bytes, &scope_prefixes)
+                {
+                    return Err(AppError::i18n(
+                        "FORBIDDEN_PATH",
+                        "reviews.fileNotInReportScope",
+                        "文件不属于该报告的审查范围",
+                    ));
+                }
+                let use_tree = scope["source"].as_str() == Some("head")
+                    || matches!(
+                        context["reviewMode"].as_str(),
+                        Some("commit") | Some("staged")
+                    );
+                let preferred_source = if use_tree { "index" } else { "working" };
+                let path_key = self.store.token(repo_id, path_bytes)?;
+                let existing: Option<(String, String)> = self
+                    .store
+                    .db
+                    .query_row(
+                        "SELECT digest,metadata_json FROM context_evidence WHERE review_id=?1 AND repo_id=?2 AND path_key=?3 ORDER BY CASE WHEN source=?4 THEN 0 ELSE 1 END, id ASC LIMIT 1",
+                        params![review_id, repo_id, path_key, preferred_source],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((hash, metadata)) = existing {
+                    let bytes = self.store.read_blob(&hash)?;
+                    let meta: Value = serde_json::from_str(&metadata)?;
+                    let mode = meta["mode"].as_str().unwrap_or("unknown");
+                    let mut content = crate::git::preview(&bytes, None, mode);
+                    content.blob_id = Some(hash);
+                    return value(content);
+                }
+                if use_tree {
+                    // 优先从本次审查绑定的冻结快照内容库回读，即使后续 git gc 清理了悬空树对象仍可读。
+                    let snap_blob: Option<(String, String)> = self
+                        .store
+                        .db
+                        .query_row(
+                            "SELECT sf.after_blob, COALESCE(sf.after_mode, '100644') \
+                             FROM review_snapshots rs \
+                             JOIN snapshot_files sf ON sf.snapshot_id = rs.snapshot_id \
+                             WHERE rs.review_id = ?1 AND rs.repo_id = ?2 AND sf.path_key = ?3 \
+                               AND sf.after_blob IS NOT NULL \
+                             LIMIT 1",
+                            params![review_id, repo_id, path_key],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((hash, mode)) = snap_blob {
+                        let bytes = self.store.read_blob(&hash)?;
+                        let mut content = crate::git::preview(&bytes, None, &mode);
+                        content.blob_id = Some(hash);
+                        return value(content);
+                    }
+                }
+                let root = Git::paths(&self.store, repo_id)?.root;
+                let content = if use_tree {
+                    let tree = string(scope, "treeOid")?;
+                    self.git()?
+                        .tree_file(&self.store, &root, tree, path_bytes)?
+                } else {
+                    self.read_working(&root, path_bytes)?
+                };
+                value(content)
+            }
+            _ => Err(invalid("report method")),
+        }
+    }
+    fn context_scope(&self, p: &Value) -> Result<(Value, Value)> {
+        let task = self.review_method(
+            "reviews.inspect",
+            &json!({"reviewId":string(p,"reviewId")?}),
+        )?;
+        if task["state"] != "running" {
+            return Err(AppError::i18n(
+                "CANCELLED",
+                "reviews.reviewEndedNoRead",
+                "审查已结束，不再读取源码",
+            ));
+        }
+        let repo = string(p, "repoId")?;
+        let scope = task["context"]["repositories"]
+            .as_array()
+            .and_then(|a| a.iter().find(|r| r["repoId"] == repo))
+            .cloned()
+            .ok_or_else(|| {
+                AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.repoOutOfScope",
+                    "模型不能访问任务范围外的仓库",
+                )
+            })?;
+        Ok((task, scope))
+    }
+    fn context_paths(&self, repo: &str, scope: &Value, source: &str) -> Result<Vec<Vec<u8>>> {
+        let tree_oid = if source == "working" {
+            None
+        } else {
+            Some(string(scope, "treeOid")?)
+        };
+        let mut paths = self.list_repo_paths(repo, source, tree_oid)?;
+        let scope_prefixes = scope_dir_prefixes(scope);
+        if !scope_prefixes.is_empty() {
+            paths.retain(|p| path_matches_prefixes(p, &scope_prefixes));
+        }
+        Ok(paths)
+    }
+    pub(super) fn context_method(&self, method: &str, p: &Value) -> Result<Value> {
+        let (task, scope) = self.context_scope(p)?;
+        let repo = string(p, "repoId")?;
+        let review_mode = task["context"]["reviewMode"].as_str().unwrap_or("staged");
+        let raw_source = optional_string(p, "source").unwrap_or_else(|| {
+            if review_mode == "codebase" {
+                scope["source"].as_str().unwrap_or("working")
+            } else {
+                effective_tree_source(&scope)
+            }
+        });
+        if !["index", "working", "head"].contains(&raw_source) {
+            return Err(invalid("context source"));
+        }
+        if review_mode == "commit" && raw_source == "working" {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.commitReviewNoWorking",
+                "历史提交审查不读取当前工作区未提交文件，请使用 index（提交树）源",
+            ));
+        }
+        if review_mode == "codebase"
+            && scope["source"].as_str() == Some("head")
+            && raw_source == "working"
+        {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.headCodebaseNoWorking",
+                "本次仓库审查已固定为 HEAD 提交树，不能读取工作区未提交文件",
+            ));
+        }
+        let source = if raw_source == "head" {
+            "index"
+        } else {
+            raw_source
+        };
+        let reported_source = if source == "working" {
+            "working"
+        } else {
+            effective_tree_source(&scope)
+        };
+        let evidence_source_label = evidence_source_label(&scope, source);
+        let extra_prefix = normalize_optional_prefix(optional_string(p, "prefix"))?;
+        if method == "context.list" {
+            let mut paths = self.context_paths(repo, &scope, source)?;
+            if let Some(ref pref) = extra_prefix {
+                let single = vec![pref.clone()];
+                paths.retain(|item| path_matches_prefixes(item, &single));
+            }
+            paths.retain(|item| !excluded(&task, item));
+            let total = paths.len();
+            let offset = p["offset"].as_u64().unwrap_or(0) as usize;
+            let page: Vec<&[u8]> = paths
+                .iter()
+                .skip(offset)
+                .take(200)
+                .map(Vec::as_slice)
+                .collect();
+            let keys = self.store.tokens(repo, &page)?;
+            let items: Vec<Value> = page
+                .into_iter()
+                .zip(keys)
+                .map(|(path, path_key)| {
+                    json!({"pathKey": path_key, "path": String::from_utf8_lossy(path)})
+                })
+                .collect();
+            return Ok(json!({
+                "items": items,
+                "nextOffset": if offset + 200 < total { Some(offset + 200) } else { None },
+                "totalFiles": total,
+                "source": reported_source,
+            }));
+        }
+        if method == "context.search" {
+            let query = string(p, "query")?;
+            if query.len() < 2 || query.len() > 200 {
+                return Err(invalid_i18n(
+                    "reviews.searchQueryLength",
+                    "搜索词长度应为 2–200",
+                ));
+            }
+            let review = string(p, "reviewId")?;
+            let mut paths = self.context_paths(repo, &scope, source)?;
+            if let Some(ref pref) = extra_prefix {
+                let single = vec![pref.clone()];
+                paths.retain(|item| path_matches_prefixes(item, &single));
+            }
+            paths.retain(|item| !excluded(&task, item));
+            let total = paths.len();
+            let candidates: &[Vec<u8>] = &paths[..paths.len().min(500)];
+
+            // 一次性查出当前审查已冻结的证据（按 raw_path 索引），避免未命中文件也写入 path_tokens 或 context_evidence。
+            let mut existing_by_path =
+                std::collections::HashMap::<Vec<u8>, (String, String, String)>::new();
+            {
+                let mut stmt = self.store.db.prepare(
+                    "SELECT t.raw_path, e.path_key, e.digest, e.metadata_json FROM context_evidence e JOIN path_tokens t ON t.id=e.path_key AND t.owner_id=e.repo_id WHERE e.review_id=?1 AND e.repo_id=?2 AND e.source=?3",
+                )?;
+                let rows = stmt.query_map(params![review, repo, source], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (raw_path, path_key, hash, metadata) = row?;
+                    existing_by_path.insert(raw_path, (path_key, hash, metadata));
+                }
+            }
+
+            let root = Git::paths(&self.store, repo)?.root;
+            // index/head 源一次性用 ls-tree + cat-file --batch 批量预览，彻底避免每文件拉起 3 个 Git 进程。
+            let mut batch_previews = std::collections::HashMap::<usize, Content>::new();
+            if source != "working" {
+                let tree_oid = string(&scope, "treeOid")?;
+                let entries = self.git()?.tree_entries(&root, tree_oid)?;
+                let mut batch_indices = Vec::new();
+                let mut batch_items = Vec::new();
+                for (idx, path) in candidates.iter().enumerate() {
+                    if existing_by_path.contains_key(path) {
+                        continue;
+                    }
+                    if let Some((oid, mode)) = entries.get(path) {
+                        batch_indices.push(idx);
+                        batch_items.push((oid.clone(), mode.clone()));
+                    }
+                }
+                if !batch_items.is_empty() {
+                    let previews = self.git()?.objects_batch_preview(&root, &batch_items)?;
+                    for (idx, item) in batch_indices.into_iter().zip(previews) {
+                        if let Some(content) = item {
+                            batch_previews.insert(idx, content);
+                        }
+                    }
+                }
+            }
+
+            let mut matches = Vec::new();
+            let mut examined = 0;
+            for (idx, path) in candidates.iter().enumerate() {
+                examined += 1;
+                let (existing_key, content) =
+                    if let Some((path_key, hash, metadata)) = existing_by_path.get(path) {
+                        let bytes = self.store.read_blob(hash)?;
+                        let meta: Value = serde_json::from_str(metadata)?;
+                        let mode = meta["mode"].as_str().unwrap_or("unknown");
+                        let mut c = crate::git::preview(&bytes, None, mode);
+                        c.blob_id = Some(hash.clone());
+                        (Some(path_key.clone()), c)
+                    } else if source == "working" {
+                        match self.read_working(&root, path) {
+                            Ok(c) => (None, c),
+                            Err(e)
+                                if ["CONTENT_LIMIT", "UNSUPPORTED_CAPABILITY"]
+                                    .contains(&e.code.as_str()) =>
+                            {
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else if let Some(c) = batch_previews.remove(&idx) {
+                        (None, c)
+                    } else {
+                        continue;
+                    };
+
+                if content.truncated
+                    || content.binary
+                    || content.kind == "gitlink"
+                    || content.kind == "absent"
+                {
+                    continue;
+                }
+                if let Some(text) = &content.text {
+                    let lines: Vec<_> = text
+                        .lines()
+                        .enumerate()
+                        .filter(|(_, l)| l.contains(query))
+                        .take(5)
+                        .map(|(i, l)| {
+                            json!({"line": i + 1, "text": l.chars().take(300).collect::<String>()})
+                        })
+                        .collect();
+                    if !lines.is_empty() {
+                        // 仅对命中文件冻结落盘并登记证据，未命中文件不污染 context_evidence。
+                        let (path_key, digest) = if let Some(key) = existing_key {
+                            (key, content.blob_id)
+                        } else {
+                            let key = self.store.token(repo, path)?;
+                            let stored = self.store.put_blob(
+                                text.as_bytes(),
+                                content.git_oid.clone(),
+                                &content.mode,
+                            )?;
+                            let hash = stored.blob_id.clone().ok_or_else(|| {
+                                AppError::i18n(
+                                    "STORAGE_ERROR",
+                                    "storage.missingContentDigest",
+                                    "内容摘要缺失",
+                                )
+                            })?;
+                            self.store.db.execute(
+                                "INSERT OR IGNORE INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                                params![
+                                    id(),
+                                    review,
+                                    repo,
+                                    key,
+                                    source,
+                                    hash,
+                                    json!({
+                                        "capturedAt": now(),
+                                        "path": String::from_utf8_lossy(path),
+                                        "mode": content.mode,
+                                        "source": evidence_source_label,
+                                        "notPartOfStagedChanges": task["context"]["reviewMode"] != "codebase",
+                                    })
+                                    .to_string(),
+                                ],
+                            )?;
+                            (key, Some(hash))
+                        };
+                        matches.push(json!({"pathKey": path_key, "path": String::from_utf8_lossy(path), "lines": lines, "digest": digest}));
+                    }
+                }
+                if matches.len() >= 20 {
+                    break;
+                }
+            }
+            return Ok(json!({
+                "matches": matches,
+                "examinedFiles": examined,
+                "complete": examined == total,
+                "source": reported_source,
+                "limitation": "搜索受文件数和预览字节限制；命中内容已冻结，未证明模型已充分分析",
+            }));
+        }
+        let start_line = optional_line_number(p, "startLine")?;
+        let end_line = optional_line_number(p, "endLine")?;
+        if let (Some(s), Some(e)) = (start_line, end_line)
+            && e < s
+        {
+            return Err(invalid_i18n(
+                "reviews.endLineBeforeStart",
+                "endLine 不能小于 startLine",
+            ));
+        }
+        if start_line.is_some() || end_line.is_some() || review_mode == "codebase" {
+            return self.read_context_sliced(p, &task, &scope, source, start_line, end_line);
+        }
+        value(self.read_context(p, &task, &scope, source, true)?)
+    }
+    fn read_context_sliced(
+        &self,
+        p: &Value,
+        task: &Value,
+        scope: &Value,
+        source: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<Value> {
+        let review = string(p, "reviewId")?;
+        let repo = string(p, "repoId")?;
+        let key = string(p, "pathKey")?;
+        let path = self.store.path(repo, key)?;
+        let scope_prefixes = scope_dir_prefixes(scope);
+        if !scope_prefixes.is_empty() && !path_matches_prefixes(&path, &scope_prefixes) {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.fileNotInReportScope",
+                "文件不属于该报告的审查范围",
+            ));
+        }
+        if excluded(task, &path) {
+            return Err(AppError::i18n(
+                "EXCLUDED_CONTENT",
+                "reviews.fileExcludedByPolicy",
+                "文件被本次任务的发送规则排除",
+            ));
+        }
+        let existing: Option<(String, String)> = self
+            .store
+            .db
+            .query_row(
+                "SELECT digest,metadata_json FROM context_evidence WHERE review_id=?1 AND repo_id=?2 AND path_key=?3 AND source=?4",
+                params![review, repo, key, source],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (hash, mode, bytes) = if let Some((hash, metadata)) = existing {
+            let bytes = self.store.read_blob(&hash)?;
+            let meta: Value = serde_json::from_str(&metadata)?;
+            let mode = meta["mode"].as_str().unwrap_or("unknown").to_string();
+            (hash, mode, bytes)
+        } else {
+            let root = Git::paths(&self.store, repo)?.root;
+            let stored = if source == "working" {
+                Git::working_file_persisted(&self.store, &root, &path)?
+            } else {
+                self.git()?.tree_file_persisted(
+                    &self.store,
+                    &root,
+                    string(scope, "treeOid")?,
+                    &path,
+                )?
+            };
+            if stored.kind == "absent" {
+                return Ok(json!({
+                    "kind": "absent",
+                    "path": String::from_utf8_lossy(&path),
+                    "text": null,
+                    "totalLines": 0,
+                    "truncated": false,
+                }));
+            }
+            if stored.binary || stored.kind == "gitlink" {
+                return Err(AppError::i18n(
+                    "UNSUPPORTED_CAPABILITY",
+                    "reviews.contextNotText",
+                    "补充上下文不是普通文本",
+                ));
+            }
+            let hash = stored.blob_id.clone().ok_or_else(|| {
+                AppError::i18n(
+                    "STORAGE_ERROR",
+                    "storage.missingContentDigest",
+                    "内容摘要缺失",
+                )
+            })?;
+            self.store.db.execute(
+                "INSERT INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    id(),
+                    review,
+                    repo,
+                    key,
+                    source,
+                    hash,
+                    json!({
+                        "capturedAt": now(),
+                        "path": String::from_utf8_lossy(&path),
+                        "mode": stored.mode,
+                        "source": evidence_source_label(scope, source),
+                        "notPartOfStagedChanges": task["context"]["reviewMode"] != "codebase",
+                    })
+                    .to_string(),
+                ],
+            )?;
+            let bytes = self.store.read_blob(&hash)?;
+            (hash, stored.mode, bytes)
+        };
+        let full_text = String::from_utf8(bytes).map_err(|_| {
+            AppError::i18n(
+                "UNSUPPORTED_CAPABILITY",
+                "reviews.contextNotUtf8",
+                "补充上下文不是有效 UTF-8 文本",
+            )
+        })?;
+        let all_lines: Vec<&str> = full_text.lines().collect();
+        let total_lines = all_lines.len();
+        if total_lines == 0 {
+            return Ok(json!({
+                "kind": "stored",
+                "blobId": hash,
+                "mode": mode,
+                "path": String::from_utf8_lossy(&path),
+                "byteLength": full_text.len(),
+                "binary": false,
+                "text": "",
+                "totalLines": 0,
+                "startLine": 1,
+                "endLine": 0,
+                "truncated": false,
+                "nextStartLine": null,
+            }));
+        }
+        let start = (start_line.unwrap_or(1) as usize).max(1);
+        if start > total_lines {
+            return Ok(json!({
+                "kind": "stored",
+                "blobId": hash,
+                "mode": mode,
+                "path": String::from_utf8_lossy(&path),
+                "byteLength": full_text.len(),
+                "binary": false,
+                "text": "",
+                "totalLines": total_lines,
+                "startLine": start,
+                "endLine": total_lines,
+                "truncated": false,
+                "nextStartLine": null,
+            }));
+        }
+        let requested_end = end_line
+            .map(|e| (e as usize).min(total_lines))
+            .unwrap_or(total_lines);
+        let mut out = String::new();
+        let mut actual_end = start - 1;
+        let mut capped = false;
+        for (idx, line) in all_lines[start - 1..requested_end].iter().enumerate() {
+            let line_no = start + idx;
+            let extra = line.len() + usize::from(!out.is_empty());
+            if !out.is_empty() && out.len() + extra > PREVIEW_BYTES {
+                capped = true;
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            if line.len() > PREVIEW_BYTES {
+                let mut end = PREVIEW_BYTES;
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&line[..end]);
+                actual_end = line_no;
+                capped = true;
+                break;
+            }
+            out.push_str(line);
+            actual_end = line_no;
+        }
+        let next_start = if actual_end < total_lines {
+            Some(actual_end + 1)
+        } else {
+            None
+        };
+        Ok(json!({
+            "kind": "stored",
+            "blobId": hash,
+            "mode": mode,
+            "path": String::from_utf8_lossy(&path),
+            "byteLength": full_text.len(),
+            "binary": false,
+            "text": out,
+            "totalLines": total_lines,
+            "startLine": start,
+            "endLine": actual_end,
+            "truncated": capped || actual_end < requested_end,
+            "nextStartLine": next_start,
+        }))
+    }
+    fn read_context(
+        &self,
+        p: &Value,
+        task: &Value,
+        scope: &Value,
+        source: &str,
+        persist: bool,
+    ) -> Result<Content> {
+        let review = string(p, "reviewId")?;
+        let repo = string(p, "repoId")?;
+        let key = string(p, "pathKey")?;
+        let path = self.store.path(repo, key)?;
+        let scope_prefixes = scope_dir_prefixes(scope);
+        if !scope_prefixes.is_empty() && !path_matches_prefixes(&path, &scope_prefixes) {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.fileNotInReportScope",
+                "文件不属于该报告的审查范围",
+            ));
+        }
+        if excluded(task, &path) {
+            return Err(AppError::i18n(
+                "EXCLUDED_CONTENT",
+                "reviews.fileExcludedByPolicy",
+                "文件被本次任务的发送规则排除",
+            ));
+        }
+        let existing:Option<(String,String)>=self.store.db.query_row("SELECT digest,metadata_json FROM context_evidence WHERE review_id=?1 AND repo_id=?2 AND path_key=?3 AND source=?4",params![review,repo,key,source],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((hash, metadata)) = existing {
+            let bytes = self.store.read_blob(&hash)?;
+            let meta: Value = serde_json::from_str(&metadata)?;
+            // 旧版本证据没有记录 mode；工作区来源的 mode 也无法从任何快照回填。
+            // 用 unknown 明确表示不可知，而不是伪装成 100644。
+            let mode = meta["mode"].as_str().unwrap_or("unknown");
+            let mut content = crate::git::preview(&bytes, None, mode);
+            content.blob_id = Some(hash);
+            return Ok(content);
+        }
+        let root = Git::paths(&self.store, repo)?.root;
+        let mut content = if source == "working" {
+            self.read_working(&root, &path)?
+        } else {
+            self.git()?
+                .tree_file(&self.store, &root, string(scope, "treeOid")?, &path)?
+        };
+        if content.truncated {
+            return Err(AppError::i18n(
+                "CONTENT_LIMIT",
+                "reviews.contextExceedsLimit",
+                "补充文件超出单次上下文限制，未发送截断内容",
+            ));
+        }
+        if content.binary || content.kind == "gitlink" {
+            return Err(AppError::i18n(
+                "UNSUPPORTED_CAPABILITY",
+                "reviews.contextNotText",
+                "补充上下文不是普通文本",
+            ));
+        }
+        if persist && content.kind != "absent" {
+            let text = content
+                .text
+                .as_ref()
+                .ok_or_else(|| invalid_i18n("reviews.missingText", "缺少文本"))?;
+            let stored =
+                self.store
+                    .put_blob(text.as_bytes(), content.git_oid.clone(), &content.mode)?;
+            let hash = stored.blob_id.as_ref().unwrap();
+            self.store.db.execute("INSERT INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",params![id(),review,repo,key,source,hash,json!({"capturedAt":now(),"path":String::from_utf8_lossy(&path),"mode":content.mode,"source":evidence_source_label(scope, source),"notPartOfStagedChanges":true}).to_string()])?;
+            content.blob_id = Some(hash.clone());
+        }
+        Ok(content)
+    }
+    pub(super) fn run_method(&self, method: &str, p: &Value) -> Result<Value> {
+        match method {
+            "runs.create" => {
+                let run = id();
+                let kind = string(p, "kind")?;
+                let owner = string(p, "ownerId")?;
+                let sql = match kind {
+                    "review" => "SELECT EXISTS(SELECT 1 FROM review_sessions WHERE id=?1)",
+                    "message" => "SELECT EXISTS(SELECT 1 FROM message_drafts WHERE id=?1)",
+                    "rule-inference" => "SELECT EXISTS(SELECT 1 FROM repositories WHERE id=?1)",
+                    _ => return Err(invalid("run kind")),
+                };
+                if !self
+                    .store
+                    .db
+                    .query_row(sql, [owner], |r| r.get::<_, bool>(0))?
+                {
+                    return Err(invalid_i18n("reviews.runOwnerNotFound", "任务归属不存在"));
+                }
+                self.store.db.execute("INSERT INTO executor_runs (id,task_id,owner_kind,owner_id,executor_profile_id,attempt_number,state,input_hash,profile_snapshot_json,created_at) VALUES (?1,?1,?2,?3,?4,1,'running',?5,?6,?7)",params![run,kind,owner,string(p,"profileId")?,string(p,"inputHash")?,p["profileSnapshot"].to_string(),now()])?;
+                Ok(json!({"runId":run}))
+            }
+            "runs.finish" => {
+                let state = string(p, "state")?;
+                if !["completed", "failed", "cancelled"].contains(&state) {
+                    return Err(invalid("run state"));
+                }
+                let output = if let Some(text) = optional_string(p, "output") {
+                    Some(self.store.put_blob(text.as_bytes(), None, "100644")?)
+                } else {
+                    None
+                };
+                let manifest = json!({"content":output,"inputVersions":p["inputVersions"]});
+                let changed = self.store.db.execute("UPDATE executor_runs SET state=?1,usage_json=?2,error_json=?3,output_manifest_json=?4,finished_at=?5 WHERE id=?6 AND state='running'",params![state,p["usage"].to_string(),p["error"].to_string(),manifest.to_string(),now(),string(p,"runId")?])?;
+                if changed != 1 {
+                    return Err(AppError::i18n(
+                        "STATE_CHANGED",
+                        "reviews.runAlreadyEnded",
+                        "任务不存在或已结束",
+                    ));
+                }
+                Ok(manifest)
+            }
+            "runs.get" => {
+                let manifest: Value = self.store.get_json(
+                    "SELECT output_manifest_json FROM executor_runs WHERE id=?1",
+                    string(p, "runId")?,
+                )?;
+                let output = if manifest["content"].is_null() {
+                    None
+                } else {
+                    Some(self.store.hydrate(
+                        &serde_json::from_value(manifest["content"].clone())?,
+                        PREVIEW_BYTES,
+                    )?)
+                };
+                Ok(json!({"output":output,"inputVersions":manifest["inputVersions"]}))
+            }
+            _ => Err(invalid("run method")),
+        }
+    }
+}
+
+fn effective_tree_source(scope: &Value) -> &'static str {
+    if scope["treeSource"].as_str() == Some("head") || scope["source"].as_str() == Some("head") {
+        "head"
+    } else {
+        "index"
+    }
+}
+
+fn evidence_source_label(scope: &Value, source: &str) -> &'static str {
+    if source == "working" {
+        "frozen-working"
+    } else if effective_tree_source(scope) == "head" {
+        "head-tree"
+    } else {
+        "index-tree"
+    }
+}
+
+fn optional_line_number(p: &Value, key: &str) -> Result<Option<u32>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| invalid(key))?;
+            Ok(Some(n))
+        }
+    }
+}
+
+fn normalize_single_prefix(raw: &str) -> Result<String> {
+    let cleaned = raw.trim().replace('\\', "/").trim_matches('/').to_string();
+    if cleaned.is_empty() || cleaned.len() > 500 || cleaned.contains('\0') {
+        return Err(invalid_i18n("reviews.invalidDirFilter", "目录过滤路径无效"));
+    }
+    if cleaned
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(invalid_i18n(
+            "reviews.dirFilterRelativeSegment",
+            "目录过滤路径不能包含相对跳转",
+        ));
+    }
+    Ok(cleaned)
+}
+
+fn normalize_optional_prefix(raw: Option<&str>) -> Result<Option<String>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => Ok(Some(normalize_single_prefix(s)?)),
+    }
+}
+
+fn normalize_dir_prefixes(raw: Option<&Value>) -> Result<Vec<String>> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .filter(|a| a.len() <= 200)
+        .ok_or_else(|| invalid("paths"))?;
+    let mut normalized = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| invalid("paths"))?;
+        normalized.push(normalize_single_prefix(s)?);
+    }
+    normalized.sort();
+    normalized.dedup();
+    // 去掉已被父目录覆盖的子目录前缀。
+    let mut compact: Vec<String> = Vec::with_capacity(normalized.len());
+    for prefix in normalized {
+        if compact.iter().any(|parent| {
+            prefix.starts_with(parent.as_str())
+                && prefix.as_bytes().get(parent.len()) == Some(&b'/')
+        }) {
+            continue;
+        }
+        compact.push(prefix);
+    }
+    Ok(compact)
+}
+
+fn scope_dir_prefixes(scope: &Value) -> Vec<String> {
+    scope["paths"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn path_matches_prefixes(path: &[u8], prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return true;
+    }
+    let norm = String::from_utf8_lossy(path).replace('\\', "/");
+    prefixes.iter().any(|p| {
+        norm == *p || (norm.starts_with(p.as_str()) && norm.as_bytes().get(p.len()) == Some(&b'/'))
+    })
+}
+
+fn excluded(task: &Value, path: &[u8]) -> bool {
+    let patterns: Vec<String> = task["context"]["policy"]["exclusions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    excluded_by_patterns(&patterns, path)
+}
+
+#[cfg(test)]
+mod exclusion_tests {
+    use super::*;
+    #[test]
+    fn exclusions_match_desktop_contract() {
+        let cases: Vec<(String, String, bool)> =
+            serde_json::from_str(include_str!("../../../tests/fixtures/exclusions.json")).unwrap();
+        for (path, pattern, expected) in cases {
+            let task = json!({"context":{"policy":{"exclusions":[pattern]}}});
+            assert_eq!(excluded(&task, path.as_bytes()), expected, "{path}: {task}");
+        }
+    }
+}

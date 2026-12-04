@@ -1,0 +1,7 @@
+shared/generated/
+core/
+dist/
+dist-desktop/
+release/
+node_modules/
+test-results/

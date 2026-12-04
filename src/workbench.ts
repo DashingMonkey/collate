@@ -1,0 +1,1301 @@
+import type { TFunction } from 'i18next';
+import { formatAppError } from '../shared/i18n';
+import type {
+  AccentTheme,
+  AppError,
+  ChangeEntry,
+  ColorTheme,
+  GitOperation,
+  PreviewTarget,
+  Report,
+  ReportReadFile,
+  ReportTargetMeta,
+  RepositoryStatus,
+  RepositoryTree,
+  Snapshot,
+  Task,
+} from '../shared/types';
+
+export type { AccentTheme, ColorTheme };
+
+export const ACCENT_THEMES: readonly {
+  id: AccentTheme;
+  name: string;
+  description: string;
+  swatches: readonly [string, string];
+  lightSwatches: readonly [string, string];
+}[] = [
+  {
+    id: 'copper',
+    name: '暖铜橙',
+    description: '默认 · 案台工匠感',
+    swatches: ['#f0945a', '#df6f32'],
+    lightSwatches: ['#df6f32', '#c2511a'],
+  },
+  {
+    id: 'cyan',
+    name: '冰川青蓝',
+    description: '清冽通透',
+    swatches: ['#67e8f9', '#0ea5e9'],
+    lightSwatches: ['#38bdf8', '#0284c7'],
+  },
+  {
+    id: 'cobalt',
+    name: '光学钴蓝',
+    description: '深海沉稳',
+    swatches: ['#7aa4f8', '#3b76f6'],
+    lightSwatches: ['#60a5fa', '#2563eb'],
+  },
+];
+
+/** 解析明暗主题偏好：仅显式为 `dark` 时启用深色，其余回退为默认浅色。 */
+export function resolveTheme(value: unknown): ColorTheme {
+  return value === 'dark' ? 'dark' : 'light';
+}
+
+export function resolveAccent(value: unknown): AccentTheme {
+  if (value === 'cyan' || value === 'cobalt') return value;
+  return 'copper';
+}
+
+/** 同步根节点上的主题与品牌色属性，保证首帧及切换时 CSS 变量即时生效。 */
+export function syncDocumentAppearance(theme: ColorTheme, accent: AccentTheme): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.accent = accent;
+}
+
+/** 计算右键菜单位置与展开锚点，靠边或靠底时自动反向翻折并贴合鼠标方向展开。 */
+export function positionContextMenu(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280,
+  viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800,
+): { left: number; top: number; origin: string; flippedY: boolean } {
+  const flippedX = x + width > viewportWidth - 8 && x - width >= 8;
+  const left = flippedX ? x - width : Math.max(8, Math.min(x, viewportWidth - width - 8));
+  const flippedY = y + height > viewportHeight - 12 && y - height >= 44;
+  const top = flippedY ? y - height : Math.max(44, Math.min(y, viewportHeight - height - 12));
+  return {
+    left,
+    top,
+    origin: `${flippedY ? 'bottom' : 'top'} ${flippedX ? 'right' : 'left'}`,
+    flippedY,
+  };
+}
+
+/** macOS 顶部系统菜单栏已常驻应用名且窗口左上角为红绿灯，仅在非 macOS 标题栏展示品牌标志。 */
+export function showTitlebarBrand(platform: string): boolean {
+  return platform !== 'darwin';
+}
+
+export const isStaged = (entry: ChangeEntry) =>
+  entry.indexStatus !== '.' && !['?', '!'].includes(entry.indexStatus);
+
+/** 工作区已修改条目（保留部分暂存 MM：同时出现在已暂存与工作区更改两组）。 */
+export const isWorktreeChanged = (entry: ChangeEntry) =>
+  entry.worktreeStatus !== '.' && !['?', '!'].includes(entry.worktreeStatus);
+
+export const isUntracked = (entry: ChangeEntry) => entry.indexStatus === '?';
+
+export const isPartiallyStaged = (entry: ChangeEntry) => isStaged(entry) && isWorktreeChanged(entry);
+
+export interface ChangeGroupView {
+  id: 'index' | 'worktree' | 'untracked';
+  label: string;
+  files: ChangeEntry[];
+  matchedFiles: ChangeEntry[];
+}
+
+/**
+ * 构建仓库变更分组视图：
+ * - 无搜索词时固定保留「暂存的更改」「更改」「未跟踪」三栏，避免点击暂存/取消暂存后整栏消失；
+ * - 有搜索词时仅保留命中文件的分组，减少检索干扰。
+ */
+export function buildChangeGroups(
+  entries: ChangeEntry[] | undefined,
+  query: string,
+  t?: TFunction,
+): ChangeGroupView[] {
+  if (!entries) return [];
+  const staged = entries.filter(isStaged);
+  const changed = entries.filter(isWorktreeChanged);
+  const untracked = entries.filter(isUntracked);
+  const normalizedQuery = query.trim().toLowerCase();
+  const match = (files: ChangeEntry[]) =>
+    normalizedQuery
+      ? files.filter((file) => file.displayPath.toLowerCase().includes(normalizedQuery))
+      : files;
+  const groups: ChangeGroupView[] = [
+    {
+      id: 'index',
+      label: t ? t('workbench:changes.groupStaged') : '暂存的更改',
+      files: staged,
+      matchedFiles: match(staged),
+    },
+    {
+      id: 'worktree',
+      label: t ? t('workbench:changes.groupWorktree') : '更改',
+      files: changed,
+      matchedFiles: match(changed),
+    },
+    {
+      id: 'untracked',
+      label: t ? t('workbench:changes.groupUntracked') : '未跟踪',
+      files: untracked,
+      matchedFiles: match(untracked),
+    },
+  ];
+  return normalizedQuery ? groups.filter((group) => group.matchedFiles.length > 0) : groups;
+}
+
+export function reportMatchesIndex(report: Report, statuses: RepositoryStatus[]) {
+  const staged = statuses.filter((status) => status.entries.some(isStaged));
+  return (
+    staged.length === report.snapshots.length &&
+    report.snapshots.every((snapshot) => {
+      const status = staged.find((item) => item.repoId === snapshot.repoId);
+      return (
+        !!status &&
+        !status.indexConflict &&
+        status.expected.headOid === snapshot.headOid &&
+        status.expected.indexTreeOid === snapshot.indexTreeOid &&
+        status.expected.branchRef === snapshot.branchRef
+      );
+    })
+  );
+}
+
+const LINE_REF_RE = /(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?::\d+)?(?:-L?(\d+)(?::\d+)?)?)$/;
+
+function parseReferenceLine(reference: string): { cleanPath: string; line?: number; endLine?: number } {
+  const match = reference.match(LINE_REF_RE);
+  const rawStart = match ? Number(match[1] ?? match[3]) : NaN;
+  const rawEnd = match ? Number(match[2] ?? match[4]) : NaN;
+  const hasStart = Number.isInteger(rawStart) && rawStart >= 1;
+  const hasEnd = hasStart && Number.isInteger(rawEnd) && rawEnd >= 1;
+  const line = hasStart ? (hasEnd ? Math.min(rawStart, rawEnd) : rawStart) : undefined;
+  const normalizedEnd = hasEnd ? Math.max(rawStart, rawEnd) : undefined;
+  const endLine = line && normalizedEnd && normalizedEnd > line ? normalizedEnd : undefined;
+  const cleanPath = reference.replace(/^\.\//, '').replace(LINE_REF_RE, '');
+  return { cleanPath, line, endLine };
+}
+
+export interface ResolvedLineRange {
+  startLine: number;
+  endLine: number;
+  relocated: boolean;
+  originalLine?: number;
+}
+
+function normalizeAnchorText(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+function isUsableAnchor(norm: string): boolean {
+  if (norm.length < 4) return false;
+  return /[a-zA-Z0-9_\u4e00-\u9fa5]{3,}/.test(norm);
+}
+
+/**
+ * 基于报告上下文中的代码片段锚点校正工作区文件行号：
+ * 1. 先检查原行号（±1 行容差）是否仍匹配任一锚点，命中则保持原位不漂移；
+ * 2. 未命中时先在原行号 ±50 行窗口内按距离由近及远搜索；
+ * 3. 若仍未命中且锚点具备足够区分度（归一化长度 >= 8），再回退全文件搜索最近匹配行。
+ */
+export function resolveAnchoredLineRange(
+  text: string,
+  line: number,
+  endLine?: number,
+  anchors?: readonly string[],
+): ResolvedLineRange {
+  const lines = text.split(/\r?\n/);
+  const totalLines = Math.max(1, lines.length);
+  const origStart = Math.max(1, Math.min(Math.floor(line), totalLines));
+  const origEnd = Math.max(origStart, Math.min(Math.floor(endLine ?? origStart), totalLines));
+  const span = origEnd - origStart;
+
+  const usable = [...new Set((anchors ?? []).map(normalizeAnchorText).filter(isUsableAnchor))].sort(
+    (a, b) => b.length - a.length,
+  );
+  if (usable.length === 0) {
+    return { startLine: origStart, endLine: origEnd, relocated: false };
+  }
+
+  // 快路径：先仅归一化原行号附近（±1 行），命中即直接返回，避免大文件每次点击都做全量归一化。
+  const checkStart = Math.max(1, origStart - 1);
+  const checkEnd = Math.min(totalLines, origEnd + 1);
+  for (let ln = checkStart; ln <= checkEnd; ln++) {
+    const candidate = normalizeAnchorText(lines[ln - 1] ?? '');
+    if (candidate && usable.some((anchor) => candidate.includes(anchor))) {
+      return { startLine: origStart, endLine: origEnd, relocated: false };
+    }
+  }
+
+  // 惰性缓存按行归一化结果，仅在需要窗口/全文件检索时按需计算。
+  const normCache = new Map<number, string>();
+  const matchesAt = (lineNo: number, anchor: string): boolean => {
+    let candidate = normCache.get(lineNo);
+    if (candidate === undefined) {
+      candidate = normalizeAnchorText(lines[lineNo - 1] ?? '');
+      normCache.set(lineNo, candidate);
+    }
+    return Boolean(candidate && candidate.includes(anchor));
+  };
+
+  // 在原行号 ±50 行窗口内由近及远检索；要求锚点至少 6 字符，降低短通用词误跳风险。
+  const nearbyRadius = 50;
+  for (const anchor of usable) {
+    if (anchor.length < 6) continue;
+    for (let delta = 1; delta <= nearbyRadius; delta++) {
+      const above = origStart - delta;
+      if (above >= 1 && matchesAt(above, anchor)) {
+        return {
+          startLine: above,
+          endLine: Math.min(totalLines, above + span),
+          relocated: true,
+          originalLine: origStart,
+        };
+      }
+      const below = origStart + delta;
+      if (below <= totalLines && matchesAt(below, anchor)) {
+        return {
+          startLine: below,
+          endLine: Math.min(totalLines, below + span),
+          relocated: true,
+          originalLine: origStart,
+        };
+      }
+    }
+  }
+
+  // 全文件回退：仅对较长且具体的代码片段启用，防止短标识符跨文件误跳。
+  for (const anchor of usable) {
+    if (anchor.length < 8) continue;
+    let bestLine = -1;
+    let bestDist = Infinity;
+    for (let ln = 1; ln <= totalLines; ln++) {
+      if (!matchesAt(ln, anchor)) continue;
+      const dist = Math.abs(ln - origStart);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestLine = ln;
+      }
+    }
+    if (bestLine >= 1) {
+      return {
+        startLine: bestLine,
+        endLine: Math.min(totalLines, bestLine + span),
+        relocated: bestLine !== origStart,
+        ...(bestLine !== origStart ? { originalLine: origStart } : {}),
+      };
+    }
+  }
+
+  return { startLine: origStart, endLine: origEnd, relocated: false };
+}
+
+// Report links resolve only against captured files or authorized codebase targets, never arbitrary paths.
+export function reportFileTarget(
+  report: Report,
+  reference: string,
+  anchors?: string[],
+): PreviewTarget | undefined {
+  if (/^[a-z]+:\/\//i.test(reference)) return;
+  const { cleanPath, line, endLine } = parseReferenceLine(reference);
+  const paths = new Set([cleanPath]);
+  try {
+    paths.add(decodeURIComponent(cleanPath));
+  } catch {
+    // A literal '%' can be part of a Git filename; keep exact-path matching.
+  }
+  if (report.snapshots.length > 0) {
+    const matches = report.snapshots.flatMap((snapshot) =>
+      snapshot.files
+        .filter(
+          (file) =>
+            paths.has(file.displayPath) || paths.has(`${snapshot.repositoryDisplayName}/${file.displayPath}`),
+        )
+        .map((file) => ({ snapshot, file })),
+    );
+    if (matches.length !== 1) return;
+    const { snapshot, file } = matches[0];
+    return {
+      kind: 'snapshot',
+      snapshotId: snapshot.id,
+      pathKey: file.pathKey,
+      ...(line ? { line } : {}),
+      ...(endLine ? { endLine } : {}),
+      title: file.displayPath,
+      position: 'drawer',
+      origin: 'right',
+    };
+  }
+  const target = reportTargetMeta(report);
+  if (target?.kind !== 'codebase' || target.items.length === 0) return;
+  const normalized = [...paths]
+    .map((p) => p.replace(/\\/g, '/').replace(/^\/+/, ''))
+    .find((p) => p && !p.split('/').some((seg) => seg === '..' || seg === '.'));
+  if (!normalized) return;
+  const validAnchors = anchors?.length ? anchors : undefined;
+  const prefixed = target.items.filter((item) => normalized.startsWith(`${item.repoName}/`));
+  if (prefixed.length === 1) {
+    const item = prefixed[0];
+    const rel = normalized.slice(item.repoName.length + 1);
+    if (!rel) return;
+    return {
+      kind: 'reportFile',
+      reportId: report.id,
+      repoId: item.repoId,
+      path: rel,
+      ...(line ? { line } : {}),
+      ...(endLine ? { endLine } : {}),
+      ...(line && validAnchors ? { anchors: validAnchors } : {}),
+      title: target.items.length > 1 ? `${item.repoName}/${rel}` : rel,
+      position: 'drawer',
+      origin: 'right',
+    };
+  }
+  if (target.items.length === 1) {
+    const item = target.items[0];
+    return {
+      kind: 'reportFile',
+      reportId: report.id,
+      repoId: item.repoId,
+      path: normalized,
+      ...(line ? { line } : {}),
+      ...(endLine ? { endLine } : {}),
+      ...(line && validAnchors ? { anchors: validAnchors } : {}),
+      title: normalized,
+      position: 'drawer',
+      origin: 'right',
+    };
+  }
+  return;
+}
+
+/** 解析 git %D refs（兼容 --decorate=full 完整前缀与旧短名），参考 dsh-git-panel / VS Code 分类策略。 */
+export function parseRefs(refsStr?: string | null) {
+  const out = { current: '', branches: [] as string[], remotes: [] as string[], tags: [] as string[] };
+  const push = (kind: 'branches' | 'remotes' | 'tags', name: string) => {
+    if (name && !out[kind].includes(name)) out[kind].push(name);
+  };
+  String(refsStr || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .forEach((raw) => {
+      const m = raw.match(/^HEAD -> (.+)$/);
+      const name = m ? m[1] : raw;
+      if (name === 'HEAD' || name === 'origin/HEAD' || name === 'refs/remotes/origin/HEAD') return;
+      if (name.startsWith('tag: ')) {
+        push('tags', name.slice(5).replace(/^refs\/tags\//, ''));
+        return;
+      }
+      if (name.startsWith('refs/heads/')) {
+        if (m) out.current = name.slice(11);
+        else push('branches', name.slice(11));
+        return;
+      }
+      if (name.startsWith('refs/remotes/')) {
+        push('remotes', name.slice(13));
+        return;
+      }
+      if (name.startsWith('refs/tags/')) {
+        push('tags', name.slice(10));
+        return;
+      }
+      if (m) {
+        out.current = name;
+        return;
+      }
+      if (name.includes('/')) push('remotes', name);
+      else push('branches', name);
+    });
+  return out;
+}
+
+export function reportTargetMeta(report: {
+  metadata?: Record<string, unknown>;
+  snapshots?: Snapshot[];
+}): ReportTargetMeta | null {
+  const raw = report.metadata?.reviewTarget as ReportTargetMeta | undefined;
+  if (
+    raw &&
+    (raw.kind === 'commit' || raw.kind === 'staged' || raw.kind === 'codebase') &&
+    Array.isArray(raw.items)
+  )
+    return raw;
+  if (report.snapshots?.length) {
+    const isCommit = report.snapshots.some((s) => s.targetKind === 'commit');
+    return {
+      kind: isCommit ? 'commit' : 'staged',
+      items: report.snapshots.map((s) => ({
+        repoId: s.repoId,
+        repoName: s.repositoryDisplayName,
+        commitOid: s.commitOid ?? null,
+        commitSubject: s.commitSubject ?? null,
+        fileCount: s.files.length,
+      })),
+    };
+  }
+  return null;
+}
+
+export type ReportKind = 'staged' | 'commit' | 'codebase';
+
+export function reportKind(report: {
+  metadata?: Record<string, unknown>;
+  snapshots?: Snapshot[];
+}): ReportKind {
+  return reportTargetMeta(report)?.kind ?? 'staged';
+}
+
+export function isCommitReport(report: {
+  metadata?: Record<string, unknown>;
+  snapshots?: Snapshot[];
+}): boolean {
+  return reportKind(report) === 'commit';
+}
+
+export function isCodebaseReport(report: {
+  metadata?: Record<string, unknown>;
+  snapshots?: Snapshot[];
+}): boolean {
+  return reportKind(report) === 'codebase';
+}
+
+export function reportReadFiles(report: { metadata?: Record<string, unknown> }): ReportReadFile[] {
+  const raw = report.metadata?.readFiles;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is ReportReadFile =>
+    Boolean(
+      item &&
+      typeof item === 'object' &&
+      typeof (item as ReportReadFile).repoId === 'string' &&
+      typeof (item as ReportReadFile).path === 'string',
+    ),
+  );
+}
+
+/** 统一三类审查报告的规范标题（左侧列表与右侧报告正文共用）。 */
+export function reportTitle(
+  report: { metadata?: Record<string, unknown>; snapshots?: Snapshot[] },
+  t?: TFunction,
+): string {
+  const kind = reportKind(report);
+  if (kind === 'commit') return t ? t('workbench:report.titleCommit') : '历史提交审查报告';
+  if (kind === 'codebase') return t ? t('workbench:report.titleCodebase') : '仓库代码审查报告';
+  return t ? t('workbench:report.titleStaged') : '暂存代码审查报告';
+}
+
+/** 提取报告对象的紧凑摘要（仓库名 / 仓库名@hash），供左侧列表第二行与提示复用。 */
+export function reportTargetSummary(
+  report: { metadata?: Record<string, unknown>; snapshots?: Snapshot[] },
+  t?: TFunction,
+): string {
+  const target = reportTargetMeta(report);
+  if (!target || target.items.length === 0) return '';
+  const sep = t ? t('workbench:report.listSep') : '、';
+  return target.items
+    .map((item) => {
+      if (target.kind === 'commit') {
+        const short = item.commitOid ? item.commitOid.slice(0, 8) : '';
+        return short ? `${item.repoName}@${short}` : item.repoName;
+      }
+      if (target.kind === 'codebase' && item.paths?.length) {
+        return t
+          ? t('workbench:report.dirCount', { repo: item.repoName, count: item.paths.length })
+          : `${item.repoName} (${item.paths.length} 目录)`;
+      }
+      return item.repoName;
+    })
+    .join(sep);
+}
+
+export interface ReportFileStats {
+  kind: ReportKind;
+  read: number;
+  total: number;
+}
+
+/** 统一三类审查报告的文件统计（兼容列表摘要无 snapshots、仓库代码审查无 coverage.provided）。 */
+export function reportFileStats(report: {
+  coverage?: { provided: readonly unknown[] };
+  metadata?: Record<string, unknown>;
+  snapshots?: Snapshot[];
+}): ReportFileStats {
+  const kind = reportKind(report);
+  const targetMeta = reportTargetMeta(report);
+  if (kind === 'codebase') {
+    const totalFromTarget = targetMeta?.items.reduce((n, item) => n + item.fileCount, 0) ?? 0;
+    const rawScopeTotal = report.metadata?.totalScopeFiles;
+    const totalFromMeta =
+      typeof rawScopeTotal === 'number' && Number.isFinite(rawScopeTotal) && rawScopeTotal > 0
+        ? rawScopeTotal
+        : 0;
+    const total = totalFromTarget || totalFromMeta;
+    const rawFetched = report.metadata?.fetchedFileCount;
+    const read =
+      typeof rawFetched === 'number' && Number.isFinite(rawFetched) && rawFetched >= 0
+        ? rawFetched
+        : reportReadFiles(report).length;
+    return { kind, read, total };
+  }
+  const fromSnapshots = report.snapshots?.length
+    ? report.snapshots.reduce((n, s) => n + s.files.length, 0)
+    : 0;
+  const fromTarget = targetMeta?.items.reduce((n, item) => n + item.fileCount, 0) ?? 0;
+  const fromCoverage = report.coverage?.provided.length ?? 0;
+  const total = fromSnapshots || fromTarget || fromCoverage;
+  return { kind, read: total, total };
+}
+
+/** 读取报告总耗时（ms）：优先顶层 durationMs，向下兼容仅在 orchestration 记录耗时的历史报告。 */
+export function reportDurationMs(report: { metadata?: Record<string, unknown> }): number | null {
+  const direct = report.metadata?.durationMs;
+  if (typeof direct === 'number' && Number.isFinite(direct) && direct > 0) return direct;
+  const orch = report.metadata?.orchestration;
+  if (orch && typeof orch === 'object') {
+    const nested = (orch as { durationMs?: unknown }).durationMs;
+    if (typeof nested === 'number' && Number.isFinite(nested) && nested > 0) return nested;
+  }
+  return null;
+}
+
+/** 读取本次审查使用的 Skill 名称，未选自定义 Skill 时回退为内置默认审查名称。 */
+export function reportSkillName(report: { metadata?: Record<string, unknown> }, t?: TFunction): string {
+  const raw = report.metadata?.skillName;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  return t ? t('workbench:workbench.defaultBuiltinSkill') : '默认审查（内置）';
+}
+
+/** 读取本次审查实际派发的子代理数量（无多代理协同则返回 0）。 */
+export function reportSubagentCount(report: { metadata?: Record<string, unknown> }): number {
+  const orch = report.metadata?.orchestration;
+  if (!orch || typeof orch !== 'object') return 0;
+  const rec = orch as { mode?: unknown; specialistCount?: unknown };
+  if (rec.mode !== 'multi') return 0;
+  return typeof rec.specialistCount === 'number' &&
+    Number.isFinite(rec.specialistCount) &&
+    rec.specialistCount > 0
+    ? rec.specialistCount
+    : 0;
+}
+
+/** 默认内置审查指令正文（复用 shared/rules.ts 单一来源）。 */
+export { DEFAULT_REVIEW_TEMPLATE_ZH as DEFAULT_REVIEW_TEMPLATE } from '../shared/rules';
+
+/** 按住 Shift / Ctrl / Cmd 点击文件行时仅用于多选，禁止弹出或保留 Diff 面板。 */
+export function shouldSuppressPreviewOnClick(modifiers: {
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+}): boolean {
+  return Boolean(modifiers.shiftKey || modifiers.ctrlKey || modifiers.metaKey);
+}
+
+/** 解析 Shift 范围选择的起点锚点：优先当前锚点，失效时回退到当前高亮预览行（参考 dsh-git-panel）。 */
+export function resolveShiftAnchor(
+  orderedIds: string[],
+  anchor: string | null,
+  activeKey: string | null,
+): string | null {
+  if (anchor && orderedIds.includes(anchor)) return anchor;
+  if (activeKey && orderedIds.includes(activeKey)) return activeKey;
+  return null;
+}
+
+/** 列表多选通用计算（支持 Shift 连续区间与 Ctrl/Cmd 单项反选，参考 VS Code / dsh-git-panel）。 */
+export function applyMultiSelect(
+  orderedIds: string[],
+  current: Set<string>,
+  anchor: string | null,
+  targetId: string,
+  modifiers: { shift: boolean; toggle: boolean },
+): { selected: Set<string>; anchor: string } {
+  const targetIndex = orderedIds.indexOf(targetId);
+  if (targetIndex < 0) return { selected: new Set(current), anchor: anchor ?? targetId };
+  if (modifiers.shift) {
+    const anchorIndex = anchor ? orderedIds.indexOf(anchor) : -1;
+    const range =
+      anchorIndex < 0
+        ? [targetId]
+        : orderedIds.slice(Math.min(anchorIndex, targetIndex), Math.max(anchorIndex, targetIndex) + 1);
+    const next = modifiers.toggle ? new Set(current) : new Set<string>();
+    for (const item of range) next.add(item);
+    return { selected: next, anchor: anchorIndex < 0 ? targetId : anchor! };
+  }
+  if (modifiers.toggle) {
+    const next = new Set(current);
+    if (next.has(targetId)) next.delete(targetId);
+    else next.add(targetId);
+    return { selected: next, anchor: targetId };
+  }
+  return { selected: new Set([targetId]), anchor: targetId };
+}
+
+export function encodeModelChoice(profileId: string, model: string): string {
+  return profileId && model ? `${profileId}::${model}` : '';
+}
+
+export function decodeModelChoice(value: string): { profileId: string; model: string } | null {
+  const idx = value.indexOf('::');
+  if (idx <= 0) return null;
+  const profileId = value.slice(0, idx);
+  const model = value.slice(idx + 2);
+  return profileId && model ? { profileId, model } : null;
+}
+
+/** 标题栏完整路径：按平台还原原生分隔符（Windows 反斜杠 / macOS 斜杠），并去掉 Windows 长路径前缀。 */
+export function fullPath(path?: string | null, platform?: string) {
+  if (!path) return '';
+  if (platform === 'win32') {
+    return path
+      .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+      .replace(/^\\\\\?\\(?=[A-Za-z]:)/, '')
+      .replace(/\//g, '\\');
+  }
+  if (platform === 'darwin') return path.replace(/\\/g, '/');
+  return path;
+}
+
+/**
+ * 仅在当前会话内记录各工作空间最近一次失败的审查任务；
+ * 启动时从 SQLite 恢复的历史失败记录不写入此处，避免未发起审查就展示“本次审查失败”。
+ */
+export function nextSessionFailures(
+  current: Record<string, Task>,
+  workspaceId: string,
+  task: Task,
+): Record<string, Task> {
+  if (task.state === 'failed' && task.error?.message) {
+    return { ...current, [workspaceId]: task };
+  }
+  if (!(workspaceId in current)) return current;
+  const next = { ...current };
+  delete next[workspaceId];
+  return next;
+}
+
+/** 当前工作空间无报告时，仅当存在本会话内失败的审查任务才展示失败卡片。 */
+export function activeSessionFailure(
+  sessionFailure: Task | null | undefined,
+  hasReport: boolean,
+): Task | null {
+  if (hasReport || !sessionFailure) return null;
+  if (sessionFailure.state !== 'failed' || !sessionFailure.error?.message) return null;
+  return sessionFailure;
+}
+
+export interface SelectedReportRef {
+  workspaceId: string;
+  reportId: string;
+}
+
+export type CompletionSwitchDecision =
+  | { kind: 'defer_workspace'; workspaceId: string; reportId: string }
+  | { kind: 'banner'; reportId: string }
+  | { kind: 'auto_switch'; reportId: string; previousReportId: string | null };
+
+/**
+ * 决定当前会话发起的审查任务完成后如何切换视图：
+ * - 非当前工作空间：暂存到待展示队列，切回该工作空间时再打开；
+ * - 当前工作空间且用户正打开 Diff 抽屉对比代码（无论在历史报告还是暂存/准备页）：不强行打断对比，改为横幅 + Toast 提示一键切换；
+ * - 其他情况（正在看实时进度页、准备页，或仅浏览历史报告正文未开 Diff 抽屉）：自动切到新报告，
+ *   若切走前正在看历史报告则记录 `previousReportId`，便于 Toast 提供「返回刚才查看的报告」入口。
+ */
+export function resolveCompletionSwitch(params: {
+  completed: SelectedReportRef;
+  activeWorkspaceId: string;
+  currentSelectedReport: SelectedReportRef | null;
+  hasActiveDiffPreview: boolean;
+}): CompletionSwitchDecision {
+  const { completed, activeWorkspaceId, currentSelectedReport, hasActiveDiffPreview } = params;
+  if (completed.workspaceId !== activeWorkspaceId) {
+    return { kind: 'defer_workspace', workspaceId: completed.workspaceId, reportId: completed.reportId };
+  }
+  const viewingOtherReport =
+    currentSelectedReport &&
+    currentSelectedReport.workspaceId === activeWorkspaceId &&
+    currentSelectedReport.reportId !== completed.reportId
+      ? currentSelectedReport.reportId
+      : null;
+  const alreadyOnCompleted =
+    currentSelectedReport?.workspaceId === activeWorkspaceId &&
+    currentSelectedReport.reportId === completed.reportId;
+  if (hasActiveDiffPreview && !alreadyOnCompleted) {
+    return { kind: 'banner', reportId: completed.reportId };
+  }
+  return { kind: 'auto_switch', reportId: completed.reportId, previousReportId: viewingOtherReport };
+}
+
+/**
+ * 格式化审查耗时（遵循 GitHub Actions / Vercel 空格分隔风格，并补齐秒位防等宽抖动）：
+ * - < 60s：`0s`、`12s`（当 `subSecond: true` 且 `0 < ms < 1000` 时保留一位小数如 `0.4s`）
+ * - 1m ~ 59m 59s：`1m 05s`、`2m 24s`
+ * - >= 1h：`1h 02m 05s`
+ */
+export function formatDuration(ms: number, options?: { subSecond?: boolean }): string {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  if (options?.subSecond && safeMs > 0 && safeMs < 1000) {
+    return `${Math.max(0.1, safeMs / 1000).toFixed(1)}s`;
+  }
+  const totalSec = Math.floor(safeMs / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const ss = String(seconds).padStart(2, '0');
+  if (hours > 0) {
+    const mm = String(minutes).padStart(2, '0');
+    return `${hours}h ${mm}m ${ss}s`;
+  }
+  return `${minutes}m ${ss}s`;
+}
+
+/**
+ * 解析当前工作空间应当打开的审查报告 ID：
+ * 仅展示当前会话内用户主动点选或本会话刚完成审查的报告，
+ * 绝不回退读取 SQLite 中的历史任务报告（避免重启或切换工作空间自动打开旧报告）。
+ */
+export function resolveActiveReportId(
+  selectedReport: SelectedReportRef | null,
+  activeWorkspaceId: string,
+): string | null {
+  if (!activeWorkspaceId || !selectedReport) return null;
+  return selectedReport.workspaceId === activeWorkspaceId ? selectedReport.reportId : null;
+}
+
+/**
+ * 核对本会话主动发起的审查任务集合：
+ * 若某任务已变为 completed 并产出 reportId，返回需要自动打开的报告引用并将其移出待观察集合；
+ * 若任务已终结（failed / cancelled）也同步清理，防止重复触发并免疫定时 refresh 与事件推送竞态。
+ */
+export function consumeCompletedSessionReview(
+  pendingTaskIds: ReadonlySet<string>,
+  tasks: readonly Task[],
+): { completed: SelectedReportRef | null; nextPending: Set<string> } {
+  if (pendingTaskIds.size === 0 || tasks.length === 0) {
+    return { completed: null, nextPending: new Set(pendingTaskIds) };
+  }
+  const nextPending = new Set(pendingTaskIds);
+  let completed: SelectedReportRef | null = null;
+  for (const item of tasks) {
+    const matchedId = nextPending.has(item.taskId)
+      ? item.taskId
+      : item.reviewId && nextPending.has(item.reviewId)
+        ? item.reviewId
+        : null;
+    if (!matchedId) continue;
+    if (item.state === 'completed' && item.reportId) {
+      nextPending.delete(matchedId);
+      if (!completed) completed = { workspaceId: item.workspaceId, reportId: item.reportId };
+    } else if (item.state === 'failed' || item.state === 'cancelled') {
+      nextPending.delete(matchedId);
+    }
+  }
+  return { completed, nextPending };
+}
+
+/** 判断审查失败是否与模型服务配置或鉴权凭据有关，用于提供直达模型设置的入口。 */
+export function needsProfileSettings(error?: AppError | null): boolean {
+  return Boolean(
+    error && ['AUTH_REQUIRED', 'EXECUTOR_NOT_CONFIGURED', 'POLICY_REQUIRED'].includes(error.code),
+  );
+}
+
+/**
+ * 判断一次提交操作是否已实际生成本地 commit：
+ * - completed / committed：提交（及可选推送）成功
+ * - committed_push_failed / push_outcome_unknown：本地已提交成功，仅推送未完成或待核对
+ * 其余状态（如 rejected_before_commit、commit_failed、commit_outcome_unknown、committed_unverified）保留用户输入。
+ */
+export function isCommittedOperation(operation: Pick<GitOperation, 'state'>): boolean {
+  return ['completed', 'committed', 'committed_push_failed', 'push_outcome_unknown'].includes(
+    operation.state,
+  );
+}
+
+/** 提交成功后清空对应仓库的提交消息草稿；若用户在提交过程中已重新输入新内容，则保留新输入。 */
+export function clearCommittedDrafts<
+  T extends { text: string; edit: number; candidate?: string; previousText?: string },
+>(
+  drafts: Record<string, T>,
+  operations: Pick<GitOperation, 'repoId' | 'state'>[],
+  submittedEdits: ReadonlyMap<string, number>,
+): Record<string, T> {
+  let next: Record<string, T> | null = null;
+  for (const op of operations) {
+    if (!isCommittedOperation(op)) continue;
+    const current = drafts[op.repoId];
+    if (!current) continue;
+    const expectedEdit = submittedEdits.get(op.repoId);
+    if (expectedEdit !== undefined && current.edit !== expectedEdit) continue;
+    if (!current.text && current.candidate === undefined && current.previousText === undefined) continue;
+    if (!next) next = { ...drafts };
+    next[op.repoId] = {
+      ...current,
+      text: '',
+      candidate: undefined,
+      ...(current.previousText !== undefined ? { previousText: undefined } : {}),
+      edit: current.edit + 1,
+    };
+  }
+  return next ?? drafts;
+}
+
+/**
+ * 顶部审查工作台工具栏动作按钮显示条件：
+ * - 报告阅读态：顶栏右侧仅保留复制与下载按钮，不渲染发起/停止/重新审查按钮；
+ * - 实时审查进行中（非报告阅读态）：保留右上角「停止审查」入口；
+ * - 准备页 / 历史提交准备页 / 仓库准备页 / 失败页：中间卡片已有主按钮，不在右上角重复渲染。
+ */
+export function showToolbarReviewButton(params: {
+  running: boolean;
+  hasReport: boolean;
+  commitReadyVisible: boolean;
+  repoReadyVisible?: boolean;
+}): boolean {
+  if (params.hasReport) return false;
+  return params.running;
+}
+
+export function directoryCoverage(selected: string[], dir: string): 'exact' | 'ancestor' | 'none' {
+  const norm = dir
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+  if (!norm) return 'none';
+  for (const item of selected) {
+    if (item === norm) return 'exact';
+    if (norm.startsWith(`${item}/`)) return 'ancestor';
+  }
+  return 'none';
+}
+
+/** 切换目录过滤前缀：选定父目录时自动收敛掉其已选子目录，保持已选目录互不重叠。 */
+export function toggleDirectoryPrefix(current: string[], dir: string): string[] {
+  const norm = dir
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+  if (!norm) return current;
+  if (current.includes(norm)) {
+    return current.filter((item) => item !== norm);
+  }
+  if (current.some((item) => norm.startsWith(`${item}/`))) {
+    return current;
+  }
+  return [...current.filter((item) => !item.startsWith(`${norm}/`)), norm].sort();
+}
+
+/** 计算当前仓库选中目录范围覆盖的有效文件数（未选目录表示整个仓库）。 */
+export function countSelectedDirectoryFiles(
+  tree: Pick<RepositoryTree, 'totalFiles' | 'directories'> | undefined,
+  selectedPaths: string[],
+): number {
+  if (!tree) return 0;
+  if (selectedPaths.length === 0) return tree.totalFiles;
+  const byPath = new Map(tree.directories.map((d) => [d.path, d.fileCount]));
+  return selectedPaths.reduce((sum, prefix) => sum + (byPath.get(prefix) ?? 0), 0);
+}
+
+export interface ResetTarget {
+  repoId: string;
+  repoName: string;
+  branchName: string;
+  headOid: string;
+  mode: 'soft' | 'hard';
+}
+
+export interface PushFailContext {
+  repoId: string;
+  repoName: string;
+  branchName: string;
+  operation: GitOperation;
+  commitOid: string | null;
+  redoMessage: string | null;
+  fromCommit: boolean;
+  noUpstream: boolean;
+  upstreamCommand: string | null;
+  aheadCount: number | null;
+}
+
+/** 判断提交并推送的结果是否属于「本地已提交、推送失败或状态未知」，需弹窗提醒重试或 Reset。 */
+export function isPushFailedOperation(operation: Pick<GitOperation, 'state' | 'error'>): boolean {
+  return Boolean(
+    operation.error && ['committed_push_failed', 'push_outcome_unknown'].includes(operation.state),
+  );
+}
+
+/** 构造推送失败弹窗上下文（参考 dsh-git-panel PushFailModal）。 */
+export function buildPushFailContext(params: {
+  repoId: string;
+  repoName: string;
+  branchName?: string | null;
+  operation: GitOperation;
+  headOid?: string | null;
+  redoMessage?: string | null;
+  fromCommit: boolean;
+  aheadCount?: number | null;
+}): PushFailContext {
+  const branchName = params.branchName || 'detached HEAD';
+  const noUpstream = params.operation.error?.code === 'UPSTREAM_REQUIRED';
+  const upstreamCommand =
+    noUpstream && branchName && branchName !== 'detached HEAD' ? `git push -u origin ${branchName}` : null;
+  return {
+    repoId: params.repoId,
+    repoName: params.repoName,
+    branchName,
+    operation: params.operation,
+    commitOid: params.fromCommit ? (params.operation.actualCommitOid ?? params.headOid ?? null) : null,
+    redoMessage: params.redoMessage?.trim() ? params.redoMessage : null,
+    fromCommit: params.fromCommit,
+    noUpstream,
+    upstreamCommand,
+    aheadCount: params.aheadCount ?? null,
+  };
+}
+
+/** 推送失败弹窗等宽诊断区正文：优先展示 Git 报错原文，无上游时附带可执行建议命令。 */
+export function pushFailDetailText(ctx: PushFailContext, t?: TFunction): string {
+  const message = ctx.operation.error
+    ? t
+      ? formatAppError(ctx.operation.error, t).trim()
+      : (ctx.operation.error.message?.trim() ?? '')
+    : '';
+  if (ctx.noUpstream && ctx.upstreamCommand) {
+    return message ? `${message}\n\n${ctx.upstreamCommand}` : ctx.upstreamCommand;
+  }
+  if (message) return message;
+  if (ctx.upstreamCommand) return ctx.upstreamCommand;
+  return t ? t('workbench:gitModals.defaultPushFailDetail') : '推送失败，请检查远端状态与网络连接。';
+}
+
+export interface ContainsLike {
+  contains(node: never): boolean;
+}
+
+/**
+ * 判断 capture 阶段的 scroll 事件是否应关闭锚定在侧栏列表上的浮层。
+ * - 浮层自身及其内部滚动（滚轮、滚动条点击/拖动、选区或聚焦滚动）不关闭；
+ * - 仅当滚动目标是文档根或列表祖先滚动容器（如 .panel-scroll）时关闭，避免浮层错位。
+ */
+export function shouldCloseAnchoredPopoverOnScroll(params: {
+  target: unknown;
+  anchorContainer: ContainsLike | null;
+  popoverElement: ContainsLike | null;
+  rootTargets?: readonly unknown[];
+}): boolean {
+  const { target, anchorContainer, popoverElement, rootTargets = [] } = params;
+  if (!target) return false;
+  if (rootTargets.includes(target)) return true;
+  if (target === popoverElement) return false;
+  if (
+    typeof target !== 'object' ||
+    !('contains' in target) ||
+    typeof (target as ContainsLike).contains !== 'function'
+  ) {
+    return false;
+  }
+  if (popoverElement && popoverElement.contains(target as never)) {
+    return false;
+  }
+  return Boolean(anchorContainer && (target as ContainsLike).contains(anchorContainer as never));
+}
+
+/** 计算提交详情浮层的纵向位置：按真实高度贴紧视口边界，避免短内容因预估过高而脱离底部提交行。 */
+export function clampCommitPopoverTop(
+  anchorTop: number,
+  popHeight: number,
+  viewportHeight: number,
+  minTop = 48,
+  bottomMargin = 34,
+): number {
+  const safeHeight = Math.max(0, popHeight);
+  const maxTop = Math.max(minTop, viewportHeight - safeHeight - bottomMargin);
+  return Math.max(minTop, Math.min(anchorTop - 8, maxTop));
+}
+
+export interface ScopeChipLabel {
+  name: string;
+  hint?: string;
+}
+
+/**
+ * 为准备页文件胶囊生成紧凑标签：
+ * - 默认仅展示文件名（完整路径保留在 title 悬停提示）；
+ * - 若同批列表中存在同名文件，则按最小区分目录（或跨仓同名时的仓库名）生成弱化副标，避免撞名混淆。
+ */
+export function formatScopeChipLabels(
+  items: readonly { path: string; repoName?: string }[],
+): ScopeChipLabel[] {
+  const split = items.map((item) => {
+    const norm = item.path.replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = norm.split('/').filter(Boolean);
+    const name = parts.pop() ?? item.path;
+    return { name, dirs: parts, repoName: item.repoName };
+  });
+
+  const groups = new Map<string, number[]>();
+  split.forEach((entry, idx) => {
+    const list = groups.get(entry.name) ?? [];
+    list.push(idx);
+    groups.set(entry.name, list);
+  });
+
+  const result: ScopeChipLabel[] = split.map((entry) => ({ name: entry.name }));
+
+  for (const indices of groups.values()) {
+    if (indices.length <= 1) continue;
+    let depth = 1;
+    const maxDepth = Math.max(...indices.map((i) => split[i].dirs.length));
+    while (depth <= maxDepth) {
+      const candidates = indices.map((i) => {
+        const dirs = split[i].dirs;
+        if (dirs.length === 0) return '';
+        const slice = dirs.slice(-depth).join('/');
+        return dirs.length > depth ? `…/${slice}` : slice;
+      });
+      if (new Set(candidates).size === indices.length) {
+        indices.forEach((idx, pos) => {
+          const hint = candidates[pos] || split[idx].repoName;
+          result[idx] = { name: split[idx].name, ...(hint ? { hint } : {}) };
+        });
+        break;
+      }
+      depth += 1;
+    }
+    if (depth > maxDepth) {
+      indices.forEach((idx) => {
+        const { dirs, repoName } = split[idx];
+        const dirTail = dirs.length > 0 ? dirs[dirs.length - 1] : '';
+        const hint = repoName
+          ? dirTail
+            ? `${repoName}/${dirs.length > 1 ? '…/' : ''}${dirTail}`
+            : repoName
+          : dirs.join('/');
+        result[idx] = { name: split[idx].name, ...(hint ? { hint } : {}) };
+      });
+    }
+  }
+  return result;
+}
+
+/** 仍在占用审查流水线的任务状态（供 UI 展示与轮询门控共用）。 */
+export const ACTIVE_REVIEW_STATES: readonly string[] = [
+  'capturing',
+  'queued',
+  'preparing',
+  'running',
+  'finalizing',
+  'cancel_requested',
+];
+
+export const POLL_BASE_MS = 4_000;
+export const POLL_MAX_MS = 30_000;
+export const POLL_REVIEW_MS = 30_000;
+
+export function hasActiveReviewTask(
+  tasksByWorkspace: Record<string, readonly Task[]>,
+  activeWorkspaceId?: string,
+): boolean {
+  if (activeWorkspaceId) {
+    return (tasksByWorkspace[activeWorkspaceId] ?? []).some((item) =>
+      ACTIVE_REVIEW_STATES.includes(item.state),
+    );
+  }
+  return Object.values(tasksByWorkspace).some((list) =>
+    list.some((item) => ACTIVE_REVIEW_STATES.includes(item.state)),
+  );
+}
+
+/** 生成当前工作空间各仓库的轻量状态签名，用于判断轮询期间是否发生变化以决定是否退避。 */
+export function workspaceStatusSignature(
+  repoIds: readonly string[],
+  statuses: Record<string, RepositoryStatus | undefined>,
+): string {
+  return [...repoIds]
+    .sort()
+    .map((id) => {
+      const s = statuses[id];
+      if (!s) return `${id}:none`;
+      const up = s.upstream
+        ? `${s.upstream.remote}/${s.upstream.targetRef}+${s.upstream.ahead}-${s.upstream.behind}`
+        : '-';
+      return `${id}:${s.expected.fingerprint}:${s.indexConflict ? 1 : 0}:${up}`;
+    })
+    .join('|');
+}
+
+/**
+ * 计算下一次后台轮询间隔：
+ * - 审查运行期间降频到 30s，避免每 4s 抢占 core 串行请求队列；
+ * - 检测到状态变化时立即重置回 4s；
+ * - 连续无变化时按 4s → 8s → 16s → 30s 指数退避。
+ */
+export function nextPollDelayMs(params: {
+  currentMs: number;
+  changed: boolean;
+  reviewActive: boolean;
+}): number {
+  if (params.reviewActive) return POLL_REVIEW_MS;
+  if (params.changed) return POLL_BASE_MS;
+  const base = params.currentMs >= POLL_BASE_MS ? params.currentMs : POLL_BASE_MS;
+  return Math.min(POLL_MAX_MS, base * 2);
+}
+
+/** 拆分展示路径为文件名与父目录（兼容正/反斜杠，根目录文件返回空目录）。 */
+export function splitDisplayPath(path: string): { base: string; dir: string } {
+  const normalized = path.replace(/\\/g, '/');
+  const index = normalized.lastIndexOf('/');
+  return index < 0
+    ? { base: normalized, dir: '' }
+    : { base: normalized.slice(index + 1), dir: normalized.slice(0, index) };
+}
+
+export type FileGlyphKind = 'added' | 'modified' | 'deleted' | 'renamed';
+
+/** 将提交/快照文件变更类型映射为与提交页一致的字母徽标与状态色语义。 */
+export function snapshotFileGlyph(change: string): { letter: string; kind: FileGlyphKind } {
+  switch (change) {
+    case 'added':
+      return { letter: 'A', kind: 'added' };
+    case 'deleted':
+      return { letter: 'D', kind: 'deleted' };
+    case 'renamed':
+      return { letter: 'R', kind: 'renamed' };
+    case 'copied':
+      return { letter: 'C', kind: 'added' };
+    case 'typechanged':
+      return { letter: 'T', kind: 'modified' };
+    case 'modified':
+      return { letter: 'M', kind: 'modified' };
+    default:
+      return { letter: (change[0] ?? 'M').toUpperCase(), kind: 'modified' };
+  }
+}
+
+export const HISTORY_AUTO_LOAD_LIMIT = 400;
+export const HISTORY_PANE_MIN_HEIGHT = 160;
+
+/**
+ * 计算多仓库历史弹性分栏（VS Code PaneView 风格）的展开仓库集合：
+ * - 初次进入工作空间：1~2 个仓库默认全部展开；3 个及以上仓库默认展开当前活跃仓库加 1 个相邻仓库（最多 2 个），其余折叠贴底停靠；
+ * - 仓库列表增量变化：保留用户既有展开/折叠偏好，仅在已展开数量不足上限时自动展开新发现仓库。
+ */
+export function resolveHistoryExpandedRepos(
+  repoIds: readonly string[],
+  currentExpanded: ReadonlySet<string> | null,
+  activeRepoId?: string | null,
+  maxDefaultOpen = 2,
+  knownRepoIds?: ReadonlySet<string>,
+): Set<string> {
+  const valid = new Set(repoIds);
+  if (repoIds.length === 0) return new Set();
+
+  if (currentExpanded === null) {
+    const next = new Set<string>();
+    if (repoIds.length <= maxDefaultOpen) {
+      for (const id of repoIds) next.add(id);
+      return next;
+    }
+    if (activeRepoId && valid.has(activeRepoId)) {
+      next.add(activeRepoId);
+    }
+    for (const id of repoIds) {
+      if (next.size >= maxDefaultOpen) break;
+      next.add(id);
+    }
+    return next;
+  }
+
+  const next = new Set<string>();
+  for (const id of currentExpanded) {
+    if (valid.has(id)) next.add(id);
+  }
+  if (knownRepoIds) {
+    if (
+      next.size < maxDefaultOpen &&
+      activeRepoId &&
+      valid.has(activeRepoId) &&
+      !knownRepoIds.has(activeRepoId)
+    ) {
+      next.add(activeRepoId);
+    }
+    for (const id of repoIds) {
+      if (next.size >= maxDefaultOpen) break;
+      if (!knownRepoIds.has(id)) next.add(id);
+    }
+  }
+  return next;
+}
+
+/**
+ * 查找位于 `index` 下方第一个同为展开态的仓库索引，作为水平拖拽分隔条的配对下栏。
+ * 若 `index` 自身未展开或下方已无展开栏，返回 -1（无需渲染分隔条）。
+ */
+export function findHistorySashTarget(expandedFlags: readonly boolean[], index: number): number {
+  if (index < 0 || index >= expandedFlags.length || !expandedFlags[index]) return -1;
+  for (let i = index + 1; i < expandedFlags.length; i++) {
+    if (expandedFlags[i]) return i;
+  }
+  return -1;
+}
+
+/** 根据拖拽垂直偏移重新分配相邻两个展开历史分栏的弹性权重，并按最小高度安全钳制。 */
+export function resizeAdjacentPaneWeights(params: {
+  weights: readonly number[];
+  firstIndex: number;
+  secondIndex: number;
+  firstHeight: number;
+  secondHeight: number;
+  deltaY: number;
+  minHeight?: number;
+}): number[] {
+  const {
+    weights,
+    firstIndex,
+    secondIndex,
+    firstHeight,
+    secondHeight,
+    deltaY,
+    minHeight = HISTORY_PANE_MIN_HEIGHT,
+  } = params;
+  const totalHeight = firstHeight + secondHeight;
+  if (
+    firstIndex < 0 ||
+    secondIndex < 0 ||
+    firstIndex >= weights.length ||
+    secondIndex >= weights.length ||
+    firstIndex === secondIndex ||
+    totalHeight <= 0
+  ) {
+    return [...weights];
+  }
+  const safeMin = Math.min(minHeight, Math.floor(totalHeight / 2));
+  const nextFirst = Math.max(safeMin, Math.min(totalHeight - safeMin, firstHeight + deltaY));
+  const nextSecond = Math.max(1, totalHeight - nextFirst);
+  const wA = weights[firstIndex] > 0 ? weights[firstIndex] : 1;
+  const wB = weights[secondIndex] > 0 ? weights[secondIndex] : 1;
+  const totalWeight = wA + wB;
+  const next = [...weights];
+  next[firstIndex] = totalWeight * (nextFirst / totalHeight);
+  next[secondIndex] = totalWeight * (nextSecond / totalHeight);
+  return next;
+}
+
+/** 独立滚动容器接近底部时是否应自动静默加载下一页历史提交（超过护栏上限或出错时转为手动点击）。 */
+export function shouldAutoLoadHistoryPage(params: {
+  hasCursor: boolean;
+  loading: boolean;
+  loadedCount: number;
+  hasError: boolean;
+  autoLimit?: number;
+}): boolean {
+  const { hasCursor, loading, loadedCount, hasError, autoLimit = HISTORY_AUTO_LOAD_LIMIT } = params;
+  return hasCursor && !loading && !hasError && loadedCount < autoLimit;
+}

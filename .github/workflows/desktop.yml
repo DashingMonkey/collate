@@ -1,0 +1,66 @@
+name: Desktop verification
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: mac-arm64
+          - os: windows-2025
+            target: win-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Show locked Rust toolchain
+        run: rustup show
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Check code formatting
+        run: npm run format:check
+      - name: Static, contract, i18n, Rust core and Tauri tests
+        run: npm run check
+      - name: Verify generated DTO bindings are clean
+        shell: bash
+        run: |
+          git diff --exit-code -- shared/generated
+          test -z "$(git status --porcelain -- shared/generated)"
+      - name: Build Tauri release bundle
+        run: npm run build
+      - name: Collect release artifacts (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p release
+          rm -rf release/Collate.app release/.dmg-staging
+          cp -R target/release/bundle/macos/Collate.app release/Collate.app
+          mkdir -p release/.dmg-staging
+          cp -R release/Collate.app release/.dmg-staging/Collate.app
+          ln -s /Applications release/.dmg-staging/Applications
+          VERSION=$(node -p "require('./package.json').version")
+          hdiutil create -volname "Collate" -srcfolder release/.dmg-staging -ov -format UDZO "release/Collate-${VERSION}-${{ matrix.target }}.dmg"
+          rm -rf release/.dmg-staging
+          node scripts/release-manifest.mjs
+      - name: Collect release artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item target/release/Collate.exe release/Collate.exe -Force
+          Copy-Item target/release/bundle/nsis/*.exe release/ -Force
+          node scripts/release-manifest.mjs
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: collate-${{ matrix.target }}
+          path: |
+            release/*.dmg
+            release/*.exe
+            release/manifest.json
+          if-no-files-found: warn

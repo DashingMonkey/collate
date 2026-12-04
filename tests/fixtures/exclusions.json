@@ -1,0 +1,19 @@
+[
+  ["docs/internal/secrets.md", "docs/internal", true],
+  ["docs/internality/readme.md", "docs/internal", false],
+  ["src/tmp-cache/secret.ts", "src/tmp*", true],
+  ["src/cache/tmp-file.ts", "src/tmp*", false],
+  ["dir/nested/private.txt", "dir/*", true],
+  ["docs/internal/private.txt", "docs/internal/", true],
+  ["src/.env.local", ".env*", true],
+  ["src/cert.pem", "*.pem", true],
+  ["api/.environment.ts", ".env", false],
+  ["docs\\internal\\private.txt", "docs/internal", true],
+  ["src/private/file.txt", "private", true],
+  ["dir/[private]/a.txt", "dir/[private]", true],
+  ["dir/private/a.txt", "dir/[private]", false],
+  ["secret.txt", "", false],
+  ["src/.ENV.local", ".env*", true],
+  ["docs/INTERNAL/private.txt", "docs/internal", true],
+  ["src/Secret.TS", "*.ts", true]
+]

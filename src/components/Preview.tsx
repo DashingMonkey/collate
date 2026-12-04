@@ -1,0 +1,716 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { DiffEditor, Editor } from '@monaco-editor/react';
+import { ArrowLeftRight, ChevronDown, ChevronUp, FoldVertical, Space, UnfoldVertical, X } from 'lucide-react';
+import { formatAppError } from '../../shared/i18n';
+import type { Content, Diff, PreviewTarget, Report as ReportData } from '../../shared/types';
+import { i18n } from '../i18n';
+import '../monaco';
+import type { monaco } from '../monaco';
+import { call, useApp } from '../state';
+import { resolveAnchoredLineRange, type ResolvedLineRange } from '../workbench';
+import { Report } from './Report';
+
+let collateThemesRegistered = false;
+function ensureCollateThemes(ns: typeof monaco) {
+  if (collateThemesRegistered) return;
+  collateThemesRegistered = true;
+  const darkBase = {
+    'editor.background': '#0d0f12',
+    'editorGutter.background': '#0d0f12',
+    'editorLineNumber.foreground': '#6e7888',
+    'editorLineNumber.activeForeground': '#a4acb8',
+    'editor.lineHighlightBackground': '#14171d',
+    'editor.lineHighlightBorder': '#00000000',
+    'editorWidget.background': '#20252f',
+    'editorWidget.border': '#ffffff29',
+    'input.background': '#11141a',
+    'input.border': '#ffffff1d',
+    'scrollbarSlider.background': '#ffffff1a',
+    'scrollbarSlider.hoverBackground': '#ffffff2e',
+    'scrollbarSlider.activeBackground': '#ffffff40',
+    'diffEditor.border': '#ffffff12',
+    'diffEditor.insertedTextBackground': '#3ecf8e2e',
+    'diffEditor.insertedLineBackground': '#3ecf8e18',
+    'diffEditor.removedTextBackground': '#f06a6a30',
+    'diffEditor.removedLineBackground': '#f06a6a1a',
+    'diffEditor.diagonalFill': '#191d24',
+    'diffEditorGutter.insertedLineBackground': '#3ecf8e2b',
+    'diffEditorGutter.removedLineBackground': '#f06a6a2b',
+    'editorOverviewRuler.border': '#00000000',
+  };
+  const lightBase = {
+    'editor.background': '#ffffff',
+    'editorGutter.background': '#ffffff',
+    'editorLineNumber.foreground': '#94a0b2',
+    'editorLineNumber.activeForeground': '#4a5365',
+    'editor.lineHighlightBackground': '#f6f8fb',
+    'editor.lineHighlightBorder': '#00000000',
+    'editorWidget.background': '#ffffff',
+    'editorWidget.border': '#0f172a21',
+    'input.background': '#ffffff',
+    'input.border': '#0f172a1f',
+    'scrollbarSlider.background': '#0f172a1c',
+    'scrollbarSlider.hoverBackground': '#0f172a33',
+    'scrollbarSlider.activeBackground': '#0f172a47',
+    'diffEditor.border': '#0f172a16',
+    'diffEditor.insertedTextBackground': '#16a34a36',
+    'diffEditor.insertedLineBackground': '#16a34a1c',
+    'diffEditor.removedTextBackground': '#dc262630',
+    'diffEditor.removedLineBackground': '#dc262618',
+    'diffEditor.diagonalFill': '#f4f5f7',
+    'diffEditorGutter.insertedLineBackground': '#16a34a2e',
+    'diffEditorGutter.removedLineBackground': '#dc26262a',
+    'editorOverviewRuler.border': '#00000000',
+  };
+  ns.editor.defineTheme('collate-dark-cyan', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      ...darkBase,
+      'editor.selectionBackground': '#0ea5e938',
+      'sash.hoverBorder': '#0ea5e9',
+      focusBorder: '#5cd3fa',
+      'editorBracketMatch.background': '#0ea5e922',
+      'editorBracketMatch.border': '#5cd3fa66',
+    },
+  });
+  ns.editor.defineTheme('collate-dark-cobalt', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      ...darkBase,
+      'editor.selectionBackground': '#3b76f638',
+      'sash.hoverBorder': '#3b76f6',
+      focusBorder: '#7aa4f8',
+      'editorBracketMatch.background': '#3b76f622',
+      'editorBracketMatch.border': '#7aa4f866',
+    },
+  });
+  ns.editor.defineTheme('collate-dark-copper', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      ...darkBase,
+      'editor.selectionBackground': '#df6f3238',
+      'sash.hoverBorder': '#df6f32',
+      focusBorder: '#f0945a',
+      'editorBracketMatch.background': '#df6f3222',
+      'editorBracketMatch.border': '#f0945a66',
+    },
+  });
+  ns.editor.defineTheme('collate-light-cyan', {
+    base: 'vs',
+    inherit: true,
+    rules: [],
+    colors: {
+      ...lightBase,
+      'editor.selectionBackground': '#0284c726',
+      'sash.hoverBorder': '#0284c7',
+      focusBorder: '#0284c7',
+      'editorBracketMatch.background': '#0284c718',
+      'editorBracketMatch.border': '#0284c759',
+    },
+  });
+  ns.editor.defineTheme('collate-light-cobalt', {
+    base: 'vs',
+    inherit: true,
+    rules: [],
+    colors: {
+      ...lightBase,
+      'editor.selectionBackground': '#2563eb26',
+      'sash.hoverBorder': '#2563eb',
+      focusBorder: '#2563eb',
+      'editorBracketMatch.background': '#2563eb18',
+      'editorBracketMatch.border': '#2563eb59',
+    },
+  });
+  ns.editor.defineTheme('collate-light-copper', {
+    base: 'vs',
+    inherit: true,
+    rules: [],
+    colors: {
+      ...lightBase,
+      'editor.selectionBackground': '#c2511a26',
+      'sash.hoverBorder': '#cc5820',
+      focusBorder: '#c2511a',
+      'editorBracketMatch.background': '#c2511a18',
+      'editorBracketMatch.border': '#c2511a59',
+    },
+  });
+}
+/** 预览身份键：用于判断点击是否命中同一跳转目标（含行范围，忽略 UI 位置与重跳计数）。 */
+export function previewIdentity(target: PreviewTarget) {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(target).filter(
+        ([key]) => !['title', 'position', 'origin', 'anchors', 'jumpNonce'].includes(key),
+      ),
+    ),
+  );
+}
+/** 内容加载键：同文件不同行号共享同一内容键，连续跳转时不重复请求 IPC 也不卸载 Monaco。 */
+export function previewContentKey(target: PreviewTarget) {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(target).filter(
+        ([key]) => !['title', 'position', 'origin', 'line', 'endLine', 'anchors', 'jumpNonce'].includes(key),
+      ),
+    ),
+  );
+}
+function language(file: string) {
+  const pathPart = file.split(' · ')[0];
+  const base = pathPart.split('/').pop()?.toLowerCase() ?? '';
+  if (base === 'dockerfile' || base.startsWith('dockerfile.')) return 'dockerfile';
+  const ext = base.includes('.') ? base.split('.').pop() : '';
+  return (
+    (
+      {
+        ts: 'typescript',
+        tsx: 'typescript',
+        mts: 'typescript',
+        cts: 'typescript',
+        js: 'javascript',
+        jsx: 'javascript',
+        mjs: 'javascript',
+        cjs: 'javascript',
+        rs: 'rust',
+        py: 'python',
+        json: 'json',
+        jsonc: 'json',
+        md: 'markdown',
+        mdx: 'markdown',
+        css: 'css',
+        scss: 'scss',
+        less: 'less',
+        html: 'html',
+        htm: 'html',
+        xml: 'xml',
+        svg: 'xml',
+        sql: 'sql',
+        yml: 'yaml',
+        yaml: 'yaml',
+        toml: 'ini',
+        ini: 'ini',
+        cfg: 'ini',
+        go: 'go',
+        java: 'java',
+        c: 'cpp',
+        h: 'cpp',
+        cc: 'cpp',
+        cpp: 'cpp',
+        cxx: 'cpp',
+        hpp: 'cpp',
+        cs: 'csharp',
+        php: 'php',
+        rb: 'ruby',
+        kt: 'kotlin',
+        kts: 'kotlin',
+        swift: 'swift',
+        sh: 'shell',
+        bash: 'shell',
+        zsh: 'shell',
+        ps1: 'powershell',
+        bat: 'bat',
+        cmd: 'bat',
+        graphql: 'graphql',
+        gql: 'graphql',
+        proto: 'protobuf',
+      } as Record<string, string>
+    )[ext ?? ''] ?? 'plaintext'
+  );
+}
+function Special({ content, side }: { content: Content; side: string }) {
+  const { t } = useTranslation('workbench');
+  return (
+    <div className="content-special">
+      <strong>{side}</strong>
+      <p>
+        {content.kind === 'absent'
+          ? t('preview.absent')
+          : content.kind === 'gitlink'
+            ? t('preview.gitlink', { oid: content.gitOid ?? '' })
+            : content.binary
+              ? t('preview.binaryBytes', { bytes: content.byteLength.toLocaleString() })
+              : t('preview.fileBytesMode', {
+                  bytes: content.byteLength.toLocaleString(),
+                  mode: content.mode,
+                })}
+      </p>
+    </div>
+  );
+}
+export function Preview({
+  target,
+  close,
+  open,
+}: {
+  target: PreviewTarget;
+  close: () => void;
+  open?: (target: PreviewTarget) => void;
+}) {
+  const { t } = useTranslation(['workbench', 'common']);
+  const [data, setData] = useState<Diff | Content | ReportData | null>(null),
+    [error, setError] = useState(''),
+    [inline, setInline] = useState(false),
+    [collapseUnchanged, setCollapseUnchanged] = useState(true),
+    [showWhitespace, setShowWhitespace] = useState(false),
+    [changeTotal, setChangeTotal] = useState<number | null>(null),
+    [changeIndex, setChangeIndex] = useState(-1),
+    [editorMounted, setEditorMounted] = useState(0),
+    [diffMounted, setDiffMounted] = useState(0);
+  const diffRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
+  const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const monacoRef = useRef<typeof monaco | null>(null);
+  const jumpDecorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const changeIndexRef = useRef(-1);
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const contentKey = previewContentKey(target);
+  const theme = useApp((s) => s.theme);
+  const accent = useApp((s) => s.accent);
+  const editorTheme = `collate-${theme}-${accent}`;
+  const fingerprint = useApp((s) =>
+    target.kind === 'change' ? s.statuses[target.repoId]?.expected.fingerprint : undefined,
+  );
+  const prevContentKeyRef = useRef<string | null>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const current = targetRef.current;
+    const isTargetChanged = prevContentKeyRef.current !== contentKey;
+    prevContentKeyRef.current = contentKey;
+    let active = true;
+    // 仅在切换目标文件时清空编辑器与光标状态；同一文件因仓库 fingerprint 变动触发静默刷新，保留滚动与选区。
+    if (isTargetChanged) {
+      setData(null);
+      setError('');
+      changeIndexRef.current = -1;
+      setChangeIndex(-1);
+      setChangeTotal(null);
+      jumpDecorationsRef.current?.clear();
+      jumpDecorationsRef.current = null;
+    }
+    const load =
+      current.kind === 'change'
+        ? call(
+            window.collate.git.diff({
+              repoId: current.repoId,
+              pathKey: current.pathKey,
+              oldPathKey: current.oldPathKey,
+              group: current.group,
+            }),
+          )
+        : current.kind === 'working'
+          ? call(window.collate.files.read({ workspaceId: current.workspaceId, pathKey: current.pathKey }))
+          : current.kind === 'commit'
+            ? call(
+                window.collate.git.commitDiff({
+                  repoId: current.repoId,
+                  commitOid: current.commitOid,
+                  pathKey: current.pathKey,
+                }),
+              )
+            : current.kind === 'snapshot'
+              ? call(
+                  window.collate.snapshot.diff({ snapshotId: current.snapshotId, pathKey: current.pathKey }),
+                )
+              : current.kind === 'reportFile'
+                ? call(
+                    window.collate.reports.readFile({
+                      reportId: current.reportId,
+                      repoId: current.repoId,
+                      path: current.path,
+                    }),
+                  )
+                : call(window.collate.reports.get({ reportId: current.reportId }));
+    void load
+      .then((result) => {
+        if (!active) return;
+        setError('');
+        setData((prev) => {
+          if (
+            !isTargetChanged &&
+            prev &&
+            'before' in prev &&
+            'before' in result &&
+            prev.path === result.path &&
+            prev.oldPath === result.oldPath &&
+            prev.before.kind === result.before.kind &&
+            prev.after.kind === result.after.kind &&
+            prev.before.text === result.before.text &&
+            prev.after.text === result.after.text &&
+            prev.before.binary === result.before.binary &&
+            prev.after.binary === result.after.binary &&
+            prev.before.truncated === result.before.truncated &&
+            prev.after.truncated === result.after.truncated
+          ) {
+            return prev;
+          }
+          return result;
+        });
+      })
+      .catch((e) => {
+        if (active) setError(formatAppError(e, i18n.t));
+      });
+    return () => {
+      active = false;
+    };
+  }, [contentKey, fingerprint]);
+  function syncChangeCount() {
+    const changes = diffRef.current?.getLineChanges();
+    const total = changes ? changes.length : null;
+    let index = changeIndexRef.current;
+    if (total === null || total === 0) index = -1;
+    else if (index >= total) index = total - 1;
+    changeIndexRef.current = index;
+    setChangeTotal(total);
+    setChangeIndex(index);
+  }
+  function goChange(direction: 1 | -1) {
+    const editor = diffRef.current;
+    const ns = monacoRef.current;
+    const changes = editor?.getLineChanges();
+    if (!editor || !ns || !changes?.length) return;
+    const total = changes.length;
+    const next =
+      changeIndexRef.current < 0
+        ? direction === 1
+          ? 0
+          : total - 1
+        : (((changeIndexRef.current + direction) % total) + total) % total;
+    const change = changes[next];
+    changeIndexRef.current = next;
+    setChangeIndex(next);
+    // 选区进入被折叠的未变更区域时，Monaco 监听光标变化会自动展开该区域
+    const targets: Array<[monaco.editor.IStandaloneCodeEditor, number, number]> = [
+      [
+        editor.getModifiedEditor(),
+        Math.max(1, change.modifiedStartLineNumber),
+        Math.max(change.modifiedStartLineNumber, change.modifiedEndLineNumber),
+      ],
+    ];
+    if (
+      change.originalStartLineNumber >= 1 &&
+      change.originalEndLineNumber >= change.originalStartLineNumber
+    ) {
+      targets.push([
+        editor.getOriginalEditor(),
+        Math.max(1, change.originalStartLineNumber),
+        Math.max(change.originalStartLineNumber, change.originalEndLineNumber),
+      ]);
+    }
+    for (const [sub, start, end] of targets) {
+      const model = sub.getModel();
+      if (!model || start > model.getLineCount()) continue;
+      const clampedEnd = Math.min(end, model.getLineCount());
+      sub.setSelection(new ns.Range(start, 1, clampedEnd, model.getLineMaxColumn(clampedEnd)));
+      sub.revealRangeInCenter(new ns.Range(start, 1, clampedEnd, 1));
+    }
+    window.requestAnimationFrame(() => {
+      for (const [sub, start, end] of targets) {
+        const model = sub.getModel();
+        if (!model || start > model.getLineCount()) continue;
+        const clampedEnd = Math.min(end, model.getLineCount());
+        sub.revealRangeInCenter(new ns.Range(start, 1, clampedEnd, 1));
+      }
+    });
+  }
+  // Only explicit, whitelisted fields cross IPC. Preview identity is never a filesystem path.
+  const isTextDiff = !!(
+    data &&
+    'before' in data &&
+    !data.before.binary &&
+    !data.after.binary &&
+    data.before.kind !== 'gitlink' &&
+    data.after.kind !== 'gitlink'
+  );
+  const jumpLine = target.kind === 'reportFile' || target.kind === 'snapshot' ? target.line : undefined;
+  const jumpEndLine = target.kind === 'reportFile' || target.kind === 'snapshot' ? target.endLine : undefined;
+  const jumpAnchors = target.kind === 'reportFile' ? target.anchors : undefined;
+  const jumpNonce = target.kind === 'reportFile' || target.kind === 'snapshot' ? target.jumpNonce : undefined;
+
+  const resolvedJump = useMemo<ResolvedLineRange | null>(() => {
+    if (!jumpLine || !data || 'rawMarkdown' in data) return null;
+    if (target.kind === 'reportFile' && !('before' in data) && !data.binary && data.kind !== 'absent') {
+      return resolveAnchoredLineRange(data.text ?? '', jumpLine, jumpEndLine, jumpAnchors);
+    }
+    if (target.kind === 'snapshot' && isTextDiff && 'before' in data) {
+      return resolveAnchoredLineRange(data.after.text ?? '', jumpLine, jumpEndLine);
+    }
+    return null;
+  }, [data, isTextDiff, target.kind, jumpLine, jumpEndLine, jumpAnchors]);
+
+  // 统一处理单文件编辑器与 Diff 编辑器的首次跳转、同文件二次跳转和行范围装饰高亮。
+  useEffect(() => {
+    const ns = monacoRef.current;
+    const sub =
+      target.kind === 'reportFile'
+        ? editorRef.current
+        : target.kind === 'snapshot'
+          ? (diffRef.current?.getModifiedEditor() ?? null)
+          : null;
+    if (!sub || !ns) return;
+    jumpDecorationsRef.current?.clear();
+    jumpDecorationsRef.current = null;
+    if (!resolvedJump) return;
+    const model = sub.getModel();
+    if (!model) return;
+    const lineCount = Math.max(1, model.getLineCount());
+    const start = Math.max(1, Math.min(resolvedJump.startLine, lineCount));
+    const end = Math.max(start, Math.min(resolvedJump.endLine, lineCount));
+    const range = new ns.Range(start, 1, end, 1);
+    sub.setSelection(new ns.Range(start, 1, end, model.getLineMaxColumn(end)));
+    sub.revealRangeInCenter(range);
+    jumpDecorationsRef.current = sub.createDecorationsCollection([
+      {
+        range,
+        options: {
+          isWholeLine: true,
+          className: 'preview-jump-line',
+          linesDecorationsClassName: 'preview-jump-gutter',
+        },
+      },
+    ]);
+    const rafId = window.requestAnimationFrame(() => {
+      const currentModel = sub.getModel();
+      if (!currentModel) return;
+      sub.revealRangeInCenter(range);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [resolvedJump, jumpNonce, target.kind, editorMounted, diffMounted]);
+
+  return (
+    <section
+      ref={ref}
+      className={`preview ${target.position}`}
+      aria-label={t('workbench:preview.ariaLabel')}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <header className="preview-header">
+        <span className="pill accent">
+          {target.kind === 'commit'
+            ? target.commitOid.slice(0, 8)
+            : target.kind === 'snapshot'
+              ? t('workbench:preview.pillSnapshot')
+              : target.kind === 'reportFile'
+                ? t('workbench:preview.pillSource')
+                : target.kind === 'change'
+                  ? target.group === 'index'
+                    ? t('workbench:preview.pillStaged')
+                    : t('workbench:preview.pillWorktree')
+                  : t('workbench:preview.pillReadonly')}
+        </span>
+        <strong title={target.title}>{target.title}</strong>
+        {resolvedJump && (
+          <span className="pill mono">
+            {resolvedJump.endLine > resolvedJump.startLine
+              ? `L${resolvedJump.startLine}–L${resolvedJump.endLine}`
+              : `L${resolvedJump.startLine}`}
+          </span>
+        )}
+        <span className="spacer" />
+        {isTextDiff && (
+          <div className="diff-tools">
+            <span className="pill diff-count" aria-live="polite">
+              {changeTotal === null
+                ? '…'
+                : changeTotal === 0
+                  ? t('workbench:preview.noChanges')
+                  : changeIndex < 0
+                    ? t('common:counts.changes', { count: changeTotal })
+                    : `${changeIndex + 1} / ${changeTotal}`}
+            </span>
+            <button
+              aria-label={t('workbench:preview.prevChange')}
+              title={t('workbench:preview.prevChangeTitle')}
+              disabled={!changeTotal}
+              onClick={() => goChange(-1)}
+            >
+              <ChevronUp size={15} />
+            </button>
+            <button
+              aria-label={t('workbench:preview.nextChange')}
+              title={t('workbench:preview.nextChangeTitle')}
+              disabled={!changeTotal}
+              onClick={() => goChange(1)}
+            >
+              <ChevronDown size={15} />
+            </button>
+            <span className="title-divider" />
+            <button
+              className={collapseUnchanged ? 'toggled' : ''}
+              aria-pressed={collapseUnchanged}
+              title={
+                collapseUnchanged
+                  ? t('workbench:preview.expandUnchanged')
+                  : t('workbench:preview.collapseUnchanged')
+              }
+              onClick={() => setCollapseUnchanged(!collapseUnchanged)}
+            >
+              {collapseUnchanged ? <UnfoldVertical size={15} /> : <FoldVertical size={15} />}
+            </button>
+            <button
+              className={showWhitespace ? 'toggled' : ''}
+              aria-pressed={showWhitespace}
+              title={
+                showWhitespace
+                  ? t('workbench:preview.ignoreWhitespace')
+                  : t('workbench:preview.showWhitespace')
+              }
+              onClick={() => setShowWhitespace(!showWhitespace)}
+            >
+              <Space size={15} />
+            </button>
+          </div>
+        )}
+        {data && 'before' in data && (
+          <button
+            className={inline ? 'toggled' : ''}
+            title={inline ? t('workbench:preview.sideBySideDiff') : t('workbench:preview.inlineDiff')}
+            onClick={() => setInline(!inline)}
+          >
+            <ArrowLeftRight size={15} />
+          </button>
+        )}
+        <button
+          aria-label={t('workbench:preview.closePreview')}
+          title={t('workbench:preview.closePreviewTitle')}
+          onClick={close}
+        >
+          <X size={16} />
+        </button>
+      </header>
+      {error ? (
+        <div className="empty error-text">{error}</div>
+      ) : !data ? (
+        <div className="empty">
+          <span className="spinner" />
+          {t('workbench:preview.loadingFixed')}
+        </div>
+      ) : 'rawMarkdown' in data ? (
+        <div className="preview-scroll">
+          <Report report={data} open={open} />
+        </div>
+      ) : 'before' in data ? (
+        <>
+          <div className="version-labels">
+            <span>{t('workbench:preview.beforeLabel', { mode: data.before.mode })}</span>
+            <span>{t('workbench:preview.afterLabel', { mode: data.after.mode })}</span>
+          </div>
+          {data.before.binary ||
+          data.after.binary ||
+          data.before.kind === 'gitlink' ||
+          data.after.kind === 'gitlink' ? (
+            <div className="binary-diff">
+              <Special side="Before" content={data.before} />
+              <Special side="After" content={data.after} />
+            </div>
+          ) : (
+            <DiffEditor
+              keepCurrentOriginalModel
+              keepCurrentModifiedModel
+              beforeMount={ensureCollateThemes}
+              onMount={(editor, ns) => {
+                diffRef.current = editor;
+                monacoRef.current = ns;
+                setDiffMounted((n) => n + 1);
+                const models = editor.getModel();
+                editor.onDidUpdateDiff(syncChangeCount);
+                syncChangeCount();
+                for (const sub of [editor.getOriginalEditor(), editor.getModifiedEditor()]) {
+                  sub.addCommand(ns.KeyMod.Alt | ns.KeyCode.ArrowDown, () => goChange(1));
+                  sub.addCommand(ns.KeyMod.Alt | ns.KeyCode.ArrowUp, () => goChange(-1));
+                }
+                editor.onDidDispose(() =>
+                  queueMicrotask(() => {
+                    if (diffRef.current === editor) {
+                      jumpDecorationsRef.current?.clear();
+                      jumpDecorationsRef.current = null;
+                      diffRef.current = null;
+                    }
+                    models?.original.dispose();
+                    models?.modified.dispose();
+                  }),
+                );
+              }}
+              theme={editorTheme}
+              language={language(target.title)}
+              original={data.before.text ?? ''}
+              modified={data.after.text ?? ''}
+              options={{
+                readOnly: true,
+                originalEditable: false,
+                renderSideBySide: !inline,
+                useInlineViewWhenSpaceIsLimited: false,
+                ignoreTrimWhitespace: !showWhitespace,
+                hideUnchangedRegions: { enabled: collapseUnchanged },
+                minimap: { enabled: false },
+                fontSize: 12.5,
+                lineHeight: 20,
+                automaticLayout: true,
+                scrollBeyondLastLine: false,
+                wordWrap: 'off',
+                domReadOnly: true,
+                links: false,
+                renderOverviewRuler: false,
+              }}
+            />
+          )}
+          {(data.before.truncated || data.after.truncated) && (
+            <div className="notice">{t('workbench:preview.truncatedNotice')}</div>
+          )}
+        </>
+      ) : data.binary || data.kind === 'absent' ? (
+        <Special side={t('workbench:preview.fileSide')} content={data} />
+      ) : (
+        <>
+          {resolvedJump?.relocated && resolvedJump.originalLine !== undefined && (
+            <div className="notice preview-relocated-notice">
+              {t('workbench:preview.relocatedNotice', {
+                from: resolvedJump.originalLine,
+                to: resolvedJump.startLine,
+              })}
+            </div>
+          )}
+          <Editor
+            keepCurrentModel
+            beforeMount={ensureCollateThemes}
+            onMount={(editor, ns) => {
+              editorRef.current = editor;
+              monacoRef.current = ns;
+              setEditorMounted((n) => n + 1);
+              const model = editor.getModel();
+              editor.onDidDispose(() =>
+                queueMicrotask(() => {
+                  if (editorRef.current === editor) {
+                    jumpDecorationsRef.current?.clear();
+                    jumpDecorationsRef.current = null;
+                    editorRef.current = null;
+                  }
+                  model?.dispose();
+                }),
+              );
+            }}
+            theme={editorTheme}
+            language={language(target.title)}
+            value={data.text ?? ''}
+            options={{
+              readOnly: true,
+              domReadOnly: true,
+              minimap: { enabled: false },
+              fontSize: 12.5,
+              lineHeight: 20,
+              automaticLayout: true,
+              scrollBeyondLastLine: false,
+              links: false,
+            }}
+          />
+        </>
+      )}
+    </section>
+  );
+}

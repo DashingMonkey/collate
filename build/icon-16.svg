@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Collate 16px 专用光学尺寸：适度加大镜身与暖铜橙粗柄占比，省略过细内弧避免小尺寸糊边。 -->
+  <rect x="40" y="40" width="944" height="944" rx="228" fill="#000000" />
+  <rect
+    x="42"
+    y="42"
+    width="940"
+    height="940"
+    rx="226"
+    fill="none"
+    stroke="#ffffff"
+    stroke-opacity="0.16"
+    stroke-width="8"
+  />
+  <circle cx="428" cy="428" r="236" fill="#ffffff" />
+  <circle cx="428" cy="428" r="106" fill="#000000" />
+  <line x1="664" y1="664" x2="764" y2="764" stroke="#e87a3d" stroke-width="132" stroke-linecap="round" />
+</svg>
