@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/DashingMonkey/collate/releases"><img src="https://img.shields.io/badge/download-releases-6f6fff?style=flat-square" alt="Download releases" /></a>
-  <a href="https://github.com/DashingMonkey/collate/releases"><img src="https://img.shields.io/badge/version-1.0.0-6f6fff?style=flat-square" alt="Version 1.0.0" /></a>
+  <a href="https://github.com/DashingMonkey/collate/releases"><img src="https://img.shields.io/badge/version-1.1.0-6f6fff?style=flat-square" alt="Version 1.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b9b69?style=flat-square" alt="MIT license" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-4b5563?style=flat-square" alt="macOS and Windows" />
   <img src="https://img.shields.io/badge/Tauri%20v2-Rust%20%2B%20React-24c8db?style=flat-square" alt="Tauri v2" />
