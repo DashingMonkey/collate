@@ -73,7 +73,7 @@ The interface ships in Chinese as well — see the [Chinese README](README.zh-CN
 - **Reports you can audit later** — archived as Markdown with Mermaid diagrams, stored next to the immutable snapshot that produced them.
 - **Streaming commit messages** — generated against your repository rules, stop in place, restore the previous draft in one click.
 - **Safe Git writes** — normal `git commit` with hooks and signing preserved; `HEAD` and index tree verified before and after; non-force pushes pinned to a verified OID; no silent rollback or replay on failure.
-- **Local credential vault** — provider keys sealed with AES-256-GCM in a local envelope store under the app data directory (`secrets/`), with the master key `vault.key` alongside the ciphertext and readable only by the current user. Keys never enter settings files or the renderer. This protects against copied settings and backups, not against other processes running as the same OS user.
+- **Local credential vault** — provider keys sealed with AES-256-GCM in a local envelope store under the app data directory (`secrets/`), with the master key `vault.key` alongside the ciphertext and readable only by the current user (`0700`/`0600` on macOS and Linux; on Windows the app relies on the user profile ACL). Keys never enter settings files or the renderer. This protects against copied settings and backups, not against other processes running as the same OS user.
 - **Bilingual, light and dark** — Chinese and English UI following the system language, with Alabaster (light) and Obsidian (dark) themes plus alternate accent colors.
 
 ## Project layout
@@ -83,7 +83,7 @@ The interface ships in Chinese as well — see the [Chinese README](README.zh-CN
 | `src/` | Workbench UI, read-only Monaco diff, Git graph, report rendering, Tauri RPC bridge, settings |
 | `src-tauri/` | Tauri v2 window shell, in-process core bridge, whitelisted RPC, streaming LLM executor, multi-agent orchestration, AES-256-GCM credential vault, skills, update checks |
 | `core/src/` | Git execution with argument arrays, path capabilities, immutable snapshots, SQLite persistence, commit plans (statically linked into `src-tauri`) |
-| `core/schema.sql` | SQLite baseline schema (single file, no incremental migrations) |
+| `core/schema.sql` | SQLite baseline schema plus incremental migrations via `PRAGMA user_version` |
 | `shared/generated/` | Rust DTO bindings exported by `cargo test -p collate-core export_bindings` |
 | `shared/api.ts`, `shared/methods.ts` | Front-end type contract and the RPC method whitelist (asserted against `src-tauri/src/lib.rs`) |
 | `tests/`, `core/tests/`, `src-tauri/src/` | Front-end, contract and i18n tests, Rust core behavior tests, Tauri integration tests |

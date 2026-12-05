@@ -4696,7 +4696,12 @@ export default function App() {
       </div>
 
       <footer className="statusbar">
-        <span title={capabilities?.git?.version}>
+        <span
+          title={
+            capabilities?.git?.version ??
+            (capabilities?.gitError ? formatAppError(capabilities.gitError, i18n.t) : undefined)
+          }
+        >
           <span className={`sb-dot ${capabilities?.git ? '' : 'off'}`} />
           {capabilities?.git
             ? t('workbench:workbench.gitConnected')

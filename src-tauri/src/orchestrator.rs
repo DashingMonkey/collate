@@ -994,6 +994,9 @@ async fn run_single_subagent(
             let mut round_invalid_calls: usize = 0;
             let mut round_duplicate_calls: usize = 0;
             let mut round_budget_blocked_calls: usize = 0;
+            // 单轮取证增量上限：避免一次并行读取把 80% 软水位直接顶过硬上限。
+            let round_tool_budget = (opts.profile_config.max_input_bytes / 5).max(8 * 1024);
+            let mut round_tool_bytes: usize = 0;
             let mut last_protocol_error: Option<AppError> = None;
 
             for tc in tool_calls {
@@ -1001,19 +1004,31 @@ async fn run_single_subagent(
                     return Err(collate_error("CANCELLED", "core.cancelled", &[]));
                 }
                 let exceeded_budget = max_sub_calls.is_some_and(|lim| sub_calls >= lim);
+                let round_budget_reached = round_tool_bytes >= round_tool_budget;
                 if tool_calls_blocked(
                     leaked_markup_retried,
                     loop_guard_triggered,
                     soft_round_limit_reached,
                     context_soft_limit_reached,
                     exceeded_budget,
-                ) {
+                ) || round_budget_reached
+                {
                     round_budget_blocked_calls += 1;
-                    let blocked_key = blocked_tool_notice_key(
-                        loop_guard_triggered,
-                        soft_round_limit_reached,
-                        context_soft_limit_reached,
-                    );
+                    let blocked_key = if round_budget_reached
+                        && !(leaked_markup_retried
+                            || loop_guard_triggered
+                            || soft_round_limit_reached
+                            || context_soft_limit_reached
+                            || exceeded_budget)
+                    {
+                        "reportAudit.roundContextNotice"
+                    } else {
+                        blocked_tool_notice_key(
+                            loop_guard_triggered,
+                            soft_round_limit_reached,
+                            context_soft_limit_reached,
+                        )
+                    };
                     messages.push(ChatMessage::tool(
                         tc.id,
                         json!({
@@ -1097,6 +1112,7 @@ async fn run_single_subagent(
                     }
                 }
                 SubagentCoordinator::emit_state(&state, &opts.on_progress, false, None);
+                round_tool_bytes = round_tool_bytes.saturating_add(outcome.content.len());
                 messages.push(ChatMessage::tool(tc.id, outcome.content));
             }
 

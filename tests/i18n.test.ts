@@ -188,6 +188,17 @@ describe('dictionary parity, placeholders, pluralization and Rust error keys', (
     );
     expect(formatAppError(null, en.t)).toBe('Operation failed');
 
+    const one = formatAppError(
+      { code: 'WORKTREE_DIRTY', i18nKey: 'git.hardResetDirty', params: { count: '1' } },
+      en.t,
+    );
+    const many = formatAppError(
+      { code: 'WORKTREE_DIRTY', i18nKey: 'git.hardResetDirty', params: { count: '3' } },
+      en.t,
+    );
+    expect(one).toContain('1 tracked file has');
+    expect(many).toContain('3 tracked files have');
+
     expect(formatDiscoveryLimitation('扫描达到工程限制，可重新扫描或打开更小目录', en.t)).toContain(
       'engineering limits',
     );

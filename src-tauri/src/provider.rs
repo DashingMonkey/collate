@@ -785,14 +785,8 @@ where
                 ));
             }
             None => {
-                if attempt + 1 < MAX_COMPLETION_ATTEMPTS {
-                    let delay = retry_backoff_ms(attempt + 1, None);
-                    if retry_delay_fits(delay, total_deadline) {
-                        attempt += 1;
-                        wait_retry(delay, cancel).await?;
-                        continue;
-                    }
-                }
+                // 已连上但首字节迟迟不来，通常是地址/代理/服务端挂起；重试只会把
+                // 等待放大到 3 倍，直接失败让用户尽快改配置或取消。
                 return Err(collate_error(
                     "NETWORK_ERROR",
                     "provider.requestTimeout",

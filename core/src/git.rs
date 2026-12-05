@@ -609,22 +609,49 @@ impl Git {
 
     /// `reset --hard` 会丢弃的已跟踪改动（暂存 + 未暂存，不含未跟踪文件）。
     /// 与 `git diff HEAD --name-only` 一致；冲突条目同样计入。
+    /// 统计会被 Hard Reset 丢弃的已跟踪文件。
+    /// 用 porcelain=v2 而不是 `diff --name-only HEAD`：后者在 `diff.renames=false`
+    /// 时把一次重命名算成“删除 + 新增”两条，和前端 status 的条目数对不上。
     pub fn dirty_tracked(&self, root: &Path) -> Result<Vec<String>> {
         let out = self.run(
             root,
-            &["diff", "--name-only", "-z", "--no-ext-diff", "HEAD"],
+            &["status", "--porcelain=v2", "-z", "--untracked-files=no"],
             None,
             false,
         )?;
         if !out.success {
             return Err(git_error(&out.stderr));
         }
-        Ok(out
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect())
+        let mut paths = Vec::new();
+        let mut records = out.stdout.split(|b| *b == 0);
+        while let Some(record) = records.next() {
+            if record.is_empty() {
+                continue;
+            }
+            match record[0] {
+                // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+                b'1' => {
+                    if let Some(path) = record.splitn(9, |b| *b == b' ').nth(8) {
+                        paths.push(String::from_utf8_lossy(path).into_owned());
+                    }
+                }
+                // 2 <XY> ... <path>\0<origPath>；原始路径单独占一个 NUL 字段。
+                b'2' => {
+                    if let Some(path) = record.splitn(10, |b| *b == b' ').nth(9) {
+                        paths.push(String::from_utf8_lossy(path).into_owned());
+                    }
+                    let _ = records.next();
+                }
+                // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+                b'u' => {
+                    if let Some(path) = record.splitn(11, |b| *b == b' ').nth(10) {
+                        paths.push(String::from_utf8_lossy(path).into_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(paths)
     }
     pub fn upstream(&self, root: &Path) -> Option<Upstream> {
         self.upstream_with_branch(root, self.branch(root))

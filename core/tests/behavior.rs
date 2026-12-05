@@ -1633,6 +1633,36 @@ fn reset_hard_requires_confirmation_before_discarding_tracked_changes() {
 }
 
 #[test]
+fn hard_reset_rename_counts_match_status_when_diff_renames_disabled() {
+    let mut f = Fixture::new(true);
+    let initial_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    f.staged("v2\n");
+    git(&f.repo, &["commit", "-m", "second"]);
+    let second_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    // 复现 status.renames=true + diff.renames=false：diff HEAD 把重命名算成两条，
+    // status 仍是一条。
+    git(&f.repo, &["config", "diff.renames", "false"]);
+    git(&f.repo, &["config", "status.renames", "true"]);
+    git(&f.repo, &["mv", "file.txt", "renamed.txt"]);
+
+    let op = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": second_head,
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(op["state"], "completed", "{op}");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), initial_head);
+    assert_eq!(fs::read_to_string(f.repo.join("file.txt")).unwrap(), "v1\n");
+    assert!(!f.repo.join("renamed.txt").exists());
+}
+
+#[test]
 fn reset_rejects_stale_expected_head_oid_and_root_commit() {
     let mut f = Fixture::new(true);
     let initial_head = git(&f.repo, &["rev-parse", "HEAD"]);

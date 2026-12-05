@@ -137,8 +137,14 @@ export function formatAppError(error: unknown, t: TFunction): string {
   if (error && typeof error === 'object') {
     const e = error as ErrorLike;
     if (typeof e.i18nKey === 'string' && e.i18nKey.trim()) {
+      const params: Record<string, string | number | undefined> = { ...(e.params ?? {}) };
+      // 后端参数统一是字符串；i18next 只有拿到数字 count 才会走 _one/_other。
+      if (typeof params.count === 'string' && params.count.trim() !== '') {
+        const count = Number(params.count);
+        if (Number.isFinite(count)) params.count = count;
+      }
       const translated = t(`errors:${e.i18nKey}`, {
-        ...(e.params ?? {}),
+        ...params,
         defaultValue: '',
       });
       if (translated) return translated;

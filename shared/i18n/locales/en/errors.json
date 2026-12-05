@@ -153,6 +153,8 @@
     "invalidResetMode": "Reset mode must be soft or hard",
     "headMovedBeforeReset": "HEAD moved away from target commit (current {{current}}, expected {{expected}}); reset cancelled to avoid reverting the wrong commit",
     "hardResetDirty": "{{count}} tracked files have uncommitted changes; Hard Reset would discard them. Confirm to proceed",
+    "hardResetDirty_one": "{{count}} tracked file has uncommitted changes; Hard Reset would discard it. Confirm to proceed",
+    "hardResetDirty_other": "{{count}} tracked files have uncommitted changes; Hard Reset would discard them. Confirm to proceed",
     "noParentCommit": "No parent commit to reset to (this is the initial commit)",
     "versionTooOld": "Git is too old ({{current}}); {{required}} or newer is required. Upgrade Git and retry",
     "emptyRepositoryForHead": "Repository has no commits yet; cannot read HEAD tree",

@@ -73,7 +73,7 @@ npm run build
 - **可回看的报告**：以 Markdown + Mermaid 归档，与产生它的不可变快照一同保存，事后可逐条追溯。
 - **流式提交消息**：按仓库规则生成，可原位停止，一键恢复上一版草稿。
 - **安全的 Git 写操作**：常规 `git commit` 保留 hooks 与签名；提交前后校验 `HEAD` 与索引树；非强制推送固定已验证 OID；异常不自动回滚或重放。
-- **本地凭据库**：模型密钥以 AES-256-GCM 加密存放在应用数据目录的本地信封库（`secrets/`）中，主密钥 `vault.key` 与密文同目录、仅当前用户可读；Key 不写入设置文件，也不回传渲染进程。防护边界是误拷与设置文件泄露，不隔离同一系统用户下的其他进程。
+- **本地凭据库**：模型密钥以 AES-256-GCM 加密存放在应用数据目录的本地信封库（`secrets/`）中，主密钥 `vault.key` 与密文同目录、仅当前用户可读（macOS/Linux 下为 `0700`/`0600`；Windows 依赖用户目录 ACL）。Key 不写入设置文件，也不回传渲染进程。防护边界是误拷与设置文件泄露，不隔离同一系统用户下的其他进程。
 - **中英双语与主题**：界面语言跟随系统，可选 Alabaster 浅色与 Obsidian 深色主题，并支持切换强调色。
 
 ## 工程结构
@@ -83,7 +83,7 @@ npm run build
 | `src/` | 前端工作台、只读 Monaco Diff、Git 图谱、报告渲染、Tauri RPC 桥接与设置 |
 | `src-tauri/` | Tauri v2 原生窗口壳、进程内 Core 桥接、白名单 RPC、LLM 流式执行器、多代理编排、本地 AES-256-GCM 凭据库、Skills 与更新检查 |
 | `core/src/` | Git 参数数组执行、路径能力、不可变快照、SQLite 持久化与提交计划（作为 Rust 库静态链接进 `src-tauri`） |
-| `core/schema.sql` | SQLite 基线结构（单文件，无增量迁移） |
+| `core/schema.sql` | SQLite 基线结构，配合 `PRAGMA user_version` 做增量迁移 |
 | `shared/generated/` | `cargo test -p collate-core export_bindings` 自动导出的 Rust DTO 类型 |
 | `shared/api.ts`、`shared/methods.ts` | 前端类型契约与 RPC 方法白名单（与 `src-tauri/src/lib.rs` 静态对齐） |
 | `tests/`、`core/tests/`、`src-tauri/src/` | 前端/契约/i18n 单测、Rust Core 行为测试与 Tauri 端到端集成测试 |

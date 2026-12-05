@@ -191,6 +191,10 @@ interface State {
 let persistTimer: ReturnType<typeof setTimeout> | undefined;
 let persistence = Promise.resolve();
 const draftSaves = new Map<string, Promise<MessageDraft>>();
+
+/** Git 整体不可用（未安装/版本过低）时不按仓库逐条报错，只在状态栏提示。 */
+const GIT_UNAVAILABLE_CODES = new Set(['GIT_NOT_FOUND', 'GIT_VERSION_TOO_OLD']);
+const isGitUnavailable = (code: string) => GIT_UNAVAILABLE_CODES.has(code);
 let refreshSeq = 0;
 const latestTaskRefreshSeq = new Map<string, number>();
 const latestRepoRefreshSeq = new Map<string, number>();
@@ -743,7 +747,7 @@ export const useApp = create<State>((set, get) => ({
     const freshErrors = details.filter(
       ({ repository, status }) =>
         !status.ok &&
-        status.error.code !== 'GIT_NOT_FOUND' &&
+        !isGitUnavailable(status.error.code) &&
         knownErrors[repository.id] !== formatAppError(status.error, i18n.t),
     );
 
@@ -767,7 +771,7 @@ export const useApp = create<State>((set, get) => ({
           )
             statuses[repository.id] = status.result;
           delete statusErrors[repository.id];
-        } else if (status.error.code !== 'GIT_NOT_FOUND') {
+        } else if (!isGitUnavailable(status.error.code)) {
           statusErrors[repository.id] = formatAppError(status.error, i18n.t);
         }
         if (draft) {
@@ -796,7 +800,7 @@ export const useApp = create<State>((set, get) => ({
     const fresh = new Set(freshErrors.map(({ repository }) => repository.id));
     for (const { repository, status } of details) {
       if (!status.ok) {
-        if (status.error.code !== 'GIT_NOT_FOUND' && fresh.has(repository.id))
+        if (!isGitUnavailable(status.error.code) && fresh.has(repository.id))
           get().notify('error', formatAppError(status.error, i18n.t), {
             id: `status:${repository.id}`,
             title: i18n.t('workbench:changes.repoUnavailableTitle', { name: repository.displayName }),

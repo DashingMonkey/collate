@@ -2353,6 +2353,9 @@ impl Executor {
                 let mut round_invalid_calls: usize = 0;
                 let mut round_duplicate_calls: usize = 0;
                 let mut round_budget_blocked_calls: usize = 0;
+                // 单轮取证增量上限：避免一次并行读取把 80% 软水位直接顶过硬上限。
+                let round_tool_budget = (profile.config.max_input_bytes / 5).max(8 * 1024);
+                let mut round_tool_bytes: usize = 0;
                 let mut last_protocol_error: Option<AppError> = None;
                 let mut round_outcomes: Vec<String> = vec![String::new(); tool_calls.len()];
                 let mut spawn_indices: Vec<usize> = Vec::new();
@@ -2363,19 +2366,31 @@ impl Executor {
                         return Err(collate_error("CANCELLED", "core.cancelled", &[]));
                     }
                     let exceeded = effective_max_tool_calls.is_some_and(|lim| lead_calls >= lim);
+                    let round_budget_reached = round_tool_bytes >= round_tool_budget;
                     if tool_calls_blocked(
                         leaked_markup_retried,
                         loop_guard_triggered,
                         soft_round_limit_reached,
                         context_soft_limit_reached,
                         exceeded,
-                    ) {
+                    ) || round_budget_reached
+                    {
                         round_budget_blocked_calls += 1;
-                        let blocked_key = blocked_tool_notice_key(
-                            loop_guard_triggered,
-                            soft_round_limit_reached,
-                            context_soft_limit_reached,
-                        );
+                        let blocked_key = if round_budget_reached
+                            && !(leaked_markup_retried
+                                || loop_guard_triggered
+                                || soft_round_limit_reached
+                                || context_soft_limit_reached
+                                || exceeded)
+                        {
+                            "reportAudit.roundContextNotice"
+                        } else {
+                            blocked_tool_notice_key(
+                                loop_guard_triggered,
+                                soft_round_limit_reached,
+                                context_soft_limit_reached,
+                            )
+                        };
                         round_outcomes[i] = json!({
                             "notice": ai_t("desktop", blocked_key, &[], ai_locale),
                         })
@@ -2424,12 +2439,15 @@ impl Executor {
                             last_protocol_error = Some(err);
                         }
                     }
+                    round_tool_bytes = round_tool_bytes.saturating_add(outcome.content.len());
                     round_outcomes[i] = outcome.content;
                 }
 
                 if !spawn_calls.is_empty() {
                     let sub_outcomes = coordinator.spawn_batch(&spawn_calls).await?;
                     for (j, outcome) in sub_outcomes.into_iter().enumerate() {
+                        round_tool_bytes =
+                            round_tool_bytes.saturating_add(outcome.content.len());
                         round_outcomes[spawn_indices[j]] = outcome.content;
                         if outcome.valid {
                             round_valid_calls += 1;
