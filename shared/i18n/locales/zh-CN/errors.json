@@ -60,6 +60,7 @@
     "invalidBlobPath": "内容路径不合法",
     "archivedContentUnavailable": "归档内容不可用，未替换为当前工作文件",
     "archivedDigestMismatch": "归档内容摘要不匹配",
+    "schemaTooNew": "数据库来自更高版本（{{current}}），当前应用仅支持到 {{supported}}，请升级 Collate 后重试",
     "archivedEncodingMismatch": "归档编码不匹配",
     "missingContentDigest": "内容摘要缺失",
     "saveFailedAfterFinish": "任务结束，但本地状态保存失败；重启后请核对",
@@ -305,6 +306,9 @@
     "dirFilterRelativeSegment": "目录过滤路径不能包含相对跳转"
   },
   "skills": {
+    "readFailed": "读取技能文件失败，文件可能已被移动或删除",
+    "invalidDir": "技能目录不合法，已拒绝操作",
+    "replaceRollbackFailed": "技能目录替换失败，原目录保留在 {{backup}}，请手动恢复",
     "importCancelled": "已取消导入",
     "enterGitUrl": "请输入 GitHub 仓库地址",
     "unsupportedGitUrl": "仅支持 GitHub 简写（owner/repo）或 https/ssh Git 地址",

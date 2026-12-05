@@ -569,17 +569,21 @@ export const useApp = create<State>((set, get) => ({
   },
   init: async () => {
     try {
-      const [capabilities, workspaces, openedWorkspaces, profiles, skills, shell, ui, savedExclusions] =
+      const [capabilities, workspaces, openedWorkspaces, profiles, shell, ui, savedExclusions] =
         await Promise.all([
           call(window.collate.app.capabilities({})),
           call(window.collate.workspace.list({})),
           call(window.collate.workspace.opened({})),
           call(window.collate.profiles.list({})),
-          call(window.collate.skills.list({})),
           call(window.collate.settings.get({ key: 'shell' })),
           call(window.collate.settings.get({ key: 'workspaceUi' })),
           call(window.collate.settings.get({ key: 'exclusions' })),
         ]);
+      // 技能注册表损坏不应拖垮整个启动流程；单独加载并保留错误提示。
+      const skills = await call(window.collate.skills.list({})).catch((error: unknown) => {
+        get().setError(error);
+        return [] as Skill[];
+      });
       const saved = (shell ?? {}) as Partial<
         Pick<State, 'activeId' | 'theme' | 'accent' | 'profileId' | 'selectedModel'>
       > & { lastClosedWorkspaceId?: string; locale?: unknown; aiLanguage?: unknown };

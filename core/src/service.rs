@@ -2,7 +2,7 @@ use crate::{
     error::{AppError, Result, invalid, invalid_i18n},
     git::{Git, PREVIEW_BYTES, git_error, valid_oid},
     model::*,
-    store::{Store, encode},
+    store::{GC_GRACE_SECONDS, GC_RETENTION_DAYS, SCHEMA_VERSION, Store, encode},
     util::*,
 };
 use rusqlite::{OptionalExtension, params};
@@ -82,6 +82,8 @@ impl Service {
                 .store
                 .set_setting("consistencyMode", &json!("normal-verify"))?;
         }
+        // 启动时尽力回收一次；失败不阻塞打开工作区。
+        let _ = service.store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS);
         Ok(service)
     }
     pub fn git(&self) -> Result<&Git> {
@@ -105,7 +107,7 @@ impl Service {
                     ));
                 }
                 Ok(
-                    json!({"protocolMajor":1,"protocolMinor":0,"coreSessionId":self.session,"coreBuildId":env!("CARGO_PKG_VERSION"),"dbSchemaVersion":3,"platform":std::env::consts::OS,"supportedMethods":METHODS,"limits":{"maxFrameBytes":1048576,"maxResponseFrameBytes":33554432,"maxChunkBytes":196608,"maxPageSize":100}}),
+                    json!({"protocolMajor":1,"protocolMinor":0,"coreSessionId":self.session,"coreBuildId":env!("CARGO_PKG_VERSION"),"dbSchemaVersion":SCHEMA_VERSION,"platform":std::env::consts::OS,"supportedMethods":METHODS,"limits":{"maxFrameBytes":1048576,"maxResponseFrameBytes":33554432,"maxChunkBytes":196608,"maxPageSize":100}}),
                 )
             }
             "app.capabilities" => Ok(
@@ -263,6 +265,7 @@ impl Service {
             | "reports.deleteBatch"
             | "reports.readFile" => self.report_method(method, &p),
             "context.list" | "context.read" | "context.search" => self.context_method(method, &p),
+            "storage.gc" => value(self.store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS)?),
             "runs.create" | "runs.finish" | "runs.get" => self.run_method(method, &p),
             "commits.prepare" => self.prepare_commit(&p),
             "commits.execute" => self.execute_commit(&p),
@@ -1265,6 +1268,7 @@ pub const METHODS: &[&str] = &[
     "context.list",
     "context.read",
     "context.search",
+    "storage.gc",
     "runs.create",
     "runs.finish",
     "runs.get",

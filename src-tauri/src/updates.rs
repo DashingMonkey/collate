@@ -176,6 +176,11 @@ async fn check_updates_with_policy(
 
     let mut resp = client
         .get(url)
+        // GitHub API 要求所有请求带 User-Agent；缺失时会直接返回 403。
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("Collate/{}", env!("CARGO_PKG_VERSION")),
+        )
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
@@ -302,6 +307,34 @@ mod tests {
             let _ = socket.shutdown().await;
         });
         format!("http://127.0.0.1:{}/feed.json", addr.port())
+    }
+
+    #[tokio::test]
+    async fn sends_user_agent_required_by_github_api() {
+        use std::sync::{Arc, Mutex};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&captured);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            *sink.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"tag_name":"v1.0.0","assets":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let url = format!("http://127.0.0.1:{}/feed.json", addr.port());
+        check_updates_with_policy(Some(&url), "0.9.0", "windows", "x86_64", true)
+            .await
+            .unwrap();
+        let req = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(req.contains("user-agent: collate/"), "{req}");
     }
 
     #[test]

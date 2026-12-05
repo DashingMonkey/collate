@@ -1,6 +1,6 @@
--- Collate 数据库基线结构。
--- 单文件、无增量迁移：库里还没有业务表时由 Store::open 一次性执行本文件，已初始化则跳过。
--- 项目从零起步，不保留旧库兼容；结构调整直接改本文件。
+-- Collate 数据库基线结构（最新版本，对应 SCHEMA_VERSION）。
+-- 新库直接执行本文件；已有库由 Store::open 按 PRAGMA user_version 增量迁移。
+-- 结构调整时：同时改本文件与 core/src/store.rs 的 migrate()，并提升 SCHEMA_VERSION。
 -- 需要 SQLite JSON 函数；外键、WAL 与同步等级由 Store::open 在建连接时设置，本文件不重复声明。
 
 CREATE TABLE app_settings (
@@ -91,6 +91,7 @@ CREATE TABLE blobs (
   encoding TEXT,
   created_at TEXT NOT NULL
 );
+CREATE INDEX blobs_created ON blobs(created_at);
 CREATE TABLE snapshots (
   id TEXT PRIMARY KEY,
   repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
@@ -107,6 +108,7 @@ CREATE TABLE snapshots (
   UNIQUE(id,repo_id)
 );
 CREATE INDEX snapshots_repo_time ON snapshots(repo_id,captured_at DESC,id);
+CREATE INDEX snapshots_captured ON snapshots(captured_at);
 CREATE TABLE snapshot_files (
   snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
   path_key TEXT NOT NULL,
@@ -160,6 +162,7 @@ CREATE TABLE review_snapshots (
   UNIQUE(review_id,repo_id),
   FOREIGN KEY(snapshot_id,repo_id) REFERENCES snapshots(id,repo_id) ON DELETE RESTRICT
 );
+CREATE INDEX review_snapshots_snapshot ON review_snapshots(snapshot_id);
 -- 审查实际读到的上下文证据，按 (review, repo, path, source) 去重。
 CREATE TABLE context_evidence (
   id TEXT PRIMARY KEY,
@@ -171,6 +174,7 @@ CREATE TABLE context_evidence (
   metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)),
   UNIQUE(review_id, repo_id, path_key, source)
 );
+CREATE INDEX context_evidence_digest ON context_evidence(digest);
 CREATE TABLE reports (
   id TEXT PRIMARY KEY,
   review_id TEXT NOT NULL UNIQUE REFERENCES review_sessions(id) ON DELETE RESTRICT,
@@ -197,6 +201,7 @@ CREATE TABLE decision_snapshots (
   UNIQUE(decision_id,repo_id),
   FOREIGN KEY(snapshot_id,repo_id) REFERENCES snapshots(id,repo_id) ON DELETE RESTRICT
 );
+CREATE INDEX decision_snapshots_snapshot ON decision_snapshots(snapshot_id);
 CREATE TABLE message_drafts (
   id TEXT PRIMARY KEY,
   repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
@@ -211,6 +216,7 @@ CREATE TABLE message_drafts (
   FOREIGN KEY(snapshot_id,repo_id) REFERENCES snapshots(id,repo_id) ON DELETE RESTRICT
 );
 CREATE INDEX drafts_repo_time ON message_drafts(repo_id,updated_at DESC,id);
+CREATE INDEX drafts_snapshot ON message_drafts(snapshot_id);
 CREATE TABLE commit_plans (
   id TEXT PRIMARY KEY,
   repo_id TEXT NOT NULL REFERENCES repositories(id),
@@ -271,6 +277,7 @@ CREATE TABLE git_operations (
 CREATE INDEX operations_repo_time ON git_operations(repo_id,created_at DESC,id);
 CREATE INDEX operations_state ON git_operations(state);
 CREATE INDEX operations_batch ON git_operations(batch_id);
+CREATE INDEX operations_snapshot ON git_operations(snapshot_id);
 CREATE TABLE workspace_ui_state (
   workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
   value_json TEXT NOT NULL CHECK(json_valid(value_json)),

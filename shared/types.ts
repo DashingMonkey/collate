@@ -111,6 +111,17 @@ export interface Report extends ReportSummary {
   snapshots: Snapshot[];
   metadata: Record<string, unknown>;
 }
+export interface StorageGcStats {
+  snapshots: number;
+  blobs: number;
+  bytes: number;
+  operations: number;
+  runs: number;
+  plans: number;
+  drafts: number;
+  decisions: number;
+  sessions: number;
+}
 export interface ReviewOrchestrationState {
   mode: 'multi';
   startedAt: number;

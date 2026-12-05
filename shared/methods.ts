@@ -48,6 +48,7 @@ export const IPC_METHODS = [
   'reports.readFile',
   'reports.delete',
   'reports.deleteBatch',
+  'storage.gc',
   'reports.export',
   'diagrams.repair',
   'messages.getDraft',

@@ -1,5 +1,8 @@
 use super::*;
-use crate::git::PREVIEW_BYTES;
+use crate::{
+    git::PREVIEW_BYTES,
+    store::{GC_GRACE_SECONDS, GC_RETENTION_DAYS},
+};
 use std::collections::{BTreeMap, HashSet};
 
 impl Service {
@@ -710,10 +713,23 @@ impl Service {
             "reports.delete" => {
                 let report = string(p, "reportId")?;
                 let tx = self.store.db.unchecked_transaction()?;
+                let review: Option<String> = tx
+                    .query_row("SELECT review_id FROM reports WHERE id=?1", [report], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
                 // Keep immutable snapshots referenced by drafts/operations/other reports.
                 tx.execute("DELETE FROM scope_decisions WHERE report_id=?1", [report])?;
                 tx.execute("DELETE FROM reports WHERE id=?1", [report])?;
+                if let Some(review) = review {
+                    // 报告删除后，对应会话已无产物，连同证据与快照引用一起回收。
+                    tx.execute(
+                        "DELETE FROM review_sessions WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM reports WHERE review_id=?1)",
+                        [review],
+                    )?;
+                }
                 tx.commit()?;
+                let _ = self.store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS);
                 Ok(Value::Null)
             }
             "reports.deleteBatch" => {
@@ -723,11 +739,27 @@ impl Service {
                 }
                 let tx = self.store.db.unchecked_transaction()?;
                 let mut deleted = 0usize;
+                let mut reviews: Vec<String> = Vec::new();
                 for report in &ids {
+                    if let Some(review) = tx
+                        .query_row("SELECT review_id FROM reports WHERE id=?1", [report], |r| {
+                            r.get(0)
+                        })
+                        .optional()?
+                    {
+                        reviews.push(review);
+                    }
                     tx.execute("DELETE FROM scope_decisions WHERE report_id=?1", [report])?;
                     deleted += tx.execute("DELETE FROM reports WHERE id=?1", [report])?;
                 }
+                for review in reviews {
+                    tx.execute(
+                        "DELETE FROM review_sessions WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM reports WHERE review_id=?1)",
+                        [review],
+                    )?;
+                }
                 tx.commit()?;
+                let _ = self.store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS);
                 Ok(json!({ "deleted": deleted }))
             }
             "reports.readFile" => {

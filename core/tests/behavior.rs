@@ -371,9 +371,68 @@ fn archived_markdown_is_exact_and_report_deletion_retains_snapshot() {
     let cancelled = f.call("reviews.cancel", json!({"reviewId":task["taskId"]}));
     assert_eq!(cancelled["state"], "completed");
     f.call("reports.delete", json!({"reportId":task["reportId"]}));
+    let review_id = task["taskId"].as_str().unwrap();
+    let sessions: i64 = f
+        .service
+        .store
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM review_sessions WHERE id=?1",
+            [review_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sessions, 0, "删除报告后会话与证据应一并回收");
     assert_eq!(
         f.call("snapshot.get", json!({"snapshotId":snap["id"]}))["id"],
         snap["id"]
+    );
+}
+#[test]
+fn gc_reclaims_orphaned_snapshots_and_blobs_but_keeps_referenced_ones() {
+    let mut f = Fixture::new(true);
+    f.staged("v2");
+    let orphan = f.capture();
+    f.staged("v3");
+    let kept = f.capture();
+    f.call(
+        "messages.saveDraft",
+        json!({"repoId":f.rid,"snapshotId":kept["id"],"expectedEditVersion":0,"text":"draft"}),
+    );
+
+    // 把快照与内容对象拨到宽限期外，模拟历史数据（不可变触发器仅用于测试绕过）。
+    f.service
+        .store
+        .db
+        .execute_batch("DROP TRIGGER snapshot_immutable; DROP TRIGGER blob_metadata_immutable;")
+        .unwrap();
+    f.service
+        .store
+        .db
+        .execute(
+            "UPDATE snapshots SET captured_at='2020-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+    f.service
+        .store
+        .db
+        .execute("UPDATE blobs SET created_at='2020-01-01T00:00:00.000Z'", [])
+        .unwrap();
+
+    let stats = f.call("storage.gc", json!({}));
+    assert!(stats["snapshots"].as_u64().unwrap() >= 1, "{stats}");
+    assert!(stats["blobs"].as_u64().unwrap() >= 1, "{stats}");
+
+    // 孤儿快照与内容被回收，草稿引用的快照仍然可读。
+    assert!(
+        f.service
+            .handle("snapshot.get", json!({"snapshotId":orphan["id"]}))
+            .is_err()
+    );
+    assert_eq!(
+        f.call("snapshot.get", json!({"snapshotId":kept["id"]}))["id"],
+        kept["id"]
     );
 }
 #[test]
@@ -535,6 +594,55 @@ fn history_scope_all_reads_many_refs_from_stdin() {
     );
     assert_eq!(history["commits"].as_array().unwrap().len(), 100);
     assert!(history["nextCursor"].is_string());
+}
+
+#[test]
+fn gc_keeps_blobs_referenced_by_executor_run_output() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+    f.staged("v2");
+    let snap = f.capture();
+    let task = f.review(&snap);
+    let review_id = task["reviewId"].as_str().unwrap();
+    let run = f.call(
+        "runs.create",
+        json!({
+            "kind":"review",
+            "ownerId":review_id,
+            "profileId":profile,
+            "inputHash":"h",
+            "profileSnapshot":{}
+        }),
+    );
+    let run_id = run["runId"].as_str().unwrap();
+    f.call(
+        "runs.finish",
+        json!({
+            "runId":run_id,
+            "state":"completed",
+            "output":"run output",
+            "usage":{},
+            "error":null,
+            "inputVersions":{}
+        }),
+    );
+
+    // 把内容对象拨到宽限期外；运行记录仍引用它，GC 必须保留。
+    f.service
+        .store
+        .db
+        .execute_batch("DROP TRIGGER blob_metadata_immutable;")
+        .unwrap();
+    f.service
+        .store
+        .db
+        .execute("UPDATE blobs SET created_at='2020-01-01T00:00:00.000Z'", [])
+        .unwrap();
+
+    let stats = f.call("storage.gc", json!({}));
+    assert_eq!(stats["blobs"].as_u64().unwrap(), 0, "{stats}");
+    let got = f.call("runs.get", json!({"runId":run_id}));
+    assert_eq!(got["output"]["text"], "run output");
 }
 
 #[test]

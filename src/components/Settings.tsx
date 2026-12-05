@@ -1405,6 +1405,45 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
               </div>
             </section>
             <section className="setting-card">
+              <h3>{t('settings:application.storageTitle')}</h3>
+              <p>{t('settings:application.storageHint')}</p>
+              <div className="form-actions">
+                <button
+                  className="btn"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      const stats = await call(window.collate.storage.gc({}));
+                      const store = useApp.getState();
+                      const cleaned =
+                        stats.snapshots +
+                        stats.blobs +
+                        stats.operations +
+                        stats.runs +
+                        stats.plans +
+                        stats.drafts +
+                        stats.decisions +
+                        stats.sessions;
+                      if (cleaned === 0) {
+                        store.notify('info', t('settings:application.gcEmpty'));
+                      } else {
+                        store.notify(
+                          'success',
+                          t('settings:application.gcDone', {
+                            snapshots: stats.snapshots,
+                            blobs: stats.blobs,
+                            size: formatBytes(stats.bytes),
+                          }),
+                        );
+                      }
+                    })
+                  }
+                >
+                  {t('settings:application.gcAction')}
+                </button>
+              </div>
+            </section>
+            <section className="setting-card">
               <h3>Collate</h3>
               <p>
                 Collate {capabilities?.version ?? '1.0.0'} · {capabilities?.platform}

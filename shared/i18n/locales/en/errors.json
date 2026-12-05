@@ -60,6 +60,7 @@
     "invalidBlobPath": "Invalid content storage path",
     "archivedContentUnavailable": "Archived content is unavailable; not replaced with working tree file",
     "archivedDigestMismatch": "Archived content digest mismatch",
+    "schemaTooNew": "The database comes from a newer version ({{current}}); this app supports up to {{supported}}. Upgrade Collate and retry",
     "archivedEncodingMismatch": "Archived content encoding mismatch",
     "missingContentDigest": "Missing content digest",
     "saveFailedAfterFinish": "Task finished, but saving local state failed; verify after restarting",
@@ -305,6 +306,9 @@
     "dirFilterRelativeSegment": "Directory filter path cannot contain relative segments"
   },
   "skills": {
+    "readFailed": "Failed to read the skill file; it may have been moved or deleted",
+    "invalidDir": "Invalid skill directory; operation rejected",
+    "replaceRollbackFailed": "Failed to replace the skill directory; the original was kept at {{backup}}. Restore it manually",
     "importCancelled": "Import cancelled",
     "enterGitUrl": "Enter a GitHub repository URL",
     "unsupportedGitUrl": "Only GitHub shorthand (owner/repo) or https/ssh Git URLs are supported",

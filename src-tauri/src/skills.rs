@@ -77,7 +77,10 @@ pub struct Skill {
     pub description: String,
     pub source: String,
     pub engine: String,
+    /// 缺字段时保守禁用，避免不完整记录被静默注入评审提示词。
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub caps: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -763,6 +766,52 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// 与目标目录同级的临时名，保证 rename 不跨卷。
+fn sibling_path(dir: &Path, tag: &str) -> PathBuf {
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
+    dir.with_file_name(format!(".{name}.{tag}-{}", Uuid::new_v4()))
+}
+
+fn storage_error(e: io::Error) -> AppError {
+    AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+}
+
+/// 用已就绪的临时目录整体替换目标目录；替换失败时恢复原目录。
+fn replace_dir(staged: &Path, target: &Path) -> Result<(), AppError> {
+    let backup = sibling_path(target, "backup");
+    let had_target = target.exists();
+    if had_target {
+        fs::rename(target, &backup).map_err(storage_error)?;
+    }
+    match fs::rename(staged, target) {
+        Ok(()) => {
+            if had_target {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let restored = if had_target {
+                fs::rename(&backup, target).is_ok()
+            } else {
+                true
+            };
+            let _ = fs::remove_dir_all(staged);
+            if !restored {
+                // 回滚也失败时必须把备份位置告诉用户，不能只回一个泛化错误。
+                let backup_display = backup.display().to_string();
+                return Err(AppError::i18n(
+                    "STORAGE_ERROR",
+                    "skills.replaceRollbackFailed",
+                    format!("技能目录替换失败，原目录保留在 {backup_display}：{e}"),
+                )
+                .with_params([("backup", backup_display)]));
+            }
+            Err(storage_error(e))
+        }
+    }
+}
+
 pub fn extract_zip_safe(
     zip_path: &Path,
     target: &Path,
@@ -982,21 +1031,66 @@ pub struct SkillStore {
     skills_root: PathBuf,
     registry_file: PathBuf,
     registry_lock: Arc<Mutex<()>>,
+    /// 上次读取时无法反序列化的原始记录；写回时原样保留，避免静默丢失。
+    invalid_records: Arc<Mutex<Vec<Value>>>,
 }
 
 impl SkillStore {
     pub fn new(data_root: PathBuf) -> Self {
         let skills_root = data_root.join("skills");
         let registry_file = data_root.join("skills.json");
-        Self {
+        let store = Self {
             data_root,
             skills_root,
             registry_file,
             registry_lock: Arc::new(Mutex::new(())),
+            invalid_records: Arc::new(Mutex::new(Vec::new())),
+        };
+        store.recover_temp_dirs();
+        store
+    }
+
+    /// 清理上次替换中断留下的暂存目录；若原目录缺失则先恢复备份。
+    fn recover_temp_dirs(&self) {
+        let Ok(entries) = fs::read_dir(&self.skills_root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(rest) = name.strip_prefix('.') else {
+                continue;
+            };
+            if let Some((target, _)) = rest.rsplit_once(".backup-") {
+                if target.is_empty() {
+                    continue;
+                }
+                let target_path = self.skills_root.join(target);
+                if target_path.exists() {
+                    let _ = fs::remove_dir_all(entry.path());
+                } else {
+                    let _ = fs::rename(entry.path(), &target_path);
+                }
+            } else if rest.contains(".staging-") {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
 
+    /// 注册表里的目录必须位于 skills_root 内；防止被篡改的注册表读写任意路径。
+    fn validated_dir(&self, rec: &SkillRecord) -> Result<PathBuf, AppError> {
+        let dir = PathBuf::from(&rec.dir);
+        if !dir.is_absolute() || !dir.starts_with(&self.skills_root) {
+            return Err(collate_error("STORAGE_ERROR", "skills.invalidDir", &[]));
+        }
+        Ok(dir)
+    }
+
     fn read_registry(&self) -> Result<Vec<SkillRecord>, AppError> {
+        *self
+            .invalid_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Vec::new();
         let raw = match fs::read_to_string(&self.registry_file) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1008,8 +1102,26 @@ impl SkillStore {
                 ));
             }
         };
-        let mut recs = serde_json::from_str::<Vec<SkillRecord>>(&raw)
+        let values = serde_json::from_str::<Vec<Value>>(&raw)
             .map_err(|_| collate_error("STORAGE_ERROR", "skills.registryCorrupt", &[]))?;
+        let mut recs = Vec::with_capacity(values.len());
+        let mut invalid = Vec::new();
+        for value in values {
+            match serde_json::from_value::<SkillRecord>(value.clone()) {
+                Ok(rec) => recs.push(rec),
+                Err(_) => invalid.push(value),
+            }
+        }
+        if !invalid.is_empty() {
+            // 便于排查的副本；原始记录仍会在下次写回时保留在 skills.json 中。
+            if let Ok(text) = serde_json::to_string_pretty(&invalid) {
+                let _ = fs::write(self.data_root.join("skills.invalid.json"), text);
+            }
+        }
+        *self
+            .invalid_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = invalid;
         for rec in &mut recs {
             rec.skill.engine = "native".to_string();
             let mut seen = HashSet::new();
@@ -1033,7 +1145,18 @@ impl SkillStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&self.data_root, fs::Permissions::from_mode(0o700));
         }
-        let text = serde_json::to_string_pretty(recs).map_err(|e| {
+        let mut values = Vec::with_capacity(recs.len());
+        for rec in recs {
+            values.push(serde_json::to_value(rec)?);
+        }
+        values.extend(
+            self.invalid_records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
+        let text = serde_json::to_string_pretty(&values).map_err(|e| {
             AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
         })?;
         let tmp = self
@@ -1088,7 +1211,7 @@ impl SkillStore {
         if !rec.skill.enabled {
             return Ok(None);
         }
-        let md = fs::read_to_string(Path::new(&rec.dir).join("SKILL.md")).map_err(|e| {
+        let md = fs::read_to_string(self.validated_dir(&rec)?.join("SKILL.md")).map_err(|e| {
             AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
         })?;
         let body = strip_frontmatter(&md);
@@ -1104,7 +1227,8 @@ impl SkillStore {
                 .find(|r| r.skill.id == id)
                 .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?
         };
-        let content = fs::read_to_string(Path::new(&rec.dir).join("SKILL.md")).unwrap_or_default();
+        let content = fs::read_to_string(self.validated_dir(&rec)?.join("SKILL.md"))
+            .map_err(|_| collate_error("STORAGE_ERROR", "skills.readFailed", &[]))?;
         Ok(serde_json::json!({ "skill": rec.skill, "content": content }))
     }
 
@@ -1348,7 +1472,7 @@ impl SkillStore {
             .iter_mut()
             .find(|r| r.skill.id == skill_id)
             .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
-        let dir = PathBuf::from(&rec.dir);
+        let dir = self.validated_dir(rec)?;
         let mut md = fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
         if let Some(new_content) = content {
             if new_content.len() > 65_536 {
@@ -1471,11 +1595,14 @@ impl SkillStore {
                 .iter_mut()
                 .find(|r| r.skill.id == skill_id)
                 .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
-            let dir = PathBuf::from(&rec.dir);
-            let _ = fs::remove_dir_all(&dir);
-            copy_dir_recursive(&located, &dir).map_err(|e| {
-                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+            let dir = self.validated_dir(rec)?;
+            // 先拷到同级临时目录，再整体换名；拷贝失败不会破坏现有技能目录。
+            let staged = sibling_path(&dir, "staging");
+            copy_dir_recursive(&located, &staged).map_err(|e| {
+                let _ = fs::remove_dir_all(&staged);
+                storage_error(e)
             })?;
+            replace_dir(&staged, &dir)?;
             if rec.skill.custom_name != Some(true)
                 && let Some(n) = fm.name
                 && !n.is_empty()
@@ -1512,7 +1639,7 @@ impl SkillStore {
             let Some(rec) = recs.iter().find(|r| r.skill.id == skill_id) else {
                 return Ok(());
             };
-            let dir = rec.dir.clone();
+            let dir = self.validated_dir(rec)?;
             let remaining: Vec<SkillRecord> = recs
                 .into_iter()
                 .filter(|r| r.skill.id != skill_id)
@@ -1685,5 +1812,115 @@ mod tests {
         let err = store.pull("legacy-bad").await.unwrap_err();
         assert_eq!(err.code, "INVALID_ARGUMENT");
         assert_eq!(err.i18n_key.as_deref(), Some("skills.invalidGitUrl"));
+    }
+
+    #[test]
+    fn skips_invalid_registry_records_and_quarantines_them() {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let store = SkillStore::new(data_root.clone());
+        let kept = store.create("Keep", "desc", "content").unwrap();
+
+        let mut values: Vec<Value> =
+            serde_json::from_str(&fs::read_to_string(data_root.join("skills.json")).unwrap())
+                .unwrap();
+        values.push(serde_json::json!({"skill": {"id": "broken"}}));
+        fs::write(
+            data_root.join("skills.json"),
+            serde_json::to_string(&values).unwrap(),
+        )
+        .unwrap();
+
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, kept.id);
+        let quarantined = fs::read_to_string(data_root.join("skills.invalid.json")).unwrap();
+        assert!(quarantined.contains("broken"));
+
+        // 任意写回都不能把坏记录从 skills.json 里静默剔除。
+        store.toggle(&kept.id, false).unwrap();
+        let raw = fs::read_to_string(data_root.join("skills.json")).unwrap();
+        assert!(raw.contains("broken"), "{raw}");
+    }
+
+    #[test]
+    fn rejects_skill_dir_outside_skills_root() {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let store = SkillStore::new(data_root.clone());
+        let created = store.create("Outside", "desc", "content").unwrap();
+        let mut values: Vec<Value> =
+            serde_json::from_str(&fs::read_to_string(data_root.join("skills.json")).unwrap())
+                .unwrap();
+        values[0]["dir"] = serde_json::json!(dir.path().join("outside").to_string_lossy());
+        fs::write(
+            data_root.join("skills.json"),
+            serde_json::to_string(&values).unwrap(),
+        )
+        .unwrap();
+
+        let err = store.read(&created.id).unwrap_err();
+        assert_eq!(err.code, "STORAGE_ERROR");
+        assert_eq!(err.i18n_key.as_deref(), Some("skills.invalidDir"));
+    }
+
+    #[test]
+    fn recovers_backup_and_cleans_staging_on_startup() {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let skills_root = data_root.join("skills");
+        fs::create_dir_all(skills_root.join(".lost.backup-1")).unwrap();
+        fs::write(skills_root.join(".lost.backup-1/SKILL.md"), "old").unwrap();
+        fs::create_dir_all(skills_root.join(".stale.staging-1")).unwrap();
+
+        let _store = SkillStore::new(data_root.clone());
+        assert_eq!(
+            fs::read_to_string(skills_root.join("lost/SKILL.md")).unwrap(),
+            "old"
+        );
+        assert!(!skills_root.join(".lost.backup-1").exists());
+        assert!(!skills_root.join(".stale.staging-1").exists());
+    }
+
+    #[test]
+    fn read_reports_missing_skill_file_instead_of_empty_content() {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let store = SkillStore::new(data_root.clone());
+        let created = store.create("Gone", "desc", "content").unwrap();
+        let recs: Vec<Value> =
+            serde_json::from_str(&fs::read_to_string(data_root.join("skills.json")).unwrap())
+                .unwrap();
+        let skill_dir = PathBuf::from(recs[0]["dir"].as_str().unwrap());
+        fs::remove_file(skill_dir.join("SKILL.md")).unwrap();
+
+        let err = store.read(&created.id).unwrap_err();
+        assert_eq!(err.code, "STORAGE_ERROR");
+        assert_eq!(err.i18n_key.as_deref(), Some("skills.readFailed"));
+    }
+
+    #[test]
+    fn replace_dir_swaps_staged_content_into_place() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("skill");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("SKILL.md"), "old").unwrap();
+        let staged = dir.path().join(".skill.staging");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("SKILL.md"), "new").unwrap();
+
+        replace_dir(&staged, &target).unwrap();
+        assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "new");
+        assert!(!staged.exists());
+
+        let staged_new = dir.path().join(".fresh.staging");
+        fs::create_dir_all(&staged_new).unwrap();
+        fs::write(staged_new.join("SKILL.md"), "fresh").unwrap();
+        let target_new = dir.path().join("fresh");
+        replace_dir(&staged_new, &target_new).unwrap();
+        assert_eq!(
+            fs::read_to_string(target_new.join("SKILL.md")).unwrap(),
+            "fresh"
+        );
     }
 }

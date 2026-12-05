@@ -17,6 +17,31 @@ pub struct Store {
     pub db: Connection,
     pub root: PathBuf,
 }
+
+/// 当前数据库结构版本，写入 `PRAGMA user_version`。
+/// 1.0.0 从未写入 user_version，老库读到 0；首个带版本号的 schema 即 v1，
+/// 因此 v1 也包含本批为内容回收补的索引。
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// 操作日志与终态会话的保留天数；对齐 Git 默认的 `gc.reflogExpire`（90 天）。
+pub const GC_RETENTION_DAYS: u32 = 90;
+/// 回收未引用内容前的宽限期，避免删到正在捕获、尚未绑定引用的快照。
+pub const GC_GRACE_SECONDS: u32 = 3600;
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcStats {
+    pub snapshots: usize,
+    pub blobs: usize,
+    pub bytes: u64,
+    pub operations: usize,
+    pub runs: usize,
+    pub plans: usize,
+    pub drafts: usize,
+    pub decisions: usize,
+    pub sessions: usize,
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         if !root.is_absolute() {
@@ -42,7 +67,7 @@ impl Store {
         )?;
         restrict_file_mode(&root.join("state.sqlite3-wal"));
         restrict_file_mode(&root.join("state.sqlite3-shm"));
-        // 单基线结构：库里还没有业务表时一次性建好，已初始化则直接复用。
+        // 结构版本：新库一次建到最新；老库按 user_version 增量迁移。
         let initialized: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_settings')",
             [],
@@ -51,7 +76,25 @@ impl Store {
         if !initialized {
             let tx = db.transaction()?;
             tx.execute_batch(include_str!("../schema.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
+        } else {
+            // 1.0.0 的库没有写 user_version，0 表示“尚未版本化”，迁移到 v1。
+            let current: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if current > SCHEMA_VERSION {
+                let supported = SCHEMA_VERSION.to_string();
+                return Err(AppError::i18n(
+                    "STORAGE_VERSION_TOO_NEW",
+                    "storage.schemaTooNew",
+                    format!(
+                        "数据库来自更高版本（{current}），当前应用仅支持到 {SCHEMA_VERSION}，请升级 Collate"
+                    ),
+                )
+                .with_params([("current", current.to_string()), ("supported", supported)]));
+            }
+            if current < SCHEMA_VERSION {
+                migrate(&mut db, current)?;
+            }
         }
         db.execute("UPDATE review_sessions SET state='interrupted',version=version+1,updated_at=?1,finished_at=?1 WHERE state IN ('queued','preparing','running','finalizing','cancel_requested')", [now()])?;
         db.execute("UPDATE executor_runs SET state='interrupted',finished_at=?1 WHERE state IN ('queued','running','cancel_requested')", [now()])?;
@@ -205,11 +248,21 @@ impl Store {
         })
     }
     pub fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {
-        let rel: String = self.db.query_row(
-            "SELECT storage_relpath FROM blobs WHERE digest=?1",
-            [hash],
-            |r| r.get(0),
-        )?;
+        let rel: Option<String> = self
+            .db
+            .query_row(
+                "SELECT storage_relpath FROM blobs WHERE digest=?1",
+                [hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let rel = rel.ok_or_else(|| {
+            AppError::i18n(
+                "SNAPSHOT_INCOMPLETE",
+                "storage.archivedContentUnavailable",
+                "归档内容不可用，未替换为当前工作文件",
+            )
+        })?;
         if !rel.starts_with("content/sha256/") || rel.contains("..") {
             return Err(AppError::i18n(
                 "STORAGE_CORRUPT",
@@ -233,6 +286,81 @@ impl Store {
         }
         Ok(bytes)
     }
+    /// 回收未引用的快照、内容对象与过期操作记录。
+    /// 只删除没有任何引用的数据；报告本身只由用户显式删除。
+    pub fn gc(&self, retention_days: u32, grace_seconds: u32) -> Result<GcStats> {
+        let now = chrono::Utc::now();
+        let cutoff = (now - chrono::Duration::days(i64::from(retention_days)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let grace = (now - chrono::Duration::seconds(i64::from(grace_seconds)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let tx = self.db.unchecked_transaction()?;
+        let operations = tx.execute(
+            "DELETE FROM git_operations WHERE state IN ('completed','committed','rejected_before_commit','failed','commit_failed','committed_push_failed','commit_outcome_unknown','push_outcome_unknown','committed_unverified','cancelled') AND updated_at < ?1",
+            [&cutoff],
+        )?;
+        let runs = tx.execute(
+            "DELETE FROM executor_runs WHERE state IN ('completed','failed','cancelled','interrupted') AND created_at < ?1",
+            [&cutoff],
+        )?;
+        let plans = tx.execute("DELETE FROM commit_plans WHERE created_at < ?1", [&cutoff])?;
+        // 每个仓库只读取最新一条草稿；非最新且已过宽限期的都是被替换下来的历史记录。
+        let drafts = tx.execute(
+            "DELETE FROM message_drafts WHERE updated_at < ?1 AND EXISTS (SELECT 1 FROM message_drafts newer WHERE newer.repo_id = message_drafts.repo_id AND (newer.updated_at > message_drafts.updated_at OR (newer.updated_at = message_drafts.updated_at AND newer.id > message_drafts.id)))",
+            [&grace],
+        )?;
+        let decisions = tx.execute(
+            "DELETE FROM scope_decisions WHERE created_at < ?1",
+            [&cutoff],
+        )?;
+        let sessions = tx.execute(
+            "DELETE FROM review_sessions WHERE state IN ('cancelled','failed','interrupted','completed') AND COALESCE(finished_at, updated_at) < ?1 AND NOT EXISTS (SELECT 1 FROM reports WHERE reports.review_id = review_sessions.id)",
+            [&cutoff],
+        )?;
+        let snapshots = tx.execute(
+            "DELETE FROM snapshots WHERE captured_at < ?1 AND NOT EXISTS (SELECT 1 FROM review_snapshots WHERE snapshot_id = snapshots.id) AND NOT EXISTS (SELECT 1 FROM decision_snapshots WHERE snapshot_id = snapshots.id) AND NOT EXISTS (SELECT 1 FROM message_drafts WHERE snapshot_id = snapshots.id) AND NOT EXISTS (SELECT 1 FROM git_operations WHERE snapshot_id = snapshots.id) AND NOT EXISTS (SELECT 1 FROM commit_plans WHERE json_extract(value_json,'$.snapshotId') = snapshots.id)",
+            [&grace],
+        )?;
+        let blobs = {
+            let mut stmt = tx.prepare(
+                "SELECT digest, storage_relpath, byte_length FROM blobs WHERE created_at < ?1 AND NOT EXISTS (SELECT 1 FROM snapshot_files WHERE before_blob = blobs.digest OR after_blob = blobs.digest) AND NOT EXISTS (SELECT 1 FROM context_evidence WHERE digest = blobs.digest) AND NOT EXISTS (SELECT 1 FROM executor_runs WHERE json_extract(output_manifest_json,'$.content.blobId') = blobs.digest)",
+            )?;
+            let rows = stmt
+                .query_map([&grace], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (digest, _, _) in &rows {
+                tx.execute("DELETE FROM blobs WHERE digest=?1", [digest])?;
+            }
+            rows
+        };
+        tx.commit()?;
+        // 先提交数据库再删文件：崩溃只会留下无引用的孤儿文件，不会让库指向已删除内容。
+        let mut bytes = 0u64;
+        for (_, rel, len) in &blobs {
+            bytes += (*len).max(0) as u64;
+            if rel.starts_with("content/sha256/") && !rel.contains("..") {
+                let _ = fs::remove_file(self.root.join(rel));
+            }
+        }
+        Ok(GcStats {
+            snapshots,
+            blobs: blobs.len(),
+            bytes,
+            operations,
+            runs,
+            plans,
+            drafts,
+            decisions,
+            sessions,
+        })
+    }
     pub fn hydrate(&self, content: &Content, limit: usize) -> Result<Content> {
         let mut result = content.clone();
         if let Some(hash) = &content.blob_id {
@@ -255,6 +383,26 @@ impl Store {
         }
         Ok(result)
     }
+}
+/// 增量迁移：只做幂等 DDL，整段在事务内执行；版本号在提交后写入，
+/// 即使中途崩溃，下次打开也会从头重放（`IF NOT EXISTS` 保证可重入）。
+fn migrate(db: &mut Connection, from: i64) -> Result<()> {
+    let tx = db.transaction()?;
+    if from < 1 {
+        // v1：首个带版本号的 schema，为内容回收补按时间与引用扫描的索引。
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS blobs_created ON blobs(created_at);
+             CREATE INDEX IF NOT EXISTS snapshots_captured ON snapshots(captured_at);
+             CREATE INDEX IF NOT EXISTS review_snapshots_snapshot ON review_snapshots(snapshot_id);
+             CREATE INDEX IF NOT EXISTS decision_snapshots_snapshot ON decision_snapshots(snapshot_id);
+             CREATE INDEX IF NOT EXISTS drafts_snapshot ON message_drafts(snapshot_id);
+             CREATE INDEX IF NOT EXISTS operations_snapshot ON git_operations(snapshot_id);
+             CREATE INDEX IF NOT EXISTS context_evidence_digest ON context_evidence(digest);",
+        )?;
+    }
+    tx.commit()?;
+    db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
 }
 pub fn encode<T: Serialize>(value: &T) -> Result<String> {
     Ok(serde_json::to_string(value)?)
@@ -282,4 +430,60 @@ fn restrict_file_mode(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn user_version(db: &Connection) -> i64 {
+        db.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    fn has_index(db: &Connection, name: &str) -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn migrates_legacy_database_and_rejects_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(dir.path()).unwrap();
+            assert_eq!(user_version(&store.db), SCHEMA_VERSION);
+            assert!(has_index(&store.db, "blobs_created"));
+            assert!(has_index(&store.db, "snapshots_captured"));
+        }
+        // 模拟 1.0.0 老库：表齐全但 user_version=0，且缺 v1 索引。
+        {
+            let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+            db.execute_batch(
+                "DROP INDEX blobs_created; DROP INDEX snapshots_captured; PRAGMA user_version=0;",
+            )
+            .unwrap();
+        }
+        {
+            let store = Store::open(dir.path()).unwrap();
+            assert_eq!(user_version(&store.db), SCHEMA_VERSION);
+            assert!(has_index(&store.db, "blobs_created"));
+            assert!(has_index(&store.db, "snapshots_captured"));
+        }
+        // 更高版本必须拒绝，避免旧代码写坏新库。
+        {
+            let db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+            db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = match Store::open(dir.path()) {
+            Ok(_) => panic!("expected schema version error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "STORAGE_VERSION_TOO_NEW");
+    }
 }

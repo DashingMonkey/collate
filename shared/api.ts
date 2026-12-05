@@ -28,6 +28,7 @@ import type {
   RuleContent,
   Skill,
   SnapshotFile,
+  StorageGcStats,
   Task,
   WindowBootMode,
   Workspace,
@@ -110,6 +111,7 @@ export interface ParamsMap {
   'reports.delete': { reportId: string };
   'reports.deleteBatch': { reportIds: string[] };
   'reports.export': { reportId: string };
+  'storage.gc': EmptyParams;
   'diagrams.repair': {
     profileId: string;
     model?: string;
@@ -259,6 +261,7 @@ export interface Outputs {
   'reports.delete': null;
   'reports.deleteBatch': { deleted: number };
   'reports.export': boolean;
+  'storage.gc': StorageGcStats;
   'diagrams.repair': { source: string };
   'messages.getDraft': MessageDraft | null;
   'messages.save': MessageDraft;
