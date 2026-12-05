@@ -4,7 +4,7 @@ use crate::{
     i18n::{Locale, ai_t, collate_error, current_ai_locale, desktop_t, desktop_t_params},
     orchestrator::{
         ReviewOrchestrationState, SubagentCoordinator, SubagentCoordinatorOptions,
-        ToolExecutionOutcome, now_ms,
+        ToolExecutionOutcome, blocked_tool_notice_key, now_ms, tool_calls_blocked,
     },
     prompts::{
         ReviewMode, RuleInferSample, build_context_tools, build_readonly_tools,
@@ -14,7 +14,8 @@ use crate::{
     provider::{
         ChatMessage, CompleteOptions, ProfileConfig, RemoteModelInfo, ToolCall, ToolDefinition,
         ToolDefinitionFunction, complete, compute_effective_tool_budget,
-        contains_leaked_tool_markup, fetch_models, is_excluded,
+        contains_leaked_tool_markup, context_soft_limit_bytes, estimate_request_bytes,
+        fetch_models, is_excluded,
     },
     rules::{
         clean_code_fence, clean_streaming_code_fence, default_review_template,
@@ -2013,6 +2014,7 @@ impl Executor {
             let mut leaked_markup_retried = false;
             let mut loop_guard_triggered = false;
             let mut soft_round_limit_reached = false;
+            let mut context_soft_limit_reached = false;
             let mut last_emit_ms: u64 = 0;
 
             loop {
@@ -2031,21 +2033,32 @@ impl Executor {
                     Some(limit) => limit > 0 && lead_calls < limit,
                     None => true,
                 };
+                // 上下文接近输入预算时提前收尾：再取证只会让整轮请求被硬上限拒绝。
+                if tools_enabled
+                    && !context_soft_limit_reached
+                    && estimate_request_bytes(&messages, &lead_tools, &profile.config)
+                        >= context_soft_limit_bytes(&profile.config)
+                {
+                    context_soft_limit_reached = true;
+                }
                 let allow_tools = tools_enabled
                     && budget_allows
                     && !leaked_markup_retried
                     && !loop_guard_triggered
-                    && !soft_round_limit_reached;
+                    && !soft_round_limit_reached
+                    && !context_soft_limit_reached;
 
                 if tools_enabled
-                    && (loop_guard_triggered || soft_round_limit_reached)
+                    && (loop_guard_triggered || soft_round_limit_reached || context_soft_limit_reached)
                     && !wrap_up_prompted
                 {
                     wrap_up_prompted = true;
                     let wrap_key = if loop_guard_triggered {
                         "reportAudit.loopGuardWrapUpPrompt"
-                    } else {
+                    } else if soft_round_limit_reached {
                         "reportAudit.roundLimitWrapUpPrompt"
+                    } else {
+                        "reportAudit.contextBudgetWrapUpPrompt"
                     };
                     messages.push(ChatMessage::user(ai_t(
                         "desktop", wrap_key, &[], ai_locale,
@@ -2161,6 +2174,13 @@ impl Executor {
                             "desktop",
                             "reportAudit.limitationRoundLimitReached",
                             &[("rounds", &rounds_s)],
+                            ai_locale,
+                        ));
+                    } else if context_soft_limit_reached {
+                        final_limitations.push(ai_t(
+                            "desktop",
+                            "reportAudit.limitationContextBudgetReached",
+                            &[],
                             ai_locale,
                         ));
                     }
@@ -2343,19 +2363,19 @@ impl Executor {
                         return Err(collate_error("CANCELLED", "core.cancelled", &[]));
                     }
                     let exceeded = effective_max_tool_calls.is_some_and(|lim| lead_calls >= lim);
-                    if leaked_markup_retried
-                        || loop_guard_triggered
-                        || soft_round_limit_reached
-                        || exceeded
-                    {
+                    if tool_calls_blocked(
+                        leaked_markup_retried,
+                        loop_guard_triggered,
+                        soft_round_limit_reached,
+                        context_soft_limit_reached,
+                        exceeded,
+                    ) {
                         round_budget_blocked_calls += 1;
-                        let blocked_key = if loop_guard_triggered {
-                            "reportAudit.loopGuardNotice"
-                        } else if soft_round_limit_reached {
-                            "reportAudit.roundLimitNotice"
-                        } else {
-                            "reportAudit.leakedMarkupRetryPrompt"
-                        };
+                        let blocked_key = blocked_tool_notice_key(
+                            loop_guard_triggered,
+                            soft_round_limit_reached,
+                            context_soft_limit_reached,
+                        );
                         round_outcomes[i] = json!({
                             "notice": ai_t("desktop", blocked_key, &[], ai_locale),
                         })

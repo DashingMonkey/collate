@@ -117,6 +117,24 @@ fn join_git<T>(handle: thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
         )
     })?
 }
+
+/// 实现依赖 `--path-format=absolute`（Git 2.31+）、`--pathspec-from-file`（2.25+）
+/// 与 `git log --stdin`；低于该版本时直接给出明确提示，避免运行期零散失败。
+const MIN_GIT_VERSION: (u32, u32) = (2, 31);
+
+fn parse_git_version(raw: &str) -> Option<(u32, u32)> {
+    let rest = raw.trim().strip_prefix("git version ")?;
+    let version = rest.split_whitespace().next()?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+fn git_version_supported(raw: &str) -> bool {
+    parse_git_version(raw).is_some_and(|version| version >= MIN_GIT_VERSION)
+}
+
 impl Git {
     pub fn locate(custom: Option<&str>) -> Result<Self> {
         let mut candidates = Vec::new();
@@ -144,6 +162,7 @@ impl Git {
                 ]);
             }
         }
+        let mut too_old: Option<String> = None;
         for candidate in candidates {
             if !candidate.is_absolute() || !candidate.is_file() {
                 continue;
@@ -160,9 +179,21 @@ impl Git {
             ) {
                 let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if out.success && version.starts_with("git version ") {
-                    return Ok(Self { version, ..git });
+                    if git_version_supported(&version) {
+                        return Ok(Self { version, ..git });
+                    }
+                    too_old.get_or_insert(version);
                 }
             }
+        }
+        if let Some(current) = too_old {
+            let required = format!("{}.{}", MIN_GIT_VERSION.0, MIN_GIT_VERSION.1);
+            return Err(AppError::i18n(
+                "GIT_VERSION_TOO_OLD",
+                "git.versionTooOld",
+                format!("Git 版本过低（当前 {current}），需要 {required} 或更高版本"),
+            )
+            .with_params([("current", current), ("required", required)]));
         }
         Err(if custom.is_some() {
             AppError::i18n(
@@ -576,6 +607,25 @@ impl Git {
         ))
     }
 
+    /// `reset --hard` 会丢弃的已跟踪改动（暂存 + 未暂存，不含未跟踪文件）。
+    /// 与 `git diff HEAD --name-only` 一致；冲突条目同样计入。
+    pub fn dirty_tracked(&self, root: &Path) -> Result<Vec<String>> {
+        let out = self.run(
+            root,
+            &["diff", "--name-only", "-z", "--no-ext-diff", "HEAD"],
+            None,
+            false,
+        )?;
+        if !out.success {
+            return Err(git_error(&out.stderr));
+        }
+        Ok(out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
     pub fn upstream(&self, root: &Path) -> Option<Upstream> {
         self.upstream_with_branch(root, self.branch(root))
     }
@@ -1795,6 +1845,22 @@ mod regression_tests {
                 "expected protected by JobObject: {protected:?}"
             );
         }
+    }
+    #[test]
+    fn git_version_gate_accepts_supported_and_rejects_old() {
+        assert_eq!(
+            parse_git_version("git version 2.55.0.windows.3"),
+            Some((2, 55))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.39.3 (Apple Git-145)"),
+            Some((2, 39))
+        );
+        assert_eq!(parse_git_version("git version 3.0.0"), Some((3, 0)));
+        assert_eq!(parse_git_version("nonsense"), None);
+        assert!(git_version_supported("git version 2.31.0"));
+        assert!(!git_version_supported("git version 2.30.9"));
+        assert!(!git_version_supported("git version 1.8.3.1"));
     }
     #[test]
     fn parse_status_v2_extracts_branch_headers_and_ab() {

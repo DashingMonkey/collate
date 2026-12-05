@@ -63,6 +63,29 @@ export function ResetConfirmModal({
         <p className="git-modal-note danger">
           {t(isHard ? 'workbench:gitModals.hardResetNote' : 'workbench:gitModals.softResetNote')}
         </p>
+        {isHard && target.discardPaths.length > 0 && (
+          <>
+            <p className="git-modal-note danger">
+              {t('workbench:gitModals.hardResetDirtyNote', {
+                count: target.discardPaths.length,
+              })}
+            </p>
+            <ul className="git-modal-path-list">
+              {target.discardPaths.slice(0, 5).map((path) => (
+                <li key={path} title={path}>
+                  {path}
+                </li>
+              ))}
+            </ul>
+            {target.discardPaths.length > 5 && (
+              <p className="git-modal-note warn">
+                {t('workbench:gitModals.hardResetDirtyMore', {
+                  count: target.discardPaths.length - 5,
+                })}
+              </p>
+            )}
+          </>
+        )}
       </div>
       <footer className="git-modal-foot">
         <button type="button" className="btn" data-modal-safe-action disabled={busy} onClick={handleClose}>
@@ -72,7 +95,9 @@ export function ResetConfirmModal({
           {busy ? <span className="spinner sm" /> : <RotateCcw size={13} />}
           {busy
             ? t('workbench:gitModals.executing')
-            : t(isHard ? 'workbench:gitModals.runHardReset' : 'workbench:gitModals.runSoftReset')}
+            : isHard && target.discardPaths.length > 0
+              ? t('workbench:gitModals.runHardResetDirty', { count: target.discardPaths.length })
+              : t(isHard ? 'workbench:gitModals.runHardReset' : 'workbench:gitModals.runSoftReset')}
         </button>
       </footer>
     </dialog>

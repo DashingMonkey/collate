@@ -98,6 +98,7 @@ import {
   nextPollDelayMs,
   nextSessionFailures,
   positionContextMenu,
+  resetDiscardPaths,
   resolveActiveReportId,
   resolveCompletionSwitch,
   resolveShiftAnchor,
@@ -1010,6 +1011,7 @@ function RepositoryChanges({
                         branchName: status.branchName || 'detached HEAD',
                         headOid: status.expected.headOid,
                         mode: 'soft',
+                        discardPaths: [],
                       });
                     }}
                   >
@@ -1027,6 +1029,7 @@ function RepositoryChanges({
                         branchName: status.branchName || 'detached HEAD',
                         headOid: status.expected.headOid,
                         mode: 'hard',
+                        discardPaths: resetDiscardPaths(status.entries),
                       });
                     }}
                   >
@@ -2941,10 +2944,12 @@ export default function App() {
           operationId: crypto.randomUUID(),
           mode: target.mode,
           expectedHeadOid: target.headOid,
+          confirmDiscard: target.mode === 'hard' && target.discardPaths.length > 0,
+          confirmDiscardCount: target.discardPaths.length,
         }),
       );
       useApp.setState((s) => ({ operations: { ...s.operations, [target.repoId]: result } }));
-      await store.refresh(target.repoId);
+      await store.refresh(target.repoId).catch(() => {});
       if (result.state === 'completed') {
         setResetTarget(null);
         clearPushFailForRepo(target.repoId);
@@ -2957,6 +2962,26 @@ export default function App() {
             : i18n.t('workbench:changes.resetSoftDone', { short }),
         );
       } else {
+        if (result.error?.code === 'WORKTREE_DIRTY') {
+          // 打开弹窗时的状态快照已过期：留在弹窗里，用刷新后的清单让用户再次确认。
+          const fresh = useApp.getState().statuses[target.repoId];
+          if (fresh) {
+            setResetTarget({
+              ...target,
+              headOid: fresh.expected.headOid ?? target.headOid,
+              discardPaths: resetDiscardPaths(fresh.entries),
+            });
+          }
+          store.notify(
+            'error',
+            result.error ? formatAppError(result.error, i18n.t) : i18n.t('workbench:changes.resetFailed'),
+            {
+              id: `op:${result.id}`,
+              title: i18n.t('workbench:changes.resetFailedTitle', { name: target.repoName }),
+            },
+          );
+          return;
+        }
         setResetTarget(null);
         store.notify(
           'error',

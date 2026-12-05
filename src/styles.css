@@ -1193,6 +1193,27 @@ svg {
   background: var(--warn-soft);
   border: 1px solid var(--warn-border);
 }
+.git-modal-path-list {
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow: auto;
+  border: 1px solid var(--line-mid);
+  border-radius: var(--r-sm);
+  background: var(--input-bg);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+}
+.git-modal-path-list li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .git-modal-detail-wrap {
   border: 1px solid var(--line-mid);
   border-radius: var(--r-sm);

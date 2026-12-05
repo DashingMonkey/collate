@@ -85,7 +85,14 @@ export interface ParamsMap {
   'git.fetch': OpParams;
   'git.pull': OpParams & { strategy?: 'ff-only' | 'merge' | 'rebase' };
   'git.push': OpParams & { retryOperationId?: string };
-  'git.reset': OpParams & { mode: 'soft' | 'hard'; expectedHeadOid: string };
+  'git.reset': OpParams & {
+    mode: 'soft' | 'hard';
+    expectedHeadOid: string;
+    /** Hard Reset 在存在已跟踪未提交改动时必须显式确认。 */
+    confirmDiscard?: boolean;
+    /** 确认时展示的待丢弃文件数；实际更多时后端按未确认处理。 */
+    confirmDiscardCount?: number;
+  };
   'snapshot.diff': { snapshotId: string; pathKey: string };
   'reviews.start': WorkspaceParams & {
     repositories: ReviewTarget[];

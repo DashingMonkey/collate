@@ -48,7 +48,7 @@ npm run dev
 npm run build
 ```
 
-Bundles the desktop app: `target/release/bundle/macos/Collate.app` and a `.dmg` on macOS, `target/release/Collate.exe` plus an NSIS installer on Windows. Release builds reuse the system WebView (WKWebView / WebView2) and statically link the review engine, so the binary stays well under 30 MB.
+Bundles the desktop app: `target/release/bundle/macos/Collate.app` on macOS (the `.dmg` is produced separately in CI via `hdiutil`), `target/release/Collate.exe` plus an NSIS installer on Windows. Release builds reuse the system WebView (WKWebView / WebView2) and statically link the review engine, so the binary stays well under 30 MB.
 
 ### Platform support
 
@@ -73,7 +73,7 @@ The interface ships in Chinese as well — see the [Chinese README](README.zh-CN
 - **Reports you can audit later** — archived as Markdown with Mermaid diagrams, stored next to the immutable snapshot that produced them.
 - **Streaming commit messages** — generated against your repository rules, stop in place, restore the previous draft in one click.
 - **Safe Git writes** — normal `git commit` with hooks and signing preserved; `HEAD` and index tree verified before and after; non-force pushes pinned to a verified OID; no silent rollback or replay on failure.
-- **Local credential vault** — provider keys sealed with AES-256-GCM in the OS keychain–backed store, never written to settings files.
+- **Local credential vault** — provider keys sealed with AES-256-GCM in a local envelope store under the app data directory (`secrets/`), with the master key `vault.key` alongside the ciphertext and readable only by the current user. Keys never enter settings files or the renderer. This protects against copied settings and backups, not against other processes running as the same OS user.
 - **Bilingual, light and dark** — Chinese and English UI following the system language, with Alabaster (light) and Obsidian (dark) themes plus alternate accent colors.
 
 ## Project layout

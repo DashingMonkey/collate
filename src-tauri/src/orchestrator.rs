@@ -6,7 +6,7 @@ use crate::{
     },
     provider::{
         ChatMessage, CompleteOptions, ProfileConfig, ToolCall, ToolDefinition, complete,
-        contains_leaked_tool_markup,
+        contains_leaked_tool_markup, context_soft_limit_bytes, estimate_request_bytes,
     },
 };
 use collate_core::error::AppError;
@@ -214,13 +214,42 @@ fn is_fatal_provider_error(err: &AppError, cancel: &CancellationToken) -> bool {
     if cancel.is_cancelled() {
         return true;
     }
-    if matches!(
-        err.code.as_str(),
-        "CANCELLED" | "AUTH_REQUIRED" | "RATE_LIMITED"
-    ) {
-        return true;
+    // 鉴权失败是全局配置问题，继续跑其他车道只会重复失败；限流与单车道预算超限
+    // 交给调用方做车道级降级，保留兄弟车道已产出的证据。
+    matches!(err.code.as_str(), "CANCELLED" | "AUTH_REQUIRED")
+}
+
+/// 本轮是否应拒绝模型返回的工具调用。主车道与子代理共用同一判定，
+/// 避免 `allow_tools` 已禁用而逐条执行仍放行的漏洞。
+pub fn tool_calls_blocked(
+    leaked_markup_retried: bool,
+    loop_guard_triggered: bool,
+    soft_round_limit_reached: bool,
+    context_soft_limit_reached: bool,
+    exceeded_budget: bool,
+) -> bool {
+    leaked_markup_retried
+        || loop_guard_triggered
+        || soft_round_limit_reached
+        || context_soft_limit_reached
+        || exceeded_budget
+}
+
+/// 被拒绝的工具调用回填哪种提示；与 `tool_calls_blocked` 的优先级保持一致。
+pub fn blocked_tool_notice_key(
+    loop_guard_triggered: bool,
+    soft_round_limit_reached: bool,
+    context_soft_limit_reached: bool,
+) -> &'static str {
+    if loop_guard_triggered {
+        "reportAudit.loopGuardNotice"
+    } else if soft_round_limit_reached {
+        "reportAudit.roundLimitNotice"
+    } else if context_soft_limit_reached {
+        "reportAudit.contextBudgetNotice"
+    } else {
+        "reportAudit.leakedMarkupRetryPrompt"
     }
-    err.code == "CONTENT_LIMIT" && err.i18n_key.as_deref() == Some("provider.inputBudgetExceeded")
 }
 
 pub type ToolExecFn = Arc<
@@ -813,6 +842,7 @@ async fn run_single_subagent(
     let mut leaked_markup_retried = false;
     let mut loop_guard_triggered = false;
     let mut soft_round_limit_reached = false;
+    let mut context_soft_limit_reached = false;
 
     let inner: Result<ToolExecutionOutcome, AppError> = async {
         loop {
@@ -837,21 +867,32 @@ async fn run_single_subagent(
             {
                 soft_round_limit_reached = true;
             }
+            // 上下文接近输入预算时提前收尾：再取证只会让整轮请求被硬上限拒绝。
+            if opts.profile_config.max_tool_calls > 0
+                && !context_soft_limit_reached
+                && estimate_request_bytes(&messages, &opts.readonly_tools, &opts.profile_config)
+                    >= context_soft_limit_bytes(&opts.profile_config)
+            {
+                context_soft_limit_reached = true;
+            }
             let allow_tools = opts.profile_config.max_tool_calls > 0
                 && budget_allows
                 && !leaked_markup_retried
                 && !loop_guard_triggered
-                && !soft_round_limit_reached;
+                && !soft_round_limit_reached
+                && !context_soft_limit_reached;
 
             if opts.profile_config.max_tool_calls > 0
-                && (loop_guard_triggered || soft_round_limit_reached)
+                && (loop_guard_triggered || soft_round_limit_reached || context_soft_limit_reached)
                 && !wrap_up_prompted
             {
                 wrap_up_prompted = true;
                 let wrap_key = if loop_guard_triggered {
                     "reportAudit.loopGuardWrapUpPrompt"
-                } else {
+                } else if soft_round_limit_reached {
                     "reportAudit.roundLimitWrapUpPrompt"
+                } else {
+                    "reportAudit.contextBudgetWrapUpPrompt"
                 };
                 messages.push(ChatMessage::user(ai_t(
                     "desktop",
@@ -960,19 +1001,19 @@ async fn run_single_subagent(
                     return Err(collate_error("CANCELLED", "core.cancelled", &[]));
                 }
                 let exceeded_budget = max_sub_calls.is_some_and(|lim| sub_calls >= lim);
-                if leaked_markup_retried
-                    || loop_guard_triggered
-                    || soft_round_limit_reached
-                    || exceeded_budget
-                {
+                if tool_calls_blocked(
+                    leaked_markup_retried,
+                    loop_guard_triggered,
+                    soft_round_limit_reached,
+                    context_soft_limit_reached,
+                    exceeded_budget,
+                ) {
                     round_budget_blocked_calls += 1;
-                    let blocked_key = if loop_guard_triggered {
-                        "reportAudit.loopGuardNotice"
-                    } else if soft_round_limit_reached {
-                        "reportAudit.roundLimitNotice"
-                    } else {
-                        "reportAudit.leakedMarkupRetryPrompt"
-                    };
+                    let blocked_key = blocked_tool_notice_key(
+                        loop_guard_triggered,
+                        soft_round_limit_reached,
+                        context_soft_limit_reached,
+                    );
                     messages.push(ChatMessage::tool(
                         tc.id,
                         json!({
@@ -1163,6 +1204,38 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn rate_limit_and_budget_errors_fail_one_lane_only() {
+        let cancel = CancellationToken::new();
+        let rate = collate_error("RATE_LIMITED", "provider.rateLimited", &[]);
+        let budget = collate_error("CONTENT_LIMIT", "provider.inputBudgetExceeded", &[]);
+        let auth = collate_error("AUTH_REQUIRED", "provider.authFailed", &[]);
+        assert!(!is_fatal_provider_error(&rate, &cancel));
+        assert!(!is_fatal_provider_error(&budget, &cancel));
+        assert!(is_fatal_provider_error(&auth, &cancel));
+        cancel.cancel();
+        assert!(is_fatal_provider_error(&rate, &cancel));
+    }
+
+    #[test]
+    fn context_budget_blocks_tool_calls_and_maps_notice() {
+        assert!(!tool_calls_blocked(false, false, false, false, false));
+        assert!(tool_calls_blocked(false, false, false, true, false));
+        assert!(tool_calls_blocked(false, false, false, false, true));
+        assert_eq!(
+            blocked_tool_notice_key(false, false, true),
+            "reportAudit.contextBudgetNotice"
+        );
+        assert_eq!(
+            blocked_tool_notice_key(false, true, true),
+            "reportAudit.roundLimitNotice"
+        );
+        assert_eq!(
+            blocked_tool_notice_key(true, true, true),
+            "reportAudit.loopGuardNotice"
+        );
+    }
 
     #[test]
     fn validates_spawn_subagent_arguments() {

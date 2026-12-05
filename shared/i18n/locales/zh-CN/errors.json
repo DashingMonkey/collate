@@ -151,7 +151,9 @@
     "pullStrategyRequired": "本地与远端已分叉且未配置 Pull 策略，请选择 merge、rebase 或 ff-only",
     "invalidResetMode": "Reset 模式仅支持 soft 或 hard",
     "headMovedBeforeReset": "HEAD 已不在目标提交上（当前 {{current}}，期望 {{expected}}），已取消撤销以免误撤其他提交",
+    "hardResetDirty": "工作区有 {{count}} 个已跟踪文件存在未提交修改，Hard Reset 会一并丢弃；确认后重试",
     "noParentCommit": "没有上一个提交可以回退（这是仓库的第一个提交）",
+    "versionTooOld": "Git 版本过低（当前 {{current}}），需要 {{required}} 或更高版本，请升级后重试",
     "emptyRepositoryForHead": "仓库尚无提交，无法按 HEAD 版本读取",
     "repoEmptyForHead": "仓库 {{repo}} 尚无提交，无法按 HEAD 版本审查，请切换为工作区文件"
   },

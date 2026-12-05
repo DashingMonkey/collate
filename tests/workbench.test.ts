@@ -54,6 +54,7 @@ import {
   reportSubagentCount,
   reportTargetSummary,
   reportTitle,
+  resetDiscardPaths,
   resizeAdjacentPaneWeights,
   resolveAccent,
   resolveActiveReportId,
@@ -280,6 +281,30 @@ describe('change entry classification handles partial staging (MM)', () => {
     const searched = buildChangeGroups([entry('M', '.')], 'service');
     expect(searched.map((g) => [g.id, g.matchedFiles.length])).toEqual([['index', 1]]);
     expect(buildChangeGroups([entry('M', '.')], 'not-found')).toEqual([]);
+  });
+});
+
+describe('hard reset preview lists only tracked changes', () => {
+  const entry = (indexStatus: string, worktreeStatus: string, displayPath: string): ChangeEntry => ({
+    ...change,
+    indexStatus,
+    worktreeStatus,
+    displayPath,
+  });
+
+  it('keeps staged, unstaged and conflicted files but drops untracked ones', () => {
+    expect(
+      resetDiscardPaths([
+        entry('M', '.', 'staged.ts'),
+        entry('.', 'M', 'unstaged.ts'),
+        entry('M', 'M', 'partial.ts'),
+        entry('?', '?', 'new-file.ts'),
+      ]),
+    ).toEqual(['staged.ts', 'unstaged.ts', 'partial.ts']);
+  });
+
+  it('returns nothing for a clean worktree', () => {
+    expect(resetDiscardPaths([])).toEqual([]);
   });
 });
 

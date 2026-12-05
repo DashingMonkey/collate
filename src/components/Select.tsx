@@ -237,6 +237,11 @@ export function Select({
       e.preventDefault();
       if (options[active]) choose(options[active].value, true);
     } else if (e.key === 'Escape' || e.key === 'Tab') {
+      if (e.key === 'Escape') {
+        // 与 WAI-ARIA combobox 一致：Escape 只关闭下拉，不再触发外层 <dialog> 的 cancel。
+        e.preventDefault();
+        e.stopPropagation();
+      }
       closeMenu(e.key === 'Escape', true);
     }
   }

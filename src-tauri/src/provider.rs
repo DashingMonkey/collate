@@ -1,5 +1,6 @@
 use crate::i18n::{collate_error, error_t};
 use collate_core::error::AppError;
+use rand::Rng;
 use regex::Regex;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,11 @@ pub const MIN_TOTAL_STREAM_TIMEOUT_MS: u64 = 600_000;
 const SSE_PENDING_LIMIT_BYTES: usize = 1024 * 1024;
 const MODELS_RESPONSE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOOL_ARGS_BYTES: usize = 65_536;
+/// 与主流 SDK 一致：1 次首发 + 2 次重试，只覆盖首字节到达前的失败。
+const MAX_COMPLETION_ATTEMPTS: u32 = 3;
+const RETRY_BASE_MS: u64 = 400;
+const RETRY_MAX_MS: u64 = 8_000;
+const RETRY_AFTER_MAX_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallFunction {
@@ -583,6 +589,93 @@ pub fn uses_max_completion_tokens(provider: &str, model: &str) -> bool {
         || matches_prefix("o4")
 }
 
+/// 构造 Chat Completions 请求体；`complete` 与上下文水位估算共用同一口径。
+fn build_request(
+    config: &ProfileConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+) -> Value {
+    let max_tokens_key = if uses_max_completion_tokens(&config.provider, &config.model) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let mut request = json!({
+        "model": config.model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(obj) = request.as_object_mut() {
+        obj.insert(max_tokens_key.to_string(), json!(config.max_output_tokens));
+        if !tools.is_empty() {
+            obj.insert(
+                "tools".to_string(),
+                serde_json::to_value(tools).unwrap_or(Value::Null),
+            );
+            obj.insert("tool_choice".to_string(), json!("auto"));
+        }
+        if config.provider != "compatible" && config.thinking != "default" {
+            obj.insert("thinking".to_string(), json!({ "type": config.thinking }));
+        }
+    }
+    request
+}
+
+/// 请求体的近似字节数，用于调用前的上下文水位判断；硬上限仍由 `complete` 把关。
+pub fn estimate_request_bytes(
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    config: &ProfileConfig,
+) -> usize {
+    serde_json::to_string(&build_request(config, messages, tools))
+        .map(|body| body.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// 上下文软水位：达到输入预算的 80% 时停止取证，要求模型收尾。
+/// 留出的 20% 用于收尾轮本身与工具结果的最后增量，硬上限仍由 `complete` 把关。
+pub fn context_soft_limit_bytes(config: &ProfileConfig) -> usize {
+    config.max_input_bytes.saturating_mul(4) / 5
+}
+
+fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|secs| secs.saturating_mul(1000).min(RETRY_AFTER_MAX_MS))
+}
+
+/// 指数退避 + 抖动；服务端给出 `Retry-After` 时优先遵循。
+fn retry_backoff_ms(attempt: u32, retry_after_ms: Option<u64>) -> u64 {
+    if let Some(ms) = retry_after_ms {
+        return ms;
+    }
+    let base = RETRY_BASE_MS
+        .saturating_mul(1u64 << attempt.min(5))
+        .min(RETRY_MAX_MS);
+    let jitter = rand::thread_rng().gen_range(0..=(base / 4).max(1));
+    base + jitter
+}
+
+fn retry_delay_fits(delay_ms: u64, deadline: Instant) -> bool {
+    Instant::now() + Duration::from_millis(delay_ms) < deadline
+}
+
+async fn wait_retry(delay_ms: u64, cancel: &CancellationToken) -> Result<(), AppError> {
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            Err(collate_error("CANCELLED", "core.cancelled", &[]))
+        }
+        _ = sleep(Duration::from_millis(delay_ms)) => Ok(()),
+    }
+}
+
 pub async fn complete<F>(
     config: &ProfileConfig,
     key: &str,
@@ -615,30 +708,7 @@ where
         .total_timeout_ms
         .unwrap_or_else(|| (idle_timeout_ms.saturating_mul(3)).max(MIN_TOTAL_STREAM_TIMEOUT_MS));
 
-    let max_tokens_key = if uses_max_completion_tokens(&config.provider, &config.model) {
-        "max_completion_tokens"
-    } else {
-        "max_tokens"
-    };
-    let mut request = json!({
-        "model": config.model,
-        "messages": messages,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
-    if let Some(obj) = request.as_object_mut() {
-        obj.insert(max_tokens_key.to_string(), json!(config.max_output_tokens));
-        if !tools.is_empty() {
-            obj.insert(
-                "tools".to_string(),
-                serde_json::to_value(tools).unwrap_or(Value::Null),
-            );
-            obj.insert("tool_choice".to_string(), json!("auto"));
-        }
-        if config.provider != "compatible" && config.thinking != "default" {
-            obj.insert("thinking".to_string(), json!({ "type": config.thinking }));
-        }
-    }
+    let request = build_request(config, messages, tools);
     let body = serde_json::to_string(&request)
         .map_err(|e| AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string()))?;
     if body.len() > config.max_input_bytes {
@@ -651,33 +721,83 @@ where
 
     let url = endpoint(&config.base_url)?;
     let client = http_client()?;
-    let mut req = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .body(body);
-    if !key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {key}"));
-    }
 
     let idle_dur = Duration::from_millis(idle_timeout_ms);
     let total_deadline = Instant::now() + Duration::from_millis(total_timeout_ms);
 
-    let response = tokio::select! {
-        _ = cancel.cancelled() => {
+    // 只在首字节到达前重试：连接失败、首字节超时、429 与 5xx。
+    // 一旦开始接收 SSE，就不再重试，避免把半份输出拼接成错误结果。
+    let mut attempt: u32 = 0;
+    let response = loop {
+        if cancel.is_cancelled() {
             return Err(collate_error("CANCELLED", "core.cancelled", &[]));
         }
-        _ = sleep(idle_dur) => {
-            return Err(collate_error("NETWORK_ERROR", "provider.requestTimeout", &[]));
+        let remaining = total_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(collate_error(
+                "NETWORK_ERROR",
+                "provider.requestTimeout",
+                &[],
+            ));
         }
-        _ = sleep_until(total_deadline) => {
-            return Err(collate_error("NETWORK_ERROR", "provider.requestTimeout", &[]));
+        let mut req = client
+            .post(url.clone())
+            .header("Content-Type", "application/json")
+            .body(body.clone());
+        if !key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {key}"));
         }
-        res = req.send() => {
-            match res {
-                Ok(resp) => resp,
-                Err(_) => {
-                    return Err(collate_error("NETWORK_ERROR", "provider.requestConnectFailed", &[]));
+        let wait = idle_dur.min(remaining);
+        let sent = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+            _ = sleep(wait) => None,
+            res = req.send() => Some(res),
+        };
+        match sent {
+            Some(Ok(resp)) => {
+                let status = resp.status().as_u16();
+                if retryable_status(status) && attempt + 1 < MAX_COMPLETION_ATTEMPTS {
+                    let delay = retry_backoff_ms(attempt + 1, parse_retry_after_ms(resp.headers()));
+                    if retry_delay_fits(delay, total_deadline) {
+                        attempt += 1;
+                        drop(resp);
+                        wait_retry(delay, cancel).await?;
+                        continue;
+                    }
                 }
+                break resp;
+            }
+            Some(Err(_)) => {
+                if attempt + 1 < MAX_COMPLETION_ATTEMPTS {
+                    let delay = retry_backoff_ms(attempt + 1, None);
+                    if retry_delay_fits(delay, total_deadline) {
+                        attempt += 1;
+                        wait_retry(delay, cancel).await?;
+                        continue;
+                    }
+                }
+                return Err(collate_error(
+                    "NETWORK_ERROR",
+                    "provider.requestConnectFailed",
+                    &[],
+                ));
+            }
+            None => {
+                if attempt + 1 < MAX_COMPLETION_ATTEMPTS {
+                    let delay = retry_backoff_ms(attempt + 1, None);
+                    if retry_delay_fits(delay, total_deadline) {
+                        attempt += 1;
+                        wait_retry(delay, cancel).await?;
+                        continue;
+                    }
+                }
+                return Err(collate_error(
+                    "NETWORK_ERROR",
+                    "provider.requestTimeout",
+                    &[],
+                ));
             }
         }
     };
@@ -1185,6 +1305,60 @@ mod tests {
                 "expected max_tokens for ({provider}, {model})"
             );
         }
+    }
+
+    #[test]
+    fn estimate_request_bytes_tracks_context_growth() {
+        let cfg = test_config("http://127.0.0.1:1".into());
+        let base = estimate_request_bytes(&[ChatMessage::user("hi")], &[], &cfg);
+        let grown = estimate_request_bytes(
+            &[ChatMessage::user("hi"), ChatMessage::user("x".repeat(4000))],
+            &[],
+            &cfg,
+        );
+        assert!(grown >= base + 4000);
+        assert!(context_soft_limit_bytes(&cfg) < cfg.max_input_bytes);
+    }
+
+    #[tokio::test]
+    async fn complete_retries_rate_limit_before_first_byte() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(sock);
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let cfg = test_config(format!("http://{addr}"));
+        let cancel = CancellationToken::new();
+        let comp = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("hi")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comp.message.content.as_deref(), Some("ok"));
+        server.await.unwrap();
     }
 
     #[tokio::test]

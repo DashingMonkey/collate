@@ -909,6 +909,13 @@ export interface ResetTarget {
   branchName: string;
   headOid: string;
   mode: 'soft' | 'hard';
+  /** Hard Reset 会一并丢弃的已跟踪改动；Soft Reset 为空。 */
+  discardPaths: string[];
+}
+
+/** Hard Reset 会丢弃的已跟踪改动（未跟踪文件不受影响）。 */
+export function resetDiscardPaths(entries: RepositoryStatus['entries']): string[] {
+  return entries.filter((entry) => entry.indexStatus !== '?').map((entry) => entry.displayPath);
 }
 
 export interface PushFailContext {

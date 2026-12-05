@@ -635,6 +635,29 @@ impl Service {
                 "没有上一个提交可以回退（这是仓库的第一个提交）",
             ));
         }
+        // Hard Reset 会清空已跟踪文件的未提交修改（暂存与未暂存），且不在 reflog 里。
+        // 与主流 Git 客户端一致：先统计并显式确认，未确认时不动仓库。
+        if mode == "hard" {
+            let dirty = git.dirty_tracked(&paths.root)?;
+            let confirmed = p
+                .get("confirmDiscard")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            // 前端确认时看到的文件数；实际更多说明状态快照已过期，按未确认处理。
+            let confirmed_count = p.get("confirmDiscardCount").and_then(Value::as_u64);
+            let under_confirmed = confirmed_count.is_some_and(|count| dirty.len() as u64 > count);
+            if !dirty.is_empty() && (!confirmed || under_confirmed) {
+                let count = dirty.len().to_string();
+                return Err(AppError::i18n(
+                    "WORKTREE_DIRTY",
+                    "git.hardResetDirty",
+                    format!(
+                        "工作区有 {count} 个已跟踪文件存在未提交修改，Hard Reset 会一并丢弃，已取消执行"
+                    ),
+                )
+                .with_params([("count", count)]));
+            }
+        }
         self.store.db.execute(
             "UPDATE git_operations SET expected_head_oid=?1,updated_at=?2 WHERE id=?3",
             params![expected_head, now(), op],

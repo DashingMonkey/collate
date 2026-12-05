@@ -48,7 +48,7 @@ npm run dev
 npm run build
 ```
 
-打包桌面应用：macOS 产出 `target/release/bundle/macos/Collate.app` 与 `.dmg`，Windows 产出 `target/release/Collate.exe` 与 NSIS 安装包。Release 构建复用系统 WebView（WKWebView / WebView2），审查引擎静态链接进二进制，产物体积远小于 30 MB。
+打包桌面应用：macOS 产出 `target/release/bundle/macos/Collate.app`（`.dmg` 由 CI 用 `hdiutil` 另行制作），Windows 产出 `target/release/Collate.exe` 与 NSIS 安装包。Release 构建复用系统 WebView（WKWebView / WebView2），审查引擎静态链接进二进制，产物体积远小于 30 MB。
 
 ### 平台说明
 
@@ -73,7 +73,7 @@ npm run build
 - **可回看的报告**：以 Markdown + Mermaid 归档，与产生它的不可变快照一同保存，事后可逐条追溯。
 - **流式提交消息**：按仓库规则生成，可原位停止，一键恢复上一版草稿。
 - **安全的 Git 写操作**：常规 `git commit` 保留 hooks 与签名；提交前后校验 `HEAD` 与索引树；非强制推送固定已验证 OID；异常不自动回滚或重放。
-- **本地凭据库**：模型密钥以 AES-256-GCM 加密存放在系统凭据库中，不写入设置文件。
+- **本地凭据库**：模型密钥以 AES-256-GCM 加密存放在应用数据目录的本地信封库（`secrets/`）中，主密钥 `vault.key` 与密文同目录、仅当前用户可读；Key 不写入设置文件，也不回传渲染进程。防护边界是误拷与设置文件泄露，不隔离同一系统用户下的其他进程。
 - **中英双语与主题**：界面语言跟随系统，可选 Alabaster 浅色与 Obsidian 深色主题，并支持切换强调色。
 
 ## 工程结构

@@ -2,19 +2,22 @@ use collate_core::{service::Service, util::id};
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 use tempfile::TempDir;
 
 struct Fixture {
-    _tmp: TempDir,
     workspace: PathBuf,
     repo: PathBuf,
     data: PathBuf,
     service: Service,
     ws: String,
     rid: String,
+    // 必须最后声明：字段按声明顺序析构，TempDir 要在 Service（SQLite 连接）关闭后再删目录，
+    // 否则 Windows 上会因文件被占用而遗留临时目录。
+    _tmp: TempDir,
 }
 fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -66,13 +69,13 @@ impl Fixture {
             .unwrap();
         let rid = repos[0]["id"].as_str().unwrap().into();
         Self {
-            _tmp: tmp,
             workspace,
             repo,
             data,
             service,
             ws,
             rid,
+            _tmp: tmp,
         }
     }
     fn call(&mut self, m: &str, p: Value) -> Value {
@@ -499,6 +502,41 @@ fn rename_diff_retains_old_side_and_first_parent_merge_is_consistent() {
             .any(|c| c["subject"] == "feature")
     );
 }
+#[test]
+fn history_scope_all_reads_many_refs_from_stdin() {
+    let mut f = Fixture::new(true);
+    // 800 个 ref 拼进 argv 约 33KB，超过 Windows 32K 命令行上限；改走 --stdin 后应正常。
+    let mut stream = String::new();
+    for i in 0..800 {
+        let msg = format!("root-{i:03}");
+        stream.push_str(&format!(
+            "commit refs/heads/b{i}\ncommitter Collate <c@e.invalid> {} +0000\ndata {}\n{msg}\n",
+            1_700_000_000 + i,
+            msg.len()
+        ));
+    }
+    let mut child = Command::new("git")
+        .current_dir(&f.repo)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let history = f.call(
+        "git.history",
+        json!({"repoId":f.rid,"scope":"all","generation":1}),
+    );
+    assert_eq!(history["commits"].as_array().unwrap().len(), 100);
+    assert!(history["nextCursor"].is_string());
+}
+
 #[test]
 fn linked_worktrees_have_independent_ids_and_shared_common_dir() {
     let mut f = Fixture::new(true);
@@ -1424,6 +1462,66 @@ fn reset_hard_undoes_last_commit_and_discards_changes() {
     assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), initial_head);
     assert_eq!(fs::read_to_string(f.repo.join("file.txt")).unwrap(), "v1\n");
     assert_eq!(git(&f.repo, &["status", "--short"]), "");
+}
+
+#[test]
+fn reset_hard_requires_confirmation_before_discarding_tracked_changes() {
+    let mut f = Fixture::new(true);
+    let initial_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    f.staged("v2\n");
+    git(&f.repo, &["commit", "-m", "second"]);
+    let second_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    // 提交后继续修改同一个已跟踪文件（未暂存），Hard Reset 会一并丢弃。
+    fs::write(f.repo.join("file.txt"), "v3\n").unwrap();
+
+    let refused = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": second_head,
+        }),
+    );
+    assert_eq!(refused["state"], "failed", "{refused}");
+    assert_eq!(refused["error"]["code"], "WORKTREE_DIRTY");
+    assert_eq!(refused["error"]["params"]["count"], "1");
+    // 未确认时 HEAD 与工作区都保持原样。
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), second_head);
+    assert_eq!(fs::read_to_string(f.repo.join("file.txt")).unwrap(), "v3\n");
+
+    // 只确认了 0 个文件（打开弹窗后又有文件变脏）时仍拒绝，避免丢弃用户没看到的改动。
+    let stale = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": second_head,
+            "confirmDiscard": true,
+            "confirmDiscardCount": 0,
+        }),
+    );
+    assert_eq!(stale["state"], "failed", "{stale}");
+    assert_eq!(stale["error"]["code"], "WORKTREE_DIRTY");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), second_head);
+    assert_eq!(fs::read_to_string(f.repo.join("file.txt")).unwrap(), "v3\n");
+
+    // 显式确认后才执行，未提交修改随提交一起被丢弃。
+    let op = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": second_head,
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(op["state"], "completed", "{op}");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), initial_head);
+    assert_eq!(fs::read_to_string(f.repo.join("file.txt")).unwrap(), "v1\n");
 }
 
 #[test]

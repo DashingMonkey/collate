@@ -1,6 +1,6 @@
 use crate::{
     error::{AppError, Result, invalid, invalid_i18n},
-    git::{Git, PREVIEW_BYTES, valid_oid},
+    git::{Git, PREVIEW_BYTES, git_error, valid_oid},
     model::*,
     store::{Store, encode},
     util::*,
@@ -830,7 +830,7 @@ impl Service {
                 generation,
             });
         }
-        let mut args = vec![
+        let args = vec![
             "log".to_string(),
             "--topo-order".into(),
             "--decorate=full".into(),
@@ -838,10 +838,19 @@ impl Service {
             "--format=%H%x00%P%x00%an%x00%aI%x00%D%x00%s".into(),
             "--max-count=101".into(),
             format!("--skip={offset}"),
+            "--stdin".into(),
+            "--".into(),
         ];
-        args.extend(tips.clone());
-        args.push("--".into());
-        let bytes = self.git()?.bytes(&root, &args)?;
+        // 全部分支时 ref 数可达成百上千，逐条拼进 argv 会撞上 Windows 32K 命令行上限；
+        // 与 `git rev-list --stdin` 一样从标准输入传入。
+        let input = format!("{}\n", tips.join("\n"));
+        let out = self
+            .git()?
+            .run(&root, &args, Some(input.as_bytes()), false)?;
+        if !out.success {
+            return Err(git_error(&out.stderr));
+        }
+        let bytes = out.stdout;
         let fields: Vec<_> = bytes.split(|b| *b == 0).collect();
         let mut commits = Vec::new();
         for group in fields.chunks(6) {

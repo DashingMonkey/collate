@@ -124,8 +124,11 @@
     "loopGuardWrapUpPrompt": "Repeated identical read-only tool calls were detected across consecutive rounds, so tools have been disabled automatically. Do not attempt further tool calls or emit any raw tool-call/DSML/XML markup; immediately output the final result based on the evidence collected above.",
     "roundLimitNotice": "Safety round limit reached and tools are now disabled. Summarize the evidence collected so far and output the complete review report immediately.",
     "roundLimitWrapUpPrompt": "The safety round limit for evidence gathering has been reached and tools are now disabled. Do not attempt further tool calls or emit any raw tool-call/DSML/XML markup; immediately output the final result based on the evidence collected above.",
+    "contextBudgetNotice": "Context is close to the model input budget and tools are now disabled. Summarize the evidence collected so far and output the complete review report immediately.",
+    "contextBudgetWrapUpPrompt": "The review context is close to the model input budget; further evidence gathering would cause the request to be rejected. Tools are now disabled. Do not attempt further tool calls or emit any raw tool-call/DSML/XML markup; immediately output the final result based on the evidence above, and list anything you could not verify in the report's limitations.",
     "leakedMarkupRetryPrompt": "Your previous response contained raw tool-call protocol markup (such as DSML or tool_call tags). Tools are disabled and raw markup cannot be executed. Output the clean final text directly based on the collected evidence without any tool-call tags.",
     "limitationLoopGuardTriggered": "Repeated identical read-only tool calls were detected across consecutive rounds; the app disabled further tool calls and prompted the model to summarize collected evidence.",
-    "limitationRoundLimitReached": "The review reached the safety round limit ({{rounds}} rounds); the app stopped further evidence fetching and prompted the model to summarize collected evidence."
+    "limitationRoundLimitReached": "The review reached the safety round limit ({{rounds}} rounds); the app stopped further evidence fetching and prompted the model to summarize collected evidence.",
+    "limitationContextBudgetReached": "The review context approached the model input budget; the app stopped further evidence fetching and prompted the model to summarize collected evidence."
   }
 }
