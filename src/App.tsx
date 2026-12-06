@@ -3798,12 +3798,9 @@ export default function App() {
   const failureUsage = useMemo(() => normalizeUsage(failure?.usage), [failure?.usage]);
 
   const readyEngineSummary = isMultiModel
-    ? [
-        selectedSkill ? selectedSkill.name : null,
-        t('workbench:workbench.multiModelEngineSummary', { count: activeSelections.length }),
-      ]
-        .filter(Boolean)
-        .join(' · ')
+    ? selectedSkill
+      ? selectedSkill.name
+      : t('workbench:workbench.defaultBuiltinSkill')
     : currentProfile
       ? [selectedSkill ? selectedSkill.name : null, currentProfile.name, activeModel]
           .filter(Boolean)
@@ -3814,7 +3811,7 @@ export default function App() {
     isMultiModel ? (
       <div className="ready-card-sec ready-models-sec">
         <div className="ready-sec-label">
-          <span>{t('workbench:workbench.multiModelQueueTitle', { count: activeSelections.length })}</span>
+          <span>{t('workbench:workbench.multiModelQueueTitle')}</span>
           <span className="ready-models-hint">{t('workbench:workbench.multiModelQueueHint')}</span>
         </div>
         <div className="ready-model-chips">
@@ -4676,7 +4673,9 @@ export default function App() {
 
                       {ACTIVE_REVIEW_STATES.includes(focusedBatchTask.state) ? (
                         <>
-                          <div className="batch-focus-bar">
+                          <div
+                            className={`batch-focus-bar${focusedBatchTask.orchestration ? '' : ' is-stream'}`}
+                          >
                             <span className="pill accent mono">{focusedBatchTask.model || activeModel}</span>
                             <span className="batch-focus-progress">
                               {focusedBatchTask.progress ?? t('workbench:workbench.runningProgressFallback')}
@@ -4973,11 +4972,7 @@ export default function App() {
                                 {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
                                 {busyReviewStart
                                   ? t('workbench:workbench.preparingReview')
-                                  : isMultiModel
-                                    ? t('workbench:workbench.startMultiReview', {
-                                        count: activeSelections.length,
-                                      })
-                                    : t('workbench:workbench.startCommitReview')}
+                                  : t('workbench:workbench.startCommitReview')}
                               </button>
                             )}
                           </div>
@@ -5263,11 +5258,7 @@ export default function App() {
                                 {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
                                 {busyReviewStart
                                   ? t('workbench:workbench.preparingReview')
-                                  : isMultiModel
-                                    ? t('workbench:workbench.startMultiReview', {
-                                        count: activeSelections.length,
-                                      })
-                                    : t('workbench:workbench.startRepoReview')}
+                                  : t('workbench:workbench.startRepoReview')}
                               </button>
                             )}
                           </div>
@@ -5546,11 +5537,7 @@ export default function App() {
                                 {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
                                 {busyReviewStart
                                   ? t('workbench:workbench.preparingReview')
-                                  : isMultiModel
-                                    ? t('workbench:workbench.startMultiReview', {
-                                        count: activeSelections.length,
-                                      })
-                                    : t('workbench:workbench.startReview')}
+                                  : t('workbench:workbench.startReview')}
                               </button>
                             )}
                           </div>
@@ -5564,11 +5551,7 @@ export default function App() {
                           <span className="workflow-line" />
                           <span className={`workflow-step ${fileCount > 0 ? 'now' : ''}`}>
                             <span className="step-num">2</span>
-                            {isMultiModel
-                              ? t('workbench:workbench.stepReviewMulti', {
-                                  count: activeSelections.length,
-                                })
-                              : t('workbench:workbench.stepReview')}
+                            {t('workbench:workbench.stepReview')}
                           </span>
                           <span className="workflow-line" />
                           <span className="workflow-step">

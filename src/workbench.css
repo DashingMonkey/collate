@@ -2279,6 +2279,7 @@
 
 /* ---------- 流式审查与报告正文 ---------- */
 .review-running {
+  width: 100%;
   max-width: 800px;
   padding: 28px 38px 56px;
   margin: 0 auto;
@@ -2497,10 +2498,18 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: 848px;
+  max-width: 840px;
   width: 100%;
   margin: 0 auto;
-  padding: 12px 38px 0;
+  padding: 14px 36px 0;
+}
+.batch-focus-bar.is-stream {
+  max-width: 800px;
+  padding: 14px 38px 0;
+}
+.batch-run-wrap .run,
+.batch-run-wrap .review-running {
+  padding-top: 16px;
 }
 .batch-focus-progress {
   font-size: var(--text-xs);
@@ -2608,6 +2617,7 @@
   color: var(--ink);
 }
 .report {
+  width: 100%;
   max-width: 800px;
   padding: 28px 38px 64px;
   margin: 0 auto;
@@ -3276,6 +3286,7 @@
 
 /* ---------- 内置多代理审查视图 ---------- */
 .run {
+  width: 100%;
   max-width: 840px;
   margin: 0 auto;
   padding: 24px 36px 56px;
@@ -4325,7 +4336,8 @@
 @media (max-width: 1180px) {
   .report,
   .review-running,
-  .run {
+  .run,
+  .batch-focus-bar {
     padding-left: 24px;
     padding-right: 24px;
   }
