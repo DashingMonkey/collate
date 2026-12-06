@@ -573,11 +573,32 @@ describe('model presets and automatic context budgets', () => {
     }
 
     // 新一代主力预设均能正确默认 4M 预算并启用思考标记
-    for (const id of ['gpt-6.2-sol', 'qwen4-max', 'doubao-seed-evolving', 'glm-5.4']) {
+    for (const id of [
+      'gpt-6.2-sol',
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gemini-4-hydrogen',
+      'qwen4-max',
+      'doubao-seed-evolving',
+      'glm-5.4',
+    ]) {
       const rec = recommendedBudgetForModel(id);
       expect(rec.maxInputBytes).toBe(4_000_000);
       expect(rec.supportsThinking).toBe(true);
     }
+
+    const geminiPreset = PROVIDER_PRESETS.find((p) => p.id === 'gemini')!;
+    expect(geminiPreset).toBeDefined();
+    expect(geminiPreset.provider).toBe('compatible');
+    expect(geminiPreset.defaultEnvVar).toBe('GEMINI_API_KEY');
+    const geminiCfg = buildPresetConfig(geminiPreset);
+    expect(geminiCfg.baseUrl).toBe('https://generativelanguage.googleapis.com/v1beta/openai');
+    expect(geminiCfg.model).toBe('gemini-4-neon');
+    expect(geminiCfg.maxInputBytes).toBe(4_000_000);
+    expect(previewChatEndpoint(geminiCfg.baseUrl)).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    );
+    expect(lookupModelSpec('models/gemini-4-neon')?.contextTokens).toBe(1_000_000);
 
     // 远端拉取或旧配置里带前缀/标签的模型仍可识别规格
     expect(lookupModelSpec('anthropic/claude-sonnet-5.5')?.supportsThinking).toBe(true);

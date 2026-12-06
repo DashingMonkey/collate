@@ -251,6 +251,8 @@ describe('bilingual built-in default rules, presets, and skill capabilities', ()
     const en = createCollateI18n('en');
     const custom = PROVIDER_PRESETS.find((p) => p.id === 'compatible')!;
     expect(presetDisplayName(custom, en.t)).toBe('Custom OpenAI-Compatible');
+    const gemini = PROVIDER_PRESETS.find((p) => p.id === 'gemini')!;
+    expect(presetDisplayName(gemini, en.t)).toBe('Google Gemini');
     expect(normalizeSkillCap('只读工具')).toBe('readonly');
     expect(normalizeSkillCap('子代理')).toBe('subagent');
     expect(normalizeSkillCap('Bash')).toBe('bash');

@@ -1745,6 +1745,7 @@
   white-space: nowrap;
 }
 .batch-report-tabs {
+  align-self: center;
   min-width: 0;
   max-width: min(560px, 58%);
   overflow-x: auto;
@@ -2518,16 +2519,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.batch-early-banner {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 18px;
-  font-size: var(--text-xs);
-  border-bottom: 1px solid var(--ok-border);
-  background: color-mix(in srgb, var(--sidebar) 88%, var(--ok-soft));
-  color: var(--ink);
 }
 .batch-settled-banner,
 .batch-incomplete-banner {

@@ -1331,6 +1331,7 @@ mod tests {
                 name: "spawn_subagent".to_string(),
                 arguments: r#"{"name":"PanicAgent","focus":"Check auth"}"#.to_string(),
             },
+            extra_content: None,
         };
         let outcomes = coordinator.spawn_batch(&[call]).await.unwrap();
         server.await.unwrap();

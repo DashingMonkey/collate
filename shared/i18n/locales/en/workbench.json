@@ -441,7 +441,6 @@
     "batchCardDone": "Report ready · View",
     "batchCardFailed": "Failed · Retry",
     "batchCardCancelled": "Stopped",
-    "batchCardEarlyNotice": "{{model}} finished and archived; other models are still running",
     "batchModelCompletedToast": "{{model}} finished reviewing; report saved",
     "batchAllCompletedToast_one": "Generated {{count}} independent report",
     "batchAllCompletedToast_other": "Generated {{count}} independent reports",

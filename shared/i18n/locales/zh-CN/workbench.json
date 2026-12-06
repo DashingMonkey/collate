@@ -441,7 +441,6 @@
     "batchCardDone": "已出报告 · 点此查看",
     "batchCardFailed": "仅该路失败 · 可重试",
     "batchCardCancelled": "已单独停止",
-    "batchCardEarlyNotice": "{{model}} 已完成并独立归档，其它模型仍在后台运行中",
     "batchModelCompletedToast": "{{model}} 已完成审查，报告已生成",
     "batchAllCompletedToast_one": "已生成 {{count}} 份独立报告",
     "batchAllCompletedToast_other": "已生成 {{count}} 份独立报告",

@@ -4700,42 +4700,13 @@ export default function App() {
                           {renderRunningTaskBody(focusedBatchTask, focusedLiveUsage, activeReviewStartedAt)}
                         </>
                       ) : focusedBatchTask.state === 'completed' && focusedBatchTask.reportId ? (
-                        <>
-                          <div className="batch-early-banner" role="status">
-                            <Check size={14} className="completed-banner-ic" />
-                            <span>
-                              {t('workbench:workbench.batchCardEarlyNotice', {
-                                model: focusedBatchTask.model || '',
-                              })}
-                            </span>
-                            <span className="spacer" />
-                            {focusedEarlyReport && (
-                              <button
-                                type="button"
-                                className="icon-btn sm"
-                                aria-label={t('workbench:workbench.copyReportAria')}
-                                title={t('workbench:workbench.copyReportTitle')}
-                                onClick={() => {
-                                  const store = useApp.getState();
-                                  void call(window.collate.app.copy({ text: focusedEarlyReport.rawMarkdown }))
-                                    .then(() =>
-                                      store.notify('success', t('workbench:workbench.copiedReportToast')),
-                                    )
-                                    .catch(store.setError);
-                                }}
-                              >
-                                <Copy size={13} />
-                              </button>
-                            )}
+                        focusedEarlyReport ? (
+                          <Report report={focusedEarlyReport} open={openPreview} />
+                        ) : (
+                          <div className="empty">
+                            <span className="spinner" />
                           </div>
-                          {focusedEarlyReport ? (
-                            <Report report={focusedEarlyReport} open={openPreview} />
-                          ) : (
-                            <div className="empty">
-                              <span className="spinner" />
-                            </div>
-                          )}
-                        </>
+                        )
                       ) : focusedBatchTask.state === 'failed' ? (
                         <div className="batch-focus-state">
                           <div className="report-empty-failure">

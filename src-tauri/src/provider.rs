@@ -22,6 +22,7 @@ pub const MIN_TOTAL_STREAM_TIMEOUT_MS: u64 = 600_000;
 const SSE_PENDING_LIMIT_BYTES: usize = 1024 * 1024;
 const MODELS_RESPONSE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOOL_ARGS_BYTES: usize = 65_536;
+const MAX_EXTRA_CONTENT_BYTES: usize = 512 * 1024;
 /// 与主流 SDK 一致：1 次首发 + 2 次重试，只覆盖首字节到达前的失败。
 const MAX_COMPLETION_ATTEMPTS: u32 = 3;
 const RETRY_BASE_MS: u64 = 400;
@@ -40,6 +41,10 @@ pub struct ToolCall {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: ToolCallFunction,
+    /// 保留厂商扩展字段（如 Gemini OpenAI 兼容层在 tool_calls 上返回的
+    /// `extra_content.google.thought_signature`），多轮工具调用时原样回传。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +57,9 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// 保留消息级厂商扩展字段（如 Gemini 的 `extra_content`），多轮对话时原样回传。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
 }
 
 impl ChatMessage {
@@ -62,6 +70,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            extra_content: None,
         }
     }
 
@@ -72,6 +81,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            extra_content: None,
         }
     }
 
@@ -82,6 +92,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             reasoning_content: None,
+            extra_content: None,
         }
     }
 }
@@ -676,6 +687,199 @@ async fn wait_retry(delay_ms: u64, cancel: &CancellationToken) -> Result<(), App
     }
 }
 
+const MAX_EXTRA_CONTENT_MERGE_DEPTH: usize = 16;
+
+struct BoundedByteCounter {
+    count: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.count = self.count.saturating_add(buf.len());
+        if self.count > self.limit {
+            return Err(std::io::Error::other("extra_content limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 零堆分配测算 JSON 序列化字节长度；超过 `limit` 时提前短路返回 `None`。
+fn json_encoded_len_within(val: &Value, limit: usize) -> Option<usize> {
+    let mut counter = BoundedByteCounter { count: 0, limit };
+    serde_json::to_writer(&mut counter, val).ok()?;
+    Some(counter.count)
+}
+
+/// 合并流式 chunk 中的 `extra_content`（如 Gemini 的 `google.thought_signature`），
+/// 并在合并前后强制执行单次响应总字节上限，避免异常响应无限放大后续请求体。
+fn merge_extra_content_bounded(
+    dst: &mut Option<Value>,
+    incoming: &Value,
+    slot_bytes: &mut usize,
+    total_bytes: &mut usize,
+) -> Result<(), AppError> {
+    if incoming.is_null() {
+        return Ok(());
+    }
+    if json_encoded_len_within(incoming, MAX_EXTRA_CONTENT_BYTES).is_none() {
+        return Err(collate_error(
+            "CONTENT_LIMIT",
+            "provider.responseLimit",
+            &[],
+        ));
+    }
+    merge_extra_content(dst, incoming, 0);
+    let base_bytes = total_bytes.saturating_sub(*slot_bytes);
+    let remaining = MAX_EXTRA_CONTENT_BYTES.saturating_sub(base_bytes);
+    let Some(new_slot_bytes) = dst
+        .as_ref()
+        .map_or(Some(0), |v| json_encoded_len_within(v, remaining))
+    else {
+        return Err(collate_error(
+            "CONTENT_LIMIT",
+            "provider.responseLimit",
+            &[],
+        ));
+    };
+    *slot_bytes = new_slot_bytes;
+    *total_bytes = base_bytes.saturating_add(new_slot_bytes);
+    Ok(())
+}
+
+/// 合并流式 chunk 中的 `extra_content`（如 Gemini 的 `google.thought_signature`）。
+fn merge_extra_content(dst: &mut Option<Value>, incoming: &Value, depth: usize) {
+    if incoming.is_null() {
+        return;
+    }
+    if depth >= MAX_EXTRA_CONTENT_MERGE_DEPTH {
+        *dst = Some(incoming.clone());
+        return;
+    }
+    match (dst.as_mut(), incoming) {
+        (Some(Value::Object(dst_map)), Value::Object(inc_map)) => {
+            for (k, v) in inc_map {
+                if v.is_null() {
+                    continue;
+                }
+                if let Some(existing) = dst_map.get_mut(k) {
+                    if matches!((&*existing, v), (Value::Object(_), Value::Object(_))) {
+                        let mut slot = Some(existing.take());
+                        merge_extra_content(&mut slot, v, depth + 1);
+                        if let Some(merged) = slot {
+                            *existing = merged;
+                        }
+                    } else {
+                        *existing = v.clone();
+                    }
+                } else {
+                    dst_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        _ => {
+            *dst = Some(incoming.clone());
+        }
+    }
+}
+
+/// 解析流式 `delta.tool_calls` 元素的槽位序号：
+/// - 若显式提供非空 `index`，严格校验为 `0..=63`；若同一 `index` 撞上了不同非空 `id`（部分兼容层对并行调用都写 `index: 0`），按 `id` 归并或分配新槽位并持久化映射，确保后续无 `id` 参数续片落入对应槽位；
+/// - 若省略 `index` 或为 `null`（Gemini OpenAI 兼容层常见行为），优先按 `id` 归并，否则结合数组位置、`type` 字段及参数完整度判定新调用或续片，仍受 `<= 63` 上限约束。
+fn resolve_tool_call_index(
+    part: &Value,
+    part_pos: usize,
+    calls: &BTreeMap<usize, ToolCall>,
+    remapped_indices: &mut BTreeMap<usize, usize>,
+) -> Result<usize, AppError> {
+    let part_id = part
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    let resolved = if let Some(val) = part.get("index").filter(|v| !v.is_null()) {
+        let Some(idx_u64) = val.as_u64() else {
+            return Err(collate_error(
+                "PROVIDER_PROTOCOL_ERROR",
+                "provider.invalidToolCallIndex",
+                &[],
+            ));
+        };
+        if idx_u64 > 63 {
+            return Err(collate_error(
+                "PROVIDER_PROTOCOL_ERROR",
+                "provider.invalidToolCallIndex",
+                &[],
+            ));
+        }
+        let idx = idx_u64 as usize;
+        if let Some(id_str) = part_id {
+            let slot = if calls
+                .get(&idx)
+                .is_some_and(|existing| !existing.id.is_empty() && existing.id != id_str)
+            {
+                if let Some((&existing_idx, _)) = calls.iter().find(|(_, tc)| tc.id == id_str) {
+                    existing_idx
+                } else {
+                    calls.keys().next_back().map_or(0, |k| k + 1)
+                }
+            } else {
+                idx
+            };
+            if slot <= 63 {
+                remapped_indices.insert(idx, slot);
+            }
+            slot
+        } else {
+            remapped_indices.get(&idx).copied().unwrap_or(idx)
+        }
+    } else if let Some(id_str) = part_id {
+        if let Some((&existing_idx, _)) = calls.iter().find(|(_, tc)| tc.id == id_str) {
+            existing_idx
+        } else {
+            calls.keys().next_back().map_or(0, |k| k + 1)
+        }
+    } else if let Some((&last_idx, last_tc)) = calls.iter().next_back() {
+        let has_name = part
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|n| !n.is_empty());
+        let has_type = part
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty());
+        let last_has_name = !last_tc.function.name.is_empty();
+        let last_args_complete = !last_tc.function.arguments.is_empty()
+            && serde_json::from_str::<Value>(&last_tc.function.arguments).is_ok();
+        let starts_new_call = has_name
+            && last_has_name
+            && (part_pos > 0
+                || last_args_complete
+                || (last_tc.function.arguments.is_empty() && has_type));
+        if starts_new_call {
+            last_idx + 1
+        } else {
+            last_idx
+        }
+    } else {
+        0
+    };
+
+    if resolved > 63 {
+        return Err(collate_error(
+            "PROVIDER_PROTOCOL_ERROR",
+            "provider.invalidToolCallIndex",
+            &[],
+        ));
+    }
+    Ok(resolved)
+}
+
 pub async fn complete<F>(
     config: &ProfileConfig,
     key: &str,
@@ -843,6 +1047,11 @@ where
     let mut reasoning_bytes: usize = 0;
     let mut usage: Map<String, Value> = Map::new();
     let mut calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+    let mut remapped_indices: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut message_extra_content: Option<Value> = None;
+    let mut message_extra_content_bytes: usize = 0;
+    let mut tool_extra_content_bytes: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut total_extra_content_bytes: usize = 0;
 
     let mut accept = |data: &str| -> Result<bool, AppError> {
         if data == "[DONE]" {
@@ -906,6 +1115,14 @@ where
                 }
                 reasoning.push_str(reason_text);
             }
+            if let Some(extra) = d.get("extra_content") {
+                merge_extra_content_bounded(
+                    &mut message_extra_content,
+                    extra,
+                    &mut message_extra_content_bytes,
+                    &mut total_extra_content_bytes,
+                )?;
+            }
             if let Some(tc_val) = d.get("tool_calls")
                 && !tc_val.is_null()
             {
@@ -916,22 +1133,9 @@ where
                         &[],
                     ));
                 };
-                for part in parts {
-                    let Some(part_idx_u64) = part.get("index").and_then(Value::as_u64) else {
-                        return Err(collate_error(
-                            "PROVIDER_PROTOCOL_ERROR",
-                            "provider.invalidToolCallIndex",
-                            &[],
-                        ));
-                    };
-                    if part_idx_u64 > 63 {
-                        return Err(collate_error(
-                            "PROVIDER_PROTOCOL_ERROR",
-                            "provider.invalidToolCallIndex",
-                            &[],
-                        ));
-                    }
-                    let part_idx = part_idx_u64 as usize;
+                for (part_pos, part) in parts.iter().enumerate() {
+                    let part_idx =
+                        resolve_tool_call_index(part, part_pos, &calls, &mut remapped_indices)?;
                     let entry = calls.entry(part_idx).or_insert_with(|| ToolCall {
                         id: String::new(),
                         kind: "function".to_string(),
@@ -939,6 +1143,7 @@ where
                             name: String::new(),
                             arguments: String::new(),
                         },
+                        extra_content: None,
                     });
                     if let Some(id_str) = part.get("id").and_then(Value::as_str)
                         && !id_str.is_empty()
@@ -952,6 +1157,15 @@ where
                         if let Some(args) = func.get("arguments").and_then(Value::as_str) {
                             entry.function.arguments.push_str(args);
                         }
+                    }
+                    if let Some(extra) = part.get("extra_content") {
+                        let slot_bytes = tool_extra_content_bytes.entry(part_idx).or_insert(0);
+                        merge_extra_content_bounded(
+                            &mut entry.extra_content,
+                            extra,
+                            slot_bytes,
+                            &mut total_extra_content_bytes,
+                        )?;
                     }
                     if entry.function.arguments.len() > MAX_TOOL_ARGS_BYTES {
                         return Err(collate_error(
@@ -1033,7 +1247,12 @@ where
         ));
     }
 
-    let tool_calls: Vec<ToolCall> = calls.into_values().collect();
+    let mut tool_calls: Vec<ToolCall> = calls.into_values().collect();
+    // Gemini OpenAI 兼容层在流式返回 tool_calls 时偶发将 finish_reason 映射为 "stop"，
+    // 参照主流 SDK/网关做法归一化为 "tool_calls"；若宣称 "tool_calls" 却无任何调用仍按协议错误拦截。
+    if finish == "stop" && !tool_calls.is_empty() {
+        finish = "tool_calls".to_string();
+    }
     if (finish == "tool_calls") != !tool_calls.is_empty() {
         return Err(collate_error(
             "PROVIDER_PROTOCOL_ERROR",
@@ -1041,13 +1260,46 @@ where
             &[],
         ));
     }
+    let mut existing_ids: HashSet<String> = tool_calls
+        .iter()
+        .filter(|tc| !tc.id.is_empty())
+        .map(|tc| tc.id.clone())
+        .collect();
+    for msg in messages {
+        if let Some(id) = msg.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
+            existing_ids.insert(id.to_string());
+        }
+        if let Some(tcs) = &msg.tool_calls {
+            for tc in tcs {
+                if !tc.id.is_empty() {
+                    existing_ids.insert(tc.id.clone());
+                }
+            }
+        }
+    }
     let mut seen_ids = HashSet::with_capacity(tool_calls.len());
-    for tc in &tool_calls {
-        if tc.id.is_empty()
-            || tc.function.name.is_empty()
-            || tc.function.arguments.is_empty()
-            || !seen_ids.insert(tc.id.as_str())
-        {
+    let mut fallback_seq: usize = 0;
+    for tc in &mut tool_calls {
+        if tc.function.name.is_empty() {
+            return Err(collate_error(
+                "PROVIDER_PROTOCOL_ERROR",
+                "provider.toolCallMissingFields",
+                &[],
+            ));
+        }
+        if tc.function.arguments.is_empty() {
+            tc.function.arguments = "{}".to_string();
+        }
+        if tc.id.is_empty() {
+            tc.id = loop {
+                let candidate = format!("call_{fallback_seq}");
+                fallback_seq += 1;
+                if !existing_ids.contains(&candidate) && !seen_ids.contains(&candidate) {
+                    break candidate;
+                }
+            };
+        }
+        if !seen_ids.insert(tc.id.clone()) {
             return Err(collate_error(
                 "PROVIDER_PROTOCOL_ERROR",
                 "provider.toolCallMissingFields",
@@ -1075,6 +1327,7 @@ where
             } else {
                 Some(reasoning)
             },
+            extra_content: message_extra_content,
         },
         usage,
         finish_reason: finish,
@@ -1424,5 +1677,570 @@ mod tests {
             Some(4096)
         );
         assert!(second.get("max_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn gemini_compat_tool_calls_without_index_and_thought_signature_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: Gemini OpenAI 兼容层典型流：无 index、带 extra_content.google.thought_signature、
+            // 并行第二个调用空参数、且 finish_reason 返回 "stop"。
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 16_384];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let turn1_body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+                "{\"id\":\"fc_1\",\"type\":\"function\",\"function\":{\"name\":\"read_diff\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig-turn-1\"}}},",
+                "{\"id\":\"fc_2\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}",
+                "]},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                turn1_body.len(),
+                turn1_body
+            );
+            sock.write_all(resp1.as_bytes()).await.unwrap();
+            drop(sock);
+
+            // Turn 2: 捕获客户端回传的消息体，校验 thought_signature 原样透传。
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let turn2_req_body = req_str.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            let turn2_body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                turn2_body.len(),
+                turn2_body
+            );
+            sock.write_all(resp2.as_bytes()).await.unwrap();
+            turn2_req_body
+        });
+
+        let cfg = test_config(format!("http://{addr}/v1beta/openai"));
+        let cancel = CancellationToken::new();
+        let tool = ToolDefinition {
+            kind: "function".to_string(),
+            function: ToolDefinitionFunction {
+                name: "read_diff".to_string(),
+                description: "read diff".to_string(),
+                parameters: json!({"type":"object","properties":{}}),
+            },
+        };
+
+        let first = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("inspect")],
+            &[tool],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.finish_reason, "tool_calls");
+        let calls = first.message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "fc_1");
+        assert_eq!(calls[0].function.name, "read_diff");
+        assert_eq!(
+            calls[0]
+                .extra_content
+                .as_ref()
+                .and_then(|v| v.pointer("/google/thought_signature"))
+                .and_then(Value::as_str),
+            Some("sig-turn-1")
+        );
+        assert_eq!(calls[1].id, "fc_2");
+        assert_eq!(calls[1].function.name, "ping");
+        assert_eq!(calls[1].function.arguments, "{}");
+        assert!(calls[1].extra_content.is_none());
+
+        let turn2_messages = vec![
+            ChatMessage::user("inspect"),
+            first.message.clone(),
+            ChatMessage::tool("fc_1", "{\"ok\":true}"),
+            ChatMessage::tool("fc_2", "{\"ok\":true}"),
+        ];
+        let second = complete(
+            &cfg,
+            "",
+            &turn2_messages,
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.message.content.as_deref(), Some("done"));
+
+        let turn2_req_raw = server.await.unwrap();
+        let turn2_req: Value = serde_json::from_str(&turn2_req_raw).unwrap();
+        assert_eq!(
+            turn2_req
+                .pointer("/messages/1/tool_calls/0/extra_content/google/thought_signature")
+                .and_then(Value::as_str),
+            Some("sig-turn-1")
+        );
+        assert!(
+            turn2_req
+                .pointer("/messages/1/tool_calls/1/extra_content")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_calls_fallback_index_handles_chunked_missing_ids_and_hardcoded_zero_index() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. 无 index 的分片参数（首片带 id，续片无 id）
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"chunk_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"src/lib.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // 2. 既无 index 又无 id 的并行调用 -> 自动分配槽位并补齐唯一 call_N id
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}},{\"type\":\"function\",\"function\":{\"name\":\"b\",\"arguments\":\"{\\\"x\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // 3. 兼容层对并行调用硬编码相同 index: 0 但 id 不同 -> 按 id 拆槽不覆盖
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"dup_1\",\"type\":\"function\",\"function\":{\"name\":\"first\",\"arguments\":\"{}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"dup_2\",\"type\":\"function\",\"function\":{\"name\":\"second\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ];
+            for body in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = test_config(format!("http://{addr}/v1"));
+        let cancel = CancellationToken::new();
+
+        let c1 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("1")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls1 = c1.message.tool_calls.unwrap();
+        assert_eq!(calls1.len(), 1);
+        assert_eq!(calls1[0].id, "chunk_1");
+        assert_eq!(calls1[0].function.name, "read_file");
+        assert_eq!(calls1[0].function.arguments, "{\"path\":\"src/lib.rs\"}");
+
+        let c2 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("2")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls2 = c2.message.tool_calls.unwrap();
+        assert_eq!(calls2.len(), 2);
+        assert_eq!(calls2[0].id, "call_0");
+        assert_eq!(calls2[0].function.name, "a");
+        assert_eq!(calls2[1].id, "call_1");
+        assert_eq!(calls2[1].function.name, "b");
+
+        let c3 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("3")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls3 = c3.message.tool_calls.unwrap();
+        assert_eq!(calls3.len(), 2);
+        assert_eq!(calls3[0].id, "dup_1");
+        assert_eq!(calls3[0].function.name, "first");
+        assert_eq!(calls3[1].id, "dup_2");
+        assert_eq!(calls3[1].function.name, "second");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_explicit_tool_call_index_and_empty_tool_calls_finish() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 显式非法 index (-1)
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"c1\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n",
+                // 显式越界 index (64)
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":64,\"id\":\"c1\",\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n",
+                // finish_reason 为 tool_calls 但未返回任何工具调用
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            ];
+            for body in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = test_config(format!("http://{addr}/v1"));
+        let cancel = CancellationToken::new();
+
+        let err1 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("neg")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err1.code, "PROVIDER_PROTOCOL_ERROR");
+        assert_eq!(
+            err1.i18n_key.as_deref(),
+            Some("provider.invalidToolCallIndex")
+        );
+
+        let err2 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("oob")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.code, "PROVIDER_PROTOCOL_ERROR");
+        assert_eq!(
+            err2.i18n_key.as_deref(),
+            Some("provider.invalidToolCallIndex")
+        );
+
+        let err3 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("empty-tc")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err3.code, "PROVIDER_PROTOCOL_ERROR");
+        assert_eq!(
+            err3.i18n_key.as_deref(),
+            Some("provider.finishReasonMismatch")
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hardcoded_zero_index_chunked_args_and_empty_arg_parallel_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. 硬编码 index: 0 的并行调用 + 无 id 参数续片 -> 续片按持久重映射落入正确槽位
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"dup_1\",\"type\":\"function\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"dup_2\",\"type\":\"function\",\"function\":{\"name\":\"second\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"src/lib.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // 2. 无 index 且无 id：同数组内空参调用紧跟第二个并行调用，不得拼接工具名
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                    "{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}},",
+                    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}",
+                    "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // 3. 无 index 且无 id：跨 chunk 空参调用紧跟第二个带 type 的并行调用
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"read_diff\",\"arguments\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // 4. 无 index 且无 id：跨 chunk 拆分 function.name（续片无 type），仍归并到同一槽位
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"read_\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"file\",\"arguments\":\"{\\\"path\\\":\\\"c.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ];
+            for body in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = test_config(format!("http://{addr}/v1"));
+        let cancel = CancellationToken::new();
+
+        let c1 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("remapped-chunks")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls1 = c1.message.tool_calls.unwrap();
+        assert_eq!(calls1.len(), 2);
+        assert_eq!(calls1[0].id, "dup_1");
+        assert_eq!(calls1[0].function.name, "first");
+        assert_eq!(calls1[0].function.arguments, "{\"a\":1}");
+        assert_eq!(calls1[1].id, "dup_2");
+        assert_eq!(calls1[1].function.name, "second");
+        assert_eq!(calls1[1].function.arguments, "{\"path\":\"src/lib.rs\"}");
+
+        let c2 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("same-array-empty-args")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls2 = c2.message.tool_calls.unwrap();
+        assert_eq!(calls2.len(), 2);
+        assert_eq!(calls2[0].function.name, "ping");
+        assert_eq!(calls2[0].function.arguments, "{}");
+        assert_eq!(calls2[1].function.name, "read_file");
+        assert_eq!(calls2[1].function.arguments, "{\"path\":\"a.rs\"}");
+
+        let c3 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("cross-chunk-empty-args")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls3 = c3.message.tool_calls.unwrap();
+        assert_eq!(calls3.len(), 2);
+        assert_eq!(calls3[0].function.name, "ping");
+        assert_eq!(calls3[0].function.arguments, "{}");
+        assert_eq!(calls3[1].function.name, "read_diff");
+        assert_eq!(calls3[1].function.arguments, "{\"path\":\"b.rs\"}");
+
+        let c4 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("split-name")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls4 = c4.message.tool_calls.unwrap();
+        assert_eq!(calls4.len(), 1);
+        assert_eq!(calls4[0].function.name, "read_file");
+        assert_eq!(calls4[0].function.arguments, "{\"path\":\"c.rs\"}");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_tool_call_ids_avoid_history_collisions_across_turns() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 第 1 轮省略 id -> 生成 call_0
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"read_diff\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                // 第 2 轮再次省略 id（历史中已含 call_0 与 call_1）-> 生成 call_2、call_3
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}},",
+                    "{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}",
+                    "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ];
+            for body in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = test_config(format!("http://{addr}/v1"));
+        let cancel = CancellationToken::new();
+
+        let turn1 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("turn1")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls1 = turn1.message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls1[0].id, "call_0");
+
+        let history = vec![
+            ChatMessage::user("turn1"),
+            turn1.message.clone(),
+            ChatMessage::tool("call_0", "{\"ok\":true}"),
+            ChatMessage::tool("call_1", "{\"ok\":true}"),
+        ];
+        let turn2 = complete(
+            &cfg,
+            "",
+            &history,
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let calls2 = turn2.message.tool_calls.unwrap();
+        assert_eq!(calls2.len(), 2);
+        assert_eq!(calls2[0].id, "call_2");
+        assert_eq!(calls2[1].id, "call_3");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_extra_content_single_and_cumulative() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let single_big = "x".repeat(MAX_EXTRA_CONTENT_BYTES + 64);
+            let half_big = "y".repeat(MAX_EXTRA_CONTENT_BYTES / 2 + 64);
+            let resp_single = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"extra_content\":{{\"google\":{{\"thought_signature\":\"{single_big}\"}}}}}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let resp_cumulative = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"a\",\"arguments\":\"{{}}\"}},\"extra_content\":{{\"sig\":\"{half_big}\"}}}}]}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{{\"name\":\"b\",\"arguments\":\"{{}}\"}},\"extra_content\":{{\"sig\":\"{half_big}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+
+            for body in [resp_single, resp_cumulative] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = test_config(format!("http://{addr}/v1"));
+        let cancel = CancellationToken::new();
+
+        let err1 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("single")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err1.code, "CONTENT_LIMIT");
+        assert_eq!(err1.i18n_key.as_deref(), Some("provider.responseLimit"));
+
+        let err2 = complete(
+            &cfg,
+            "",
+            &[ChatMessage::user("cumulative")],
+            &[],
+            &cancel,
+            |_| {},
+            CompleteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.code, "CONTENT_LIMIT");
+        assert_eq!(err2.i18n_key.as_deref(), Some("provider.responseLimit"));
+
+        server.await.unwrap();
     }
 }

@@ -53,6 +53,7 @@
     "deepseek": "DeepSeek",
     "glm": "Zhipu GLM",
     "openai": "OpenAI",
+    "gemini": "Google Gemini",
     "openrouter": "OpenRouter",
     "dashscope": "Alibaba Cloud Bailian",
     "volcengine": "Volcengine Ark",

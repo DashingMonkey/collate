@@ -53,6 +53,7 @@
     "deepseek": "DeepSeek",
     "glm": "智谱 GLM",
     "openai": "OpenAI",
+    "gemini": "Google Gemini",
     "openrouter": "OpenRouter",
     "dashscope": "阿里云百炼",
     "volcengine": "火山方舟",
