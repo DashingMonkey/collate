@@ -14,6 +14,7 @@ import {
   Copy,
   Download,
   Eye,
+  FileText,
   FolderGit2,
   FolderOpen,
   FolderTree,
@@ -37,6 +38,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import type { ParamsMap } from '../shared/api';
 import { formatAppError } from '../shared/i18n';
 import type {
   ChangeEntry,
@@ -47,6 +49,7 @@ import type {
   Repository,
   RepositoryTree,
   SnapshotFile,
+  Task,
   Report as ReportData,
 } from '../shared/types';
 import { profileModels } from '../shared/models';
@@ -74,16 +77,23 @@ import { previewIdentity } from './components/Preview';
 import { DiffDrawer } from './components/DiffDrawer';
 import {
   ACTIVE_REVIEW_STATES,
+  MAX_MULTI_REVIEW_MODELS,
   POLL_BASE_MS,
   POLL_REVIEW_MS,
   activeSessionFailure,
+  activeWorkspaceReviewTasks,
   applyMultiSelect,
+  batchIncompleteTasks,
+  batchReusableSnapshotIds,
   buildChangeGroups,
   buildPushFailContext,
   clearCommittedDrafts,
-  consumeCompletedSessionReview,
+  consumeSettledSessionTasks,
   countSelectedDirectoryFiles,
+  createSessionBatchTracker,
   directoryCoverage,
+  encodeModelChoice,
+  formatDuration,
   formatScopeChipLabels,
   fullPath,
   hasActiveReviewTask,
@@ -98,20 +108,27 @@ import {
   nextPollDelayMs,
   nextSessionFailures,
   positionContextMenu,
+  pruneDeletedBatchReports,
+  registerBatchRetry,
   resetDiscardPaths,
   resolveActiveReportId,
+  resolveBatchVisibleTasks,
   resolveCompletionSwitch,
   resolveShiftAnchor,
+  sanitizeSelectedModels,
+  settleSessionBatchTask,
   shouldSuppressPreviewOnClick,
   showTitlebarBrand,
   showToolbarReviewButton,
   splitDisplayPath,
+  syncBatchTrackerTasks,
   syncDocumentAppearance,
   toggleDirectoryPrefix,
   workspaceStatusSignature,
   type PushFailContext,
   type ResetTarget,
   type SelectedReportRef,
+  type SessionBatchTracker,
 } from './workbench';
 import { HistoryPaneView, ReportHistory } from './components/Sidebar';
 import { Markdown, Report } from './components/Report';
@@ -1795,6 +1812,8 @@ export default function App() {
   const profiles = useApp((s) => s.profiles);
   const profileId = useApp((s) => s.profileId);
   const selectedModel = useApp((s) => s.selectedModel);
+  const multiModelEnabled = useApp((s) => s.multiModelEnabled);
+  const selectedModels = useApp((s) => s.selectedModels);
   const theme = useApp((s) => s.theme);
   const accent = useApp((s) => s.accent);
   const rawUi = useApp((s) => s.workspaceUi[s.activeId]);
@@ -1839,14 +1858,46 @@ export default function App() {
     [readyCompletedReport, setReadyCompletedReport] = useState<SelectedReportRef | null>(null),
     [panelRefreshing, setPanelRefreshing] = useState(false),
     [historyRefreshToken, setHistoryRefreshToken] = useState(0),
-    [reportRefreshToken, setReportRefreshToken] = useState(0);
+    [reportRefreshToken, setReportRefreshToken] = useState(0),
+    [focusedBatchTaskId, setFocusedBatchTaskId] = useState<string | null>(null),
+    [reportCacheBump, setReportCacheBump] = useState(0),
+    [retryingTaskIds, setRetryingTaskIds] = useState<Set<string>>(() => new Set()),
+    [batchTrackers, setBatchTrackers] = useState<Record<string, SessionBatchTracker>>({}),
+    [settledBatchByWorkspace, setSettledBatchByWorkspace] = useState<Record<string, string>>({}),
+    [dismissedIncompleteBatches, setDismissedIncompleteBatches] = useState<Set<string>>(() => new Set());
   const pushRetrySeqRef = useRef(0);
   const panelRefreshSeqRef = useRef(0);
   /** 记录本会话主动发起的审查任务 ID，用于任务完成时准确自动打开新报告且免疫轮询竞态。 */
   const sessionReviewTasksRef = useRef<Set<string>>(new Set());
+  /** 多模型独立审查批次的启动参数：保留至用户重跑/返回，以支持结算后仍可对失败或已停止模型同快照重试。 */
+  const batchContextRef = useRef<
+    Record<
+      string,
+      {
+        workspaceId: string;
+        repositories: ParamsMap['reviews.start']['repositories'];
+        skillId?: string;
+        intent: string;
+      }
+    >
+  >({});
+  /** 单源批次跟踪状态 ref（与 batchTrackers 同步，供事件回调实时读取避免竞态）。 */
+  const batchTrackersRef = useRef<Record<string, SessionBatchTracker>>(batchTrackers);
+  const retryingTaskIdsRef = useRef<Set<string>>(new Set());
+  const updateBatchTrackers = useCallback(
+    (updater: (prev: Record<string, SessionBatchTracker>) => Record<string, SessionBatchTracker>) => {
+      const next = updater(batchTrackersRef.current);
+      if (next === batchTrackersRef.current) return next;
+      batchTrackersRef.current = next;
+      setBatchTrackers(next);
+      return next;
+    },
+    [],
+  );
   /** 后台工作空间在本会话新完成的审查报告，切回该工作空间时自动展示一次。 */
   const pendingSessionReportsRef = useRef<Record<string, string>>({});
   const selectedReportRef = useRef<SelectedReportRef | null>(selectedReport);
+  const focusedBatchTaskIdRef = useRef<string | null>(focusedBatchTaskId);
   const previewRef = useRef<PreviewTarget | null>(preview);
   const commitFilesMapRef = useRef<Record<string, SnapshotFile[]>>(commitFilesMap);
   const commitFilesInflightRef = useRef<Set<string>>(new Set());
@@ -1856,11 +1907,12 @@ export default function App() {
   const reviewToastsRef = useRef<Array<{ toastId: string; workspaceId: string; reportIds: string[] }>>([]);
   useLayoutEffect(() => {
     selectedReportRef.current = selectedReport;
+    focusedBatchTaskIdRef.current = focusedBatchTaskId;
     previewRef.current = preview;
     commitFilesMapRef.current = commitFilesMap;
     repoTreesRef.current = repoTrees;
     expandedDirReposRef.current = expandedDirRepos;
-  }, [selectedReport, preview, commitFilesMap, repoTrees, expandedDirRepos]);
+  }, [selectedReport, focusedBatchTaskId, preview, commitFilesMap, repoTrees, expandedDirRepos]);
   const activePushFail = pushFailQueue[0] ?? null;
 
   const commitMode = reviewCommits.length > 0;
@@ -2099,28 +2151,117 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ui.collapsed]);
 
-  const task = tasks.find((item) => ACTIVE_REVIEW_STATES.includes(item.state)) ?? tasks[0];
-  const running = Boolean(task && ACTIVE_REVIEW_STATES.includes(task.state));
+  const activeTasks = useMemo(() => activeWorkspaceReviewTasks(tasks), [tasks]);
+  const task = activeTasks[0] ?? tasks[0];
+  const running = activeTasks.length > 0;
+  const runningBatchId = useMemo(
+    () => activeTasks.find((item) => item.batchId)?.batchId ?? null,
+    [activeTasks],
+  );
+  const settledBatchId =
+    !running && !showCommitReady && !showRepoReady ? (settledBatchByWorkspace[activeId] ?? null) : null;
+  const displayBatchId = runningBatchId ?? settledBatchId;
+  const displayBatchTasks = useMemo(() => {
+    if (!displayBatchId) return EMPTY_TASKS;
+    const tracker = batchTrackers[displayBatchId];
+    if (tracker) {
+      return resolveBatchVisibleTasks(tracker, tasks);
+    }
+    if (!running) return EMPTY_TASKS;
+    return tasks
+      .filter((item) => item.batchId === displayBatchId)
+      .sort((a, b) => (a.model ?? '').localeCompare(b.model ?? '') || a.taskId.localeCompare(b.taskId));
+  }, [displayBatchId, batchTrackers, tasks, running]);
+  const isMultiBatchRunning = running && runningBatchId !== null && displayBatchTasks.length > 1;
+  const isMultiBatchView = displayBatchTasks.length > 1 && (isMultiBatchRunning || Boolean(settledBatchId));
+  const focusedBatchTask = useMemo(() => {
+    if (!isMultiBatchView) return null;
+    return (
+      displayBatchTasks.find((item) => item.taskId === focusedBatchTaskId) ?? displayBatchTasks[0] ?? null
+    );
+  }, [isMultiBatchView, displayBatchTasks, focusedBatchTaskId]);
+  const batchDoneCount = useMemo(
+    () => displayBatchTasks.filter((item) => item.state === 'completed').length,
+    [displayBatchTasks],
+  );
+  const reportBatchId =
+    report && typeof report.metadata?.batchId === 'string' && report.metadata.batchId
+      ? report.metadata.batchId
+      : null;
+  const reportIncompleteTasks = useMemo(() => {
+    if (
+      running ||
+      !reportBatchId ||
+      dismissedIncompleteBatches.has(reportBatchId) ||
+      !batchContextRef.current[reportBatchId]
+    ) {
+      return EMPTY_TASKS;
+    }
+    const tracker = batchTrackers[reportBatchId];
+    return tracker ? batchIncompleteTasks(tracker, tasks) : EMPTY_TASKS;
+  }, [running, reportBatchId, dismissedIncompleteBatches, batchTrackers, tasks]);
+  const focusedEarlyReportId =
+    isMultiBatchView && focusedBatchTask?.state === 'completed' && focusedBatchTask.reportId
+      ? focusedBatchTask.reportId
+      : null;
+  const focusedEarlyReport = useApp((s) =>
+    focusedEarlyReportId ? (s.reports[focusedEarlyReportId] ?? null) : null,
+  );
+  useEffect(() => {
+    if (!focusedEarlyReportId || useApp.getState().reports[focusedEarlyReportId]) return;
+    let alive = true;
+    void call(window.collate.reports.get({ reportId: focusedEarlyReportId }))
+      .then((r) => {
+        if (!alive) return;
+        useApp.setState((s) => ({ reports: { ...s.reports, [r.id]: r } }));
+      })
+      .catch((error) => {
+        if (alive) useApp.getState().setError(error);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [focusedEarlyReportId, reportCacheBump]);
+
   const runningStartedAtMapRef = useRef<Map<string, number>>(new Map());
   const [runningTimer, setRunningTimer] = useState<{ taskId: string; startedAt: number } | null>(null);
   useEffect(() => {
-    if (!running || !task) {
+    if (!activeTasks.length) {
       setRunningTimer(null);
       return;
     }
-    const orchStart = task.orchestration?.startedAt;
     const observedAt = Date.now();
-    const resolved = orchStart ?? runningStartedAtMapRef.current.get(task.taskId) ?? observedAt;
-    runningStartedAtMapRef.current.set(task.taskId, resolved);
-    setRunningTimer((prev) =>
-      prev?.taskId === task.taskId && prev.startedAt === resolved
-        ? prev
-        : { taskId: task.taskId, startedAt: resolved },
-    );
-  }, [running, task?.taskId, task?.orchestration?.startedAt]);
+    for (const item of activeTasks) {
+      const orchStart = item.orchestration?.startedAt;
+      const resolved = orchStart ?? runningStartedAtMapRef.current.get(item.taskId) ?? observedAt;
+      runningStartedAtMapRef.current.set(item.taskId, resolved);
+    }
+    const primary = focusedBatchTask ?? task;
+    if (primary && ACTIVE_REVIEW_STATES.includes(primary.state)) {
+      const resolved =
+        primary.orchestration?.startedAt ?? runningStartedAtMapRef.current.get(primary.taskId) ?? observedAt;
+      setRunningTimer((prev) =>
+        prev?.taskId === primary.taskId && prev.startedAt === resolved
+          ? prev
+          : { taskId: primary.taskId, startedAt: resolved },
+      );
+    } else {
+      setRunningTimer(null);
+    }
+  }, [
+    activeTasks,
+    focusedBatchTask?.taskId,
+    focusedBatchTask?.state,
+    focusedBatchTask?.orchestration?.startedAt,
+    task?.taskId,
+    task?.orchestration?.startedAt,
+  ]);
+  const primaryActiveTask = focusedBatchTask ?? task;
   const activeReviewStartedAt =
-    task?.orchestration?.startedAt ??
-    (runningTimer && task && runningTimer.taskId === task.taskId ? runningTimer.startedAt : null);
+    primaryActiveTask?.orchestration?.startedAt ??
+    (runningTimer && primaryActiveTask && runningTimer.taskId === primaryActiveTask.taskId
+      ? runningTimer.startedAt
+      : null);
   const selectedSkill = skills.find((s) => s.id === ui.skillId && s.enabled) ?? null;
   const currentProfile = profiles.find((p) => p.id === profileId);
   const activeModel = useMemo(() => {
@@ -2128,6 +2269,36 @@ export default function App() {
     const models = profileModels(currentProfile.config);
     return selectedModel && models.includes(selectedModel) ? selectedModel : currentProfile.config.model;
   }, [currentProfile, selectedModel]);
+  const activeSelections = useMemo(
+    () =>
+      sanitizeSelectedModels(
+        selectedModels,
+        profiles,
+        profileId && activeModel ? { profileId, model: activeModel } : null,
+      ),
+    [selectedModels, profiles, profileId, activeModel],
+  );
+  const isMultiModel = multiModelEnabled && activeSelections.length > 1;
+  const hasReviewTargetConfigured = isMultiModel ? activeSelections.length > 0 : Boolean(profileId);
+  const handleToggleModel = useCallback((targetProfileId: string, model: string) => {
+    const store = useApp.getState();
+    const status = store.toggleModelSelection(targetProfileId, model);
+    if (status === 'min_one') {
+      store.notify('info', i18n.t('workbench:workbench.multiModelMinOneToast'), {
+        id: 'multi-model-min',
+        ttl: 3000,
+      });
+    } else if (status === 'max_reached') {
+      store.notify(
+        'warning',
+        i18n.t('workbench:workbench.multiModelMaxLimitToast', { max: MAX_MULTI_REVIEW_MODELS }),
+        {
+          id: 'multi-model-max',
+          ttl: 3500,
+        },
+      );
+    }
+  }, []);
 
   const closePreview = useCallback((restoreFocus = false) => {
     setPreview(null);
@@ -2317,6 +2488,29 @@ export default function App() {
     setReport(null);
   }, [running]);
 
+  const clearSettledBatch = useCallback(
+    (workspaceId: string) => {
+      if (!workspaceId) return;
+      setSettledBatchByWorkspace((prev) => {
+        const bid = prev[workspaceId];
+        if (!bid) return prev;
+        delete batchContextRef.current[bid];
+        updateBatchTrackers((trackers) => {
+          if (!trackers[bid]) return trackers;
+          const next = { ...trackers };
+          delete next[bid];
+          return next;
+        });
+        const next = { ...prev };
+        delete next[workspaceId];
+        return next;
+      });
+      setFocusedBatchTaskId(null);
+      useApp.getState().clearSessionFailure(workspaceId);
+    },
+    [updateBatchTrackers],
+  );
+
   /** 关闭当前报告并回到「准备审查暂存」页面（主动点击返回或回退提交后调用）。 */
   const returnToStagedReady = useCallback(() => {
     // 审查运行期间不切换视图：暂存变化只影响可写状态，不应把运行中的任务重新贴标签。
@@ -2324,7 +2518,7 @@ export default function App() {
     const currentWorkspaceId = useApp.getState().activeId;
     if (currentWorkspaceId) {
       delete pendingSessionReportsRef.current[currentWorkspaceId];
-      useApp.getState().clearSessionFailure(currentWorkspaceId);
+      clearSettledBatch(currentWorkspaceId);
     }
     setSelectedReport(null);
     setReadyCompletedReport(null);
@@ -2335,7 +2529,7 @@ export default function App() {
     setShowRepoReady(false);
     setExpandedDirRepos(new Set());
     setDirQueries({});
-  }, [running]);
+  }, [running, clearSettledBatch]);
 
   /** 左侧暂存变动时仅收起旧的暂存审查报告，避免误清无关的仓库范围、目录过滤、提交选择与失败诊断。 */
   const handleStagingChanged = useCallback(() => {
@@ -2428,10 +2622,31 @@ export default function App() {
     });
     setSelectedReport((selected) => (selected && dropped.has(selected.reportId) ? null : selected));
     setReadyCompletedReport((ready) => (ready && dropped.has(ready.reportId) ? null : ready));
-    setReport((loaded) => (loaded && dropped.has(loaded.id) ? null : loaded));
+    updateBatchTrackers((prev) => pruneDeletedBatchReports(prev, dropped));
+    setReport((loaded) => {
+      if (!loaded) return null;
+      if (dropped.has(loaded.id)) return null;
+      if (loaded.batchReports?.some((ref) => dropped.has(ref.id))) {
+        const remaining = loaded.batchReports.filter((ref) => !dropped.has(ref.id));
+        return {
+          ...loaded,
+          batchReports: remaining.length > 1 ? remaining : undefined,
+        };
+      }
+      return loaded;
+    });
     useApp.setState((s) => {
       const nextReports = { ...s.reports };
       for (const id of dropped) delete nextReports[id];
+      for (const [key, cached] of Object.entries(nextReports)) {
+        if (cached.batchReports?.some((ref) => dropped.has(ref.id))) {
+          const remaining = cached.batchReports.filter((ref) => !dropped.has(ref.id));
+          nextReports[key] = {
+            ...cached,
+            batchReports: remaining.length > 1 ? remaining : undefined,
+          };
+        }
+      }
       return {
         reports: nextReports,
         tasks: Object.fromEntries(
@@ -2489,6 +2704,7 @@ export default function App() {
     setPreview(null);
     setReport(null);
     setReadyCompletedReport(null);
+    setFocusedBatchTaskId(null);
     setSelectedReport(
       pendingReportId && activeId ? { workspaceId: activeId, reportId: pendingReportId } : null,
     );
@@ -2583,14 +2799,125 @@ export default function App() {
     [],
   );
 
+  const handleSessionReviewSettled = useCallback(
+    (item: Task, showToast: boolean) => {
+      const workspaceId = item.workspaceId;
+      const batchId = item.batchId ?? null;
+      if (!batchId) {
+        if (item.state === 'completed' && item.reportId) {
+          applySessionReviewCompleted({ workspaceId, reportId: item.reportId }, showToast);
+        }
+        return;
+      }
+
+      const wsTasks = useApp.getState().tasks[workspaceId] ?? [];
+      const existingTracker =
+        batchTrackersRef.current[batchId] ??
+        createSessionBatchTracker(
+          batchId,
+          workspaceId,
+          wsTasks.filter((t) => t.batchId === batchId),
+        );
+      const outcome = settleSessionBatchTask({
+        batch: existingTracker,
+        item,
+        workspaceTasks: wsTasks,
+        focusedTaskId: focusedBatchTaskIdRef.current,
+      });
+
+      if (outcome.invalidateReportIds.length > 0 && item.state === 'completed' && item.reportId) {
+        useApp.setState((s) => {
+          let changed = false;
+          const nextReports = { ...s.reports };
+          for (const siblingId of outcome.invalidateReportIds) {
+            if (nextReports[siblingId]) {
+              delete nextReports[siblingId];
+              changed = true;
+            }
+          }
+          return changed ? { reports: nextReports } : s;
+        });
+        setReportCacheBump((n) => n + 1);
+        setReportRefreshToken((n) => n + 1);
+      }
+
+      if (outcome.kind === 'running') {
+        updateBatchTrackers((prev) => ({ ...prev, [batchId]: outcome.nextBatch }));
+        if (outcome.completedReportId && showToast && useApp.getState().activeId === workspaceId) {
+          useApp.getState().notify(
+            'success',
+            i18n.t('workbench:workbench.batchModelCompletedToast', {
+              model: item.model || '',
+            }),
+          );
+        }
+        return;
+      }
+
+      if (outcome.retainBatch) {
+        updateBatchTrackers((prev) => ({ ...prev, [batchId]: outcome.nextBatch }));
+      } else {
+        delete batchContextRef.current[batchId];
+        updateBatchTrackers((prev) => {
+          if (!prev[batchId]) return prev;
+          const next = { ...prev };
+          delete next[batchId];
+          return next;
+        });
+      }
+
+      if (outcome.targetReportId && outcome.completedCount > 0) {
+        setSettledBatchByWorkspace((prev) => {
+          if (prev[workspaceId] !== batchId) return prev;
+          const next = { ...prev };
+          delete next[workspaceId];
+          return next;
+        });
+        setFocusedBatchTaskId(null);
+        useApp.getState().clearSessionFailure(workspaceId);
+        applySessionReviewCompleted({ workspaceId, reportId: outcome.targetReportId }, false);
+        if (showToast || outcome.completedCount > 1) {
+          useApp
+            .getState()
+            .notify(
+              'success',
+              outcome.completedCount > 1
+                ? i18n.t('workbench:workbench.batchAllCompletedToast', { count: outcome.completedCount })
+                : i18n.t('workbench:workbench.reviewCompletedToast'),
+            );
+        }
+      } else if (outcome.retainBatch) {
+        // 整批 0 报告但存在失败模型：保留批次视图展示每路独立错误与重试入口。
+        useApp.getState().clearSessionFailure(workspaceId);
+        setSettledBatchByWorkspace((prev) => ({ ...prev, [workspaceId]: batchId }));
+        const firstFailed = outcome.incompleteTasks.find((t) => t.state === 'failed');
+        if (firstFailed) {
+          setFocusedBatchTaskId((curr) =>
+            curr && outcome.nextBatch.taskOrder.includes(curr) ? curr : firstFailed.taskId,
+          );
+        }
+      } else {
+        setSettledBatchByWorkspace((prev) => {
+          if (prev[workspaceId] !== batchId) return prev;
+          const next = { ...prev };
+          delete next[workspaceId];
+          return next;
+        });
+        setFocusedBatchTaskId(null);
+      }
+    },
+    [applySessionReviewCompleted, updateBatchTrackers],
+  );
+
   // 监测本会话主动发起的审查任务（同时覆盖 review.updated 推送与定时 refresh 轮询，消除竞态）。
   useEffect(() => {
-    const { completed, nextPending } = consumeCompletedSessionReview(sessionReviewTasksRef.current, tasks);
+    if (sessionReviewTasksRef.current.size === 0 || tasks.length === 0) return;
+    const { settled, nextPending } = consumeSettledSessionTasks(sessionReviewTasksRef.current, tasks);
     sessionReviewTasksRef.current = nextPending;
-    if (completed) {
-      applySessionReviewCompleted(completed, true);
+    for (const item of settled) {
+      handleSessionReviewSettled(item, true);
     }
-  }, [tasks, activeId, applySessionReviewCompleted]);
+  }, [tasks, activeId, handleSessionReviewSettled]);
 
   const reportId = resolveActiveReportId(selectedReport, activeId);
 
@@ -2616,7 +2943,7 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, [reportId, activeId]);
+  }, [reportId, activeId, reportCacheBump]);
 
   useEffect(() => {
     if (!initialized.current) {
@@ -2759,6 +3086,23 @@ export default function App() {
             sessionFailures: nextSessionFailures(s.sessionFailures, workspaceId, updated),
           }));
           const nowReviewActive = hasActiveReviewTask(useApp.getState().tasks, useApp.getState().activeId);
+          if (updated.batchId && batchTrackersRef.current[updated.batchId]) {
+            const bid = updated.batchId;
+            const prevTracker = batchTrackersRef.current[bid];
+            const prevSnap = prevTracker.tasksById[updated.taskId];
+            const nextTracker = syncBatchTrackerTasks(prevTracker, [{ ...updated, workspaceId }]);
+            if (nextTracker !== prevTracker) {
+              batchTrackersRef.current = { ...batchTrackersRef.current, [bid]: nextTracker };
+              const metaChanged =
+                prevSnap?.state !== updated.state ||
+                prevSnap?.reportId !== updated.reportId ||
+                prevSnap?.error !== updated.error ||
+                (updated.snapshotIds?.length ?? 0) !== (prevSnap?.snapshotIds?.length ?? 0);
+              if (metaChanged) {
+                setBatchTrackers(batchTrackersRef.current);
+              }
+            }
+          }
           if (wasReviewActive && !nowReviewActive) {
             // 审查结束后立刻补刷一次完整仓库状态并恢复 4s 轮询。
             pollDelayMs = POLL_BASE_MS;
@@ -2777,19 +3121,25 @@ export default function App() {
                 updated.error
                   ? formatAppError(updated.error, i18n.t)
                   : i18n.t('workbench:workbench.reviewFailedToast'),
+                updated.batchId && updated.model ? { title: updated.model } : undefined,
               );
           if (matchedSessionId) {
-            if (updated.state === 'completed' && updated.reportId) {
+            if (
+              (updated.state === 'completed' && updated.reportId) ||
+              updated.state === 'failed' ||
+              updated.state === 'cancelled'
+            ) {
               sessionReviewTasksRef.current.delete(matchedSessionId);
-              applySessionReviewCompleted(
-                { workspaceId, reportId: updated.reportId },
-                previous?.state !== 'completed',
+              handleSessionReviewSettled(
+                { ...updated, workspaceId },
+                updated.state === 'completed' ? previous?.state !== 'completed' : false,
               );
-            } else if (updated.state === 'failed' || updated.state === 'cancelled') {
-              sessionReviewTasksRef.current.delete(matchedSessionId);
             }
-          } else if (updated.state === 'completed' && previous?.state !== 'completed' && isCurrentWorkspace) {
-            useApp.getState().notify('success', i18n.t('workbench:workbench.reviewCompletedToast'));
+          } else if (updated.state === 'completed' && previous?.state !== 'completed') {
+            setReportRefreshToken((n) => n + 1);
+            if (isCurrentWorkspace) {
+              useApp.getState().notify('success', i18n.t('workbench:workbench.reviewCompletedToast'));
+            }
           }
         }
       }
@@ -2861,6 +3211,18 @@ export default function App() {
     };
   }, []);
 
+  function buildReviewRepositories(): ParamsMap['reviews.start']['repositories'] {
+    return commitMode
+      ? reviewCommits.map((c) => ({ repoId: c.repoId, commitOid: c.commitOid }))
+      : repoMode
+        ? reviewRepos.map((r) => ({
+            repoId: r.repoId,
+            source: repoReviewSource,
+            ...(r.paths.length ? { paths: r.paths } : {}),
+          }))
+        : repos.map((r) => ({ repoId: r.id }));
+  }
+
   async function startReview() {
     const store = useApp.getState();
     if (running || store.busy.reviewStart || store.closing) return;
@@ -2871,13 +3233,58 @@ export default function App() {
     } else if (!repos.length) {
       return;
     }
+    const reviewRepositories = buildReviewRepositories();
     setSelectedReport(null);
     setReadyCompletedReport(null);
     setShowCommitReady(false);
     setShowRepoReady(false);
+    clearSettledBatch(store.activeId);
     store.clearSessionFailure(store.activeId);
     store.setBusy('reviewStart', true);
     try {
+      if (isMultiModel) {
+        const createdList = await call(
+          window.collate.reviews.startBatch({
+            workspaceId: store.activeId,
+            targets: activeSelections,
+            ...(selectedSkill ? { skillId: selectedSkill.id } : {}),
+            intent: '',
+            repositories: reviewRepositories,
+          }),
+        );
+        const batchId = createdList[0]?.batchId ?? null;
+        const createdIds = new Set(createdList.map((item) => item.taskId));
+        for (const item of createdList) {
+          sessionReviewTasksRef.current.add(item.taskId);
+        }
+        if (batchId) {
+          batchContextRef.current[batchId] = {
+            workspaceId: store.activeId,
+            repositories: reviewRepositories,
+            skillId: selectedSkill?.id,
+            intent: '',
+          };
+          const tracker = createSessionBatchTracker(batchId, store.activeId, createdList);
+          updateBatchTrackers((prev) => ({ ...prev, [batchId]: tracker }));
+          setDismissedIncompleteBatches((prev) => {
+            if (!prev.has(batchId)) return prev;
+            const next = new Set(prev);
+            next.delete(batchId);
+            return next;
+          });
+          setFocusedBatchTaskId(createdList[0]?.taskId ?? null);
+        }
+        useApp.setState((s) => ({
+          tasks: {
+            ...s.tasks,
+            [store.activeId]: [
+              ...createdList,
+              ...(s.tasks[store.activeId] ?? []).filter((t) => !createdIds.has(t.taskId)),
+            ],
+          },
+        }));
+        return;
+      }
       const created = await call(
         window.collate.reviews.start({
           workspaceId: store.activeId,
@@ -2885,15 +3292,7 @@ export default function App() {
           ...(activeModel ? { model: activeModel } : {}),
           ...(selectedSkill ? { skillId: selectedSkill.id } : {}),
           intent: '',
-          repositories: commitMode
-            ? reviewCommits.map((c) => ({ repoId: c.repoId, commitOid: c.commitOid }))
-            : repoMode
-              ? reviewRepos.map((r) => ({
-                  repoId: r.repoId,
-                  source: repoReviewSource,
-                  ...(r.paths.length ? { paths: r.paths } : {}),
-                }))
-              : repos.map((r) => ({ repoId: r.id })),
+          repositories: reviewRepositories,
         }),
       );
       sessionReviewTasksRef.current.add(created.taskId);
@@ -2912,6 +3311,99 @@ export default function App() {
       store.setError(e);
     } finally {
       store.setBusy('reviewStart', false);
+    }
+  }
+
+  async function cancelAllBatchReviews() {
+    const targets = displayBatchTasks.filter(
+      (item) => ACTIVE_REVIEW_STATES.includes(item.state) && item.state !== 'cancel_requested',
+    );
+    if (!targets.length) return;
+    await Promise.all(
+      targets.map((item) =>
+        call(window.collate.reviews.cancel({ taskId: item.taskId })).catch(useApp.getState().setError),
+      ),
+    );
+  }
+
+  async function retryBatchTask(failedTask: Task) {
+    const batchId = failedTask.batchId ?? null;
+    const store = useApp.getState();
+    if (
+      !batchId ||
+      !failedTask.profileId ||
+      retryingTaskIdsRef.current.has(failedTask.taskId) ||
+      store.closing
+    ) {
+      return;
+    }
+    const ctx = batchContextRef.current[batchId];
+    const tracker = batchTrackersRef.current[batchId];
+    if (!ctx || !tracker) return;
+    const snapshotIds = batchReusableSnapshotIds(
+      tracker,
+      failedTask,
+      reportBatchId === batchId ? report?.snapshots : null,
+    );
+    retryingTaskIdsRef.current.add(failedTask.taskId);
+    setRetryingTaskIds((prev) => {
+      const next = new Set(prev);
+      next.add(failedTask.taskId);
+      return next;
+    });
+    try {
+      const created = await call(
+        window.collate.reviews.start({
+          workspaceId: ctx.workspaceId,
+          profileId: failedTask.profileId,
+          ...(failedTask.model ? { model: failedTask.model } : {}),
+          ...(ctx.skillId ? { skillId: ctx.skillId } : {}),
+          intent: ctx.intent,
+          repositories: ctx.repositories,
+          batchId,
+          ...(snapshotIds && snapshotIds.length > 0 ? { snapshotIds } : {}),
+        }),
+      );
+      sessionReviewTasksRef.current.add(created.taskId);
+      updateBatchTrackers((prev) => {
+        const current = prev[batchId];
+        if (!current) return prev;
+        return { ...prev, [batchId]: registerBatchRetry(current, failedTask.taskId, created) };
+      });
+      setDismissedIncompleteBatches((prev) => {
+        if (!prev.has(batchId)) return prev;
+        const next = new Set(prev);
+        next.delete(batchId);
+        return next;
+      });
+      setSettledBatchByWorkspace((prev) => {
+        if (prev[ctx.workspaceId] !== batchId) return prev;
+        const next = { ...prev };
+        delete next[ctx.workspaceId];
+        return next;
+      });
+      setSelectedReport(null);
+      setPreview(null);
+      setFocusedBatchTaskId(created.taskId);
+      useApp.setState((s) => ({
+        tasks: {
+          ...s.tasks,
+          [created.workspaceId]: [
+            created,
+            ...(s.tasks[created.workspaceId] ?? []).filter((t) => t.taskId !== created.taskId),
+          ],
+        },
+      }));
+    } catch (e) {
+      store.setError(e);
+    } finally {
+      retryingTaskIdsRef.current.delete(failedTask.taskId);
+      setRetryingTaskIds((prev) => {
+        if (!prev.has(failedTask.taskId)) return prev;
+        const next = new Set(prev);
+        next.delete(failedTask.taskId);
+        return next;
+      });
     }
   }
 
@@ -3302,7 +3794,116 @@ export default function App() {
   });
 
   const liveUsage = useMemo(() => normalizeUsage(task?.usage), [task?.usage]);
+  const focusedLiveUsage = useMemo(() => normalizeUsage(focusedBatchTask?.usage), [focusedBatchTask?.usage]);
   const failureUsage = useMemo(() => normalizeUsage(failure?.usage), [failure?.usage]);
+
+  const readyEngineSummary = isMultiModel
+    ? [
+        selectedSkill ? selectedSkill.name : null,
+        t('workbench:workbench.multiModelEngineSummary', { count: activeSelections.length }),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : currentProfile
+      ? [selectedSkill ? selectedSkill.name : null, currentProfile.name, activeModel]
+          .filter(Boolean)
+          .join(' · ')
+      : t('workbench:workbench.noProviderConfigured');
+
+  const renderMultiModelQueueSection = () =>
+    isMultiModel ? (
+      <div className="ready-card-sec ready-models-sec">
+        <div className="ready-sec-label">
+          <span>{t('workbench:workbench.multiModelQueueTitle', { count: activeSelections.length })}</span>
+          <span className="ready-models-hint">{t('workbench:workbench.multiModelQueueHint')}</span>
+        </div>
+        <div className="ready-model-chips">
+          {activeSelections.map((sel) => (
+            <span key={encodeModelChoice(sel.profileId, sel.model)} className="ready-model-chip">
+              <FileText size={11} className="ready-model-chip-ic" aria-hidden="true" />
+              <span className="ready-model-chip-name mono" title={sel.model}>
+                {sel.model}
+              </span>
+              <button
+                type="button"
+                className="ready-model-chip-x"
+                aria-label={t('workbench:workbench.multiModelRemoveAria', { model: sel.model })}
+                onClick={() => handleToggleModel(sel.profileId, sel.model)}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          ))}
+        </div>
+      </div>
+    ) : null;
+
+  const renderRunningTaskBody = (
+    targetTask: Task,
+    targetUsage: ReturnType<typeof normalizeUsage>,
+    targetStartedAt: number | null,
+  ) =>
+    targetTask.orchestration ? (
+      <BuiltInMultiAgentView
+        title={
+          selectedSkill
+            ? t('workbench:agent.title', { name: selectedSkill.name })
+            : t('workbench:workbench.defaultBuiltinSkill')
+        }
+        scopeLabel={
+          commitMode
+            ? t('workbench:agent.scopeCommit')
+            : repoMode
+              ? t('workbench:agent.scopeAll')
+              : t('workbench:agent.scopeStaged')
+        }
+        progress={targetTask.progress}
+        orchestration={targetTask.orchestration}
+        preview={targetTask.preview}
+        usage={targetUsage}
+        toolCalls={targetTask.toolCalls}
+        model={targetTask.model || activeModel || undefined}
+      />
+    ) : (
+      <div className="review-running">
+        <div className="stream-banner">
+          <div className="stream-banner-top">
+            <span className="spinner sm" />
+            <strong>
+              {commitMode
+                ? t('workbench:workbench.runningCommitsBanner')
+                : repoMode
+                  ? t('workbench:workbench.runningCodebaseBanner')
+                  : t('workbench:workbench.runningStagedBanner')}
+            </strong>
+            <span className="spacer" />
+            <span className="muted">
+              {targetTask.progress ?? t('workbench:workbench.runningProgressFallback')}
+            </span>
+            {targetStartedAt !== null && <ElapsedTimer startedAt={targetStartedAt} className="muted" />}
+            {targetUsage && (
+              <TokenUsagePill
+                usage={targetUsage}
+                toolCalls={targetTask.toolCalls}
+                model={targetTask.model || activeModel || undefined}
+                prefix={t('common:usage.consumedPrefix')}
+                live
+              />
+            )}
+          </div>
+          <div className="indeterminate" />
+        </div>
+        {targetTask.preview ? (
+          <Markdown text={targetTask.preview} streaming />
+        ) : (
+          <div className="review-loading-lines">
+            <span />
+            <span />
+            <span />
+          </div>
+        )}
+      </div>
+    );
 
   return (
     <div
@@ -3657,7 +4258,12 @@ export default function App() {
                   runningReview={
                     running
                       ? {
-                          progress: task?.progress ?? undefined,
+                          progress: isMultiBatchRunning
+                            ? t('workbench:workbench.batchProgressSummary', {
+                                done: batchDoneCount,
+                                total: displayBatchTasks.length,
+                              })
+                            : (task?.progress ?? undefined),
                           active: !report,
                           onOpen: () => {
                             setSelectedReport(null);
@@ -3782,7 +4388,7 @@ export default function App() {
             <>
               <header className="review-toolbar">
                 <div className="wb-status-group">
-                  {report && (
+                  {(report || (!running && isMultiBatchView)) && (
                     <button
                       type="button"
                       className="icon-btn sm wb-back-btn"
@@ -3800,6 +4406,8 @@ export default function App() {
                         if (running) {
                           setSelectedReport(null);
                           setPreview(null);
+                        } else if (!report && settledBatchId) {
+                          clearSettledBatch(activeId);
                         } else {
                           returnToStagedReady();
                         }
@@ -3810,6 +4418,35 @@ export default function App() {
                   )}
                   <span className="wb-title">{t('workbench:workbench.title')}</span>
                 </div>
+
+                {report?.batchReports && report.batchReports.length > 1 && (
+                  <Segmented
+                    className="batch-report-tabs"
+                    role="tablist"
+                    aria-label={t('workbench:workbench.batchTabsAria')}
+                  >
+                    {report.batchReports.map((sibling) => {
+                      const isCurrent = sibling.id === report.id;
+                      return (
+                        <button
+                          key={sibling.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={isCurrent}
+                          className={isCurrent ? 'active' : ''}
+                          title={sibling.model}
+                          onClick={() => {
+                            if (isCurrent) return;
+                            setSelectedReport({ workspaceId: activeId, reportId: sibling.id });
+                            setPreview(null);
+                          }}
+                        >
+                          <span className="batch-report-tab-name mono">{sibling.model}</span>
+                        </button>
+                      );
+                    })}
+                  </Segmented>
+                )}
 
                 <span className="spacer" />
 
@@ -3859,27 +4496,48 @@ export default function App() {
                         profiles={profiles}
                         profileId={profileId}
                         activeModel={activeModel}
+                        multiSelectEnabled={multiModelEnabled}
+                        selectedModels={activeSelections}
                         onSelect={(nextProfileId, nextModel) =>
                           useApp.getState().selectProfile(nextProfileId, nextModel)
                         }
+                        onToggleMultiSelect={(enabled) => useApp.getState().setMultiModelEnabled(enabled)}
+                        onToggleModel={handleToggleModel}
                         onConfigure={() => setSettingsTab('providers')}
                       />
-                      {showToolbarAction && running && (
-                        <button
-                          className="btn review-button"
-                          disabled={task.state === 'cancel_requested'}
-                          onClick={() =>
-                            void call(window.collate.reviews.cancel({ taskId: task.taskId })).catch(
-                              useApp.getState().setError,
-                            )
-                          }
-                        >
-                          <span className="spinner sm" />
-                          {task.state === 'cancel_requested'
-                            ? t('workbench:workbench.stopping')
-                            : t('workbench:workbench.stopReview')}
-                        </button>
-                      )}
+                      {showToolbarAction &&
+                        running &&
+                        (isMultiBatchRunning ? (
+                          <button
+                            className="btn review-button"
+                            disabled={displayBatchTasks
+                              .filter((item) => ACTIVE_REVIEW_STATES.includes(item.state))
+                              .every((item) => item.state === 'cancel_requested')}
+                            onClick={() => void cancelAllBatchReviews()}
+                          >
+                            <span className="spinner sm" />
+                            {displayBatchTasks
+                              .filter((item) => ACTIVE_REVIEW_STATES.includes(item.state))
+                              .every((item) => item.state === 'cancel_requested')
+                              ? t('workbench:workbench.stopping')
+                              : t('workbench:workbench.stopAllReviews')}
+                          </button>
+                        ) : (
+                          <button
+                            className="btn review-button"
+                            disabled={task.state === 'cancel_requested'}
+                            onClick={() =>
+                              void call(window.collate.reviews.cancel({ taskId: task.taskId })).catch(
+                                useApp.getState().setError,
+                              )
+                            }
+                          >
+                            <span className="spinner sm" />
+                            {task.state === 'cancel_requested'
+                              ? t('workbench:workbench.stopping')
+                              : t('workbench:workbench.stopReview')}
+                          </button>
+                        ))}
                     </>
                   )}
                 </div>
@@ -3916,69 +4574,263 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                {running && !report ? (
-                  task.orchestration ? (
-                    <BuiltInMultiAgentView
-                      title={
-                        selectedSkill
-                          ? t('workbench:agent.title', { name: selectedSkill.name })
-                          : t('workbench:workbench.defaultBuiltinSkill')
-                      }
-                      scopeLabel={
-                        commitMode
-                          ? t('workbench:agent.scopeCommit')
-                          : repoMode
-                            ? t('workbench:agent.scopeAll')
-                            : t('workbench:agent.scopeStaged')
-                      }
-                      progress={task.progress}
-                      orchestration={task.orchestration}
-                      preview={task.preview}
-                      usage={liveUsage}
-                      toolCalls={task.toolCalls}
-                      model={activeModel || undefined}
-                    />
-                  ) : (
-                    <div className="review-running">
-                      <div className="stream-banner">
-                        <div className="stream-banner-top">
-                          <span className="spinner sm" />
-                          <strong>
-                            {commitMode
-                              ? t('workbench:workbench.runningCommitsBanner')
-                              : repoMode
-                                ? t('workbench:workbench.runningCodebaseBanner')
-                                : t('workbench:workbench.runningStagedBanner')}
-                          </strong>
+                {(running || isMultiBatchView) && !report ? (
+                  isMultiBatchView && focusedBatchTask ? (
+                    <div className="batch-run-wrap">
+                      {!running && settledBatchId && (
+                        <div className="batch-settled-banner" role="status">
+                          <AlertTriangle size={14} className="batch-ic bad" />
+                          <span>{t('workbench:workbench.batchSettledFailedBanner')}</span>
                           <span className="spacer" />
-                          <span className="muted">
-                            {task.progress ?? t('workbench:workbench.runningProgressFallback')}
-                          </span>
-                          {activeReviewStartedAt !== null && (
-                            <ElapsedTimer startedAt={activeReviewStartedAt} className="muted" />
-                          )}
-                          {liveUsage && (
-                            <TokenUsagePill
-                              usage={liveUsage}
-                              toolCalls={task.toolCalls}
-                              model={activeModel || undefined}
-                              prefix={t('common:usage.consumedPrefix')}
-                              live
-                            />
-                          )}
+                          <button
+                            type="button"
+                            className="btn small ghost"
+                            onClick={() => clearSettledBatch(activeId)}
+                          >
+                            {t('common:actions.back')}
+                          </button>
                         </div>
-                        <div className="indeterminate" />
+                      )}
+                      <div
+                        className="batch-run-strip"
+                        role="tablist"
+                        aria-label={t('workbench:workbench.batchRunningAria')}
+                      >
+                        {displayBatchTasks.map((item) => {
+                          const isFocused = item.taskId === focusedBatchTask.taskId;
+                          const itemActive = ACTIVE_REVIEW_STATES.includes(item.state);
+                          const itemUsage = normalizeUsage(item.usage);
+                          const itemStart =
+                            item.orchestration?.startedAt ??
+                            runningStartedAtMapRef.current.get(item.taskId) ??
+                            null;
+                          const finalDurationMs =
+                            !itemActive && item.orchestration?.startedAt && item.orchestration?.updatedAt
+                              ? Math.max(0, item.orchestration.updatedAt - item.orchestration.startedAt)
+                              : null;
+                          const stateClass = itemActive
+                            ? 'is-running'
+                            : item.state === 'completed'
+                              ? 'is-done'
+                              : item.state === 'failed'
+                                ? 'is-failed'
+                                : 'is-cancelled';
+                          return (
+                            <button
+                              key={item.taskId}
+                              type="button"
+                              role="tab"
+                              aria-selected={isFocused}
+                              className={`batch-run-card ${stateClass}${isFocused ? ' active' : ''}`}
+                              onClick={() => setFocusedBatchTaskId(item.taskId)}
+                            >
+                              <div className="batch-card-top">
+                                {itemActive ? (
+                                  <span className="spinner sm" />
+                                ) : item.state === 'completed' ? (
+                                  <Check size={13} className="batch-ic ok" />
+                                ) : item.state === 'failed' ? (
+                                  <AlertTriangle size={13} className="batch-ic bad" />
+                                ) : (
+                                  <Square size={11} className="batch-ic muted" />
+                                )}
+                                <span className="batch-card-model mono" title={item.model || activeModel}>
+                                  {item.model || activeModel}
+                                </span>
+                                {itemActive && itemStart !== null ? (
+                                  <ElapsedTimer
+                                    startedAt={itemStart}
+                                    minNow={item.orchestration?.updatedAt}
+                                    className="batch-card-time"
+                                  />
+                                ) : finalDurationMs !== null ? (
+                                  <span className="batch-card-time tabular">
+                                    {formatDuration(finalDurationMs)}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="batch-card-sub">
+                                <span
+                                  className={`batch-card-sub-text${
+                                    item.state === 'completed' ? ' ok' : item.state === 'failed' ? ' bad' : ''
+                                  }`}
+                                >
+                                  {item.state === 'completed'
+                                    ? t('workbench:workbench.batchCardDone')
+                                    : item.state === 'failed'
+                                      ? t('workbench:workbench.batchCardFailed')
+                                      : item.state === 'cancelled'
+                                        ? t('workbench:workbench.batchCardCancelled')
+                                        : (item.progress ?? t('workbench:workbench.runningProgressFallback'))}
+                                </span>
+                                {itemActive && itemUsage && itemUsage.totalTokens > 0 && (
+                                  <span className="batch-card-tokens mono">
+                                    {formatTokenCompact(itemUsage.totalTokens)}
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
                       </div>
-                      {task.preview ? (
-                        <Markdown text={task.preview} streaming />
+
+                      {ACTIVE_REVIEW_STATES.includes(focusedBatchTask.state) ? (
+                        <>
+                          <div className="batch-focus-bar">
+                            <span className="pill accent mono">{focusedBatchTask.model || activeModel}</span>
+                            <span className="batch-focus-progress">
+                              {focusedBatchTask.progress ?? t('workbench:workbench.runningProgressFallback')}
+                            </span>
+                            <span className="spacer" />
+                            <button
+                              type="button"
+                              className="btn small ghost"
+                              disabled={focusedBatchTask.state === 'cancel_requested'}
+                              onClick={() =>
+                                void call(
+                                  window.collate.reviews.cancel({ taskId: focusedBatchTask.taskId }),
+                                ).catch(useApp.getState().setError)
+                              }
+                            >
+                              <Square size={11} />
+                              {focusedBatchTask.state === 'cancel_requested'
+                                ? t('workbench:workbench.stopping')
+                                : t('workbench:workbench.stopThisModel')}
+                            </button>
+                          </div>
+                          {renderRunningTaskBody(focusedBatchTask, focusedLiveUsage, activeReviewStartedAt)}
+                        </>
+                      ) : focusedBatchTask.state === 'completed' && focusedBatchTask.reportId ? (
+                        <>
+                          <div className="batch-early-banner" role="status">
+                            <Check size={14} className="completed-banner-ic" />
+                            <span>
+                              {t('workbench:workbench.batchCardEarlyNotice', {
+                                model: focusedBatchTask.model || '',
+                              })}
+                            </span>
+                            <span className="spacer" />
+                            {focusedEarlyReport && (
+                              <button
+                                type="button"
+                                className="icon-btn sm"
+                                aria-label={t('workbench:workbench.copyReportAria')}
+                                title={t('workbench:workbench.copyReportTitle')}
+                                onClick={() => {
+                                  const store = useApp.getState();
+                                  void call(window.collate.app.copy({ text: focusedEarlyReport.rawMarkdown }))
+                                    .then(() =>
+                                      store.notify('success', t('workbench:workbench.copiedReportToast')),
+                                    )
+                                    .catch(store.setError);
+                                }}
+                              >
+                                <Copy size={13} />
+                              </button>
+                            )}
+                          </div>
+                          {focusedEarlyReport ? (
+                            <Report report={focusedEarlyReport} open={openPreview} />
+                          ) : (
+                            <div className="empty">
+                              <span className="spinner" />
+                            </div>
+                          )}
+                        </>
+                      ) : focusedBatchTask.state === 'failed' ? (
+                        <div className="batch-focus-state">
+                          <div className="report-empty-failure">
+                            <AlertTriangle size={22} className="danger" />
+                            <p className="report-empty-title">
+                              {focusedBatchTask.model
+                                ? `${focusedBatchTask.model} · ${t('workbench:workbench.reviewFailedTitle')}`
+                                : t('workbench:workbench.reviewFailedTitle')}
+                            </p>
+                            <p className="report-empty-reason">
+                              {focusedBatchTask.error
+                                ? formatAppError(focusedBatchTask.error, t)
+                                : t('workbench:workbench.reviewFailedToast')}
+                            </p>
+                            <div className="report-empty-actions">
+                              {needsProfileSettings(focusedBatchTask.error) && (
+                                <button
+                                  className="btn primary small"
+                                  onClick={() => setSettingsTab('providers')}
+                                >
+                                  {t('workbench:workbench.checkModelConfig')}
+                                </button>
+                              )}
+                              {focusedBatchTask.batchId &&
+                                batchContextRef.current[focusedBatchTask.batchId] &&
+                                focusedBatchTask.profileId && (
+                                  <button
+                                    className={`btn small ${needsProfileSettings(focusedBatchTask.error) ? 'ghost' : 'primary'}`}
+                                    disabled={retryingTaskIds.has(focusedBatchTask.taskId) || closing}
+                                    onClick={() => void retryBatchTask(focusedBatchTask)}
+                                  >
+                                    {retryingTaskIds.has(focusedBatchTask.taskId) ? (
+                                      <span className="spinner sm" />
+                                    ) : (
+                                      <RotateCcw size={12} />
+                                    )}
+                                    {t('common:actions.retry')}
+                                  </button>
+                                )}
+                              {!running && settledBatchId && (
+                                <button
+                                  className="btn ghost small"
+                                  onClick={() => clearSettledBatch(activeId)}
+                                >
+                                  {t('common:actions.back')}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
                       ) : (
-                        <div className="review-loading-lines">
-                          <span />
-                          <span />
-                          <span />
+                        <div className="batch-focus-state">
+                          <div className="batch-cancelled-card">
+                            <Square size={18} className="muted" />
+                            <p className="batch-cancelled-title">
+                              {focusedBatchTask.model
+                                ? `${focusedBatchTask.model} · ${t('workbench:workbench.batchModelCancelledTitle')}`
+                                : t('workbench:workbench.batchModelCancelledTitle')}
+                            </p>
+                            <p className="report-empty-reason">
+                              {t('workbench:workbench.batchModelCancelledHint')}
+                            </p>
+                            <div className="report-empty-actions">
+                              {focusedBatchTask.batchId &&
+                                batchContextRef.current[focusedBatchTask.batchId] &&
+                                focusedBatchTask.profileId && (
+                                  <button
+                                    className="btn primary small"
+                                    disabled={retryingTaskIds.has(focusedBatchTask.taskId) || closing}
+                                    onClick={() => void retryBatchTask(focusedBatchTask)}
+                                  >
+                                    {retryingTaskIds.has(focusedBatchTask.taskId) ? (
+                                      <span className="spinner sm" />
+                                    ) : (
+                                      <RotateCcw size={12} />
+                                    )}
+                                    {t('common:actions.retry')}
+                                  </button>
+                                )}
+                              {!running && settledBatchId && (
+                                <button
+                                  className="btn ghost small"
+                                  onClick={() => clearSettledBatch(activeId)}
+                                >
+                                  {t('common:actions.back')}
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         </div>
                       )}
                     </div>
+                  ) : (
+                    renderRunningTaskBody(task, liveUsage, activeReviewStartedAt)
                   )
                 ) : commitMode && showCommitReady ? (
                   <div className="report-empty commit-ready-view">
@@ -4101,22 +4953,14 @@ export default function App() {
                           )}
                         </div>
 
+                        {renderMultiModelQueueSection()}
+
                         <div className="ready-foot">
                           <div className="ready-engine-info">
-                            <span>
-                              {currentProfile
-                                ? [
-                                    selectedSkill ? selectedSkill.name : null,
-                                    currentProfile.name,
-                                    activeModel,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(' · ')
-                                : t('workbench:workbench.noProviderConfigured')}
-                            </span>
+                            <span>{readyEngineSummary}</span>
                           </div>
                           <div className="row">
-                            {!profileId ? (
+                            {!hasReviewTargetConfigured ? (
                               <button className="btn primary" onClick={() => setSettingsTab('providers')}>
                                 {t('workbench:workbench.configureProvider')}
                               </button>
@@ -4129,7 +4973,11 @@ export default function App() {
                                 {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
                                 {busyReviewStart
                                   ? t('workbench:workbench.preparingReview')
-                                  : t('workbench:workbench.startCommitReview')}
+                                  : isMultiModel
+                                    ? t('workbench:workbench.startMultiReview', {
+                                        count: activeSelections.length,
+                                      })
+                                    : t('workbench:workbench.startCommitReview')}
                               </button>
                             )}
                           </div>
@@ -4387,25 +5235,17 @@ export default function App() {
                           )}
                         </div>
 
+                        {renderMultiModelQueueSection()}
+
                         <div className="ready-foot">
                           <div className="ready-engine-info">
-                            <span>
-                              {currentProfile
-                                ? [
-                                    selectedSkill ? selectedSkill.name : null,
-                                    currentProfile.name,
-                                    activeModel,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(' · ')
-                                : t('workbench:workbench.noProviderConfigured')}
-                            </span>
+                            <span>{readyEngineSummary}</span>
                           </div>
                           <div className="row">
                             <button className="btn ghost" onClick={clearReviewRepos}>
                               {t('workbench:workbench.returnToStaged')}
                             </button>
-                            {!profileId ? (
+                            {!hasReviewTargetConfigured ? (
                               <button className="btn primary" onClick={() => setSettingsTab('providers')}>
                                 {t('workbench:workbench.configureProvider')}
                               </button>
@@ -4423,7 +5263,11 @@ export default function App() {
                                 {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
                                 {busyReviewStart
                                   ? t('workbench:workbench.preparingReview')
-                                  : t('workbench:workbench.startRepoReview')}
+                                  : isMultiModel
+                                    ? t('workbench:workbench.startMultiReview', {
+                                        count: activeSelections.length,
+                                      })
+                                    : t('workbench:workbench.startRepoReview')}
                               </button>
                             )}
                           </div>
@@ -4433,26 +5277,31 @@ export default function App() {
                   </div>
                 ) : report ? (
                   <>
-                    {running && (
+                    {running ? (
                       <div className="live-review-banner" role="status">
                         <span className="spinner sm" />
                         <strong>{t('workbench:workbench.viewingHistoryWhileRunning')}</strong>
                         <span className="live-review-banner-progress">
-                          {task.progress ?? t('workbench:workbench.runningProgressFallback')}
+                          {isMultiBatchRunning
+                            ? t('workbench:workbench.batchProgressSummary', {
+                                done: batchDoneCount,
+                                total: displayBatchTasks.length,
+                              })
+                            : (task.progress ?? t('workbench:workbench.runningProgressFallback'))}
                         </span>
                         <span className="spacer" />
                         {activeReviewStartedAt !== null && (
                           <ElapsedTimer
                             startedAt={activeReviewStartedAt}
-                            minNow={task.orchestration?.updatedAt}
+                            minNow={primaryActiveTask?.orchestration?.updatedAt}
                             className="muted"
                           />
                         )}
-                        {liveUsage && (
+                        {!isMultiBatchRunning && liveUsage && (
                           <TokenUsagePill
                             usage={liveUsage}
                             toolCalls={task.toolCalls}
-                            model={activeModel || undefined}
+                            model={task.model || activeModel || undefined}
                             prefix={t('common:usage.consumedPrefix')}
                             live
                           />
@@ -4468,6 +5317,69 @@ export default function App() {
                           {t('workbench:workbench.backToLiveReview')}
                         </button>
                       </div>
+                    ) : (
+                      reportIncompleteTasks.length > 0 &&
+                      reportBatchId && (
+                        <div className="batch-incomplete-banner" role="status">
+                          <AlertTriangle size={14} className="batch-ic bad" />
+                          <strong>
+                            {t('workbench:workbench.batchIncompleteBanner', {
+                              count: reportIncompleteTasks.length,
+                            })}
+                          </strong>
+                          <div className="batch-incomplete-items">
+                            {reportIncompleteTasks.map((item) => {
+                              const reason =
+                                item.state === 'failed'
+                                  ? item.error
+                                    ? formatAppError(item.error, t)
+                                    : t('workbench:workbench.reviewFailedToast')
+                                  : t('workbench:workbench.batchModelCancelledHint');
+                              const isRetrying = retryingTaskIds.has(item.taskId);
+                              return (
+                                <span key={item.taskId} className="batch-incomplete-chip" title={reason}>
+                                  <span className="batch-incomplete-model mono">
+                                    {item.model || item.taskId}
+                                  </span>
+                                  <span
+                                    className={`batch-incomplete-tag${item.state === 'failed' ? ' bad' : ''}`}
+                                  >
+                                    {item.state === 'failed'
+                                      ? t('workbench:workbench.batchStatusFailedShort')
+                                      : t('workbench:workbench.batchStatusCancelledShort')}
+                                  </span>
+                                  {item.profileId && (
+                                    <button
+                                      type="button"
+                                      className="btn xs batch-incomplete-retry"
+                                      disabled={isRetrying || closing}
+                                      onClick={() => void retryBatchTask(item)}
+                                    >
+                                      {isRetrying ? <span className="spinner sm" /> : <RotateCcw size={11} />}
+                                      {t('common:actions.retry')}
+                                    </button>
+                                  )}
+                                </span>
+                              );
+                            })}
+                          </div>
+                          <span className="spacer" />
+                          <button
+                            type="button"
+                            className="icon-btn xs"
+                            aria-label={t('workbench:workbench.dismissBannerAria')}
+                            onClick={() =>
+                              setDismissedIncompleteBatches((prev) => {
+                                const next = new Set(prev);
+                                next.add(reportBatchId);
+                                return next;
+                              })
+                            }
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      )
                     )}
                     <Report report={report} open={openPreview} />
                   </>
@@ -4615,21 +5527,13 @@ export default function App() {
                             )}
                           </div>
 
+                          {renderMultiModelQueueSection()}
+
                           <div className="ready-foot">
                             <div className="ready-engine-info">
-                              <span>
-                                {currentProfile
-                                  ? [
-                                      selectedSkill ? selectedSkill.name : null,
-                                      currentProfile.name,
-                                      activeModel,
-                                    ]
-                                      .filter(Boolean)
-                                      .join(' · ')
-                                  : t('workbench:workbench.noProviderConfigured')}
-                              </span>
+                              <span>{readyEngineSummary}</span>
                             </div>
-                            {!profileId ? (
+                            {!hasReviewTargetConfigured ? (
                               <button className="btn primary" onClick={() => setSettingsTab('providers')}>
                                 {t('workbench:workbench.configureProvider')}
                               </button>
@@ -4642,7 +5546,11 @@ export default function App() {
                                 {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
                                 {busyReviewStart
                                   ? t('workbench:workbench.preparingReview')
-                                  : t('workbench:workbench.startReview')}
+                                  : isMultiModel
+                                    ? t('workbench:workbench.startMultiReview', {
+                                        count: activeSelections.length,
+                                      })
+                                    : t('workbench:workbench.startReview')}
                               </button>
                             )}
                           </div>
@@ -4656,7 +5564,11 @@ export default function App() {
                           <span className="workflow-line" />
                           <span className={`workflow-step ${fileCount > 0 ? 'now' : ''}`}>
                             <span className="step-num">2</span>
-                            {t('workbench:workbench.stepReview')}
+                            {isMultiModel
+                              ? t('workbench:workbench.stepReviewMulti', {
+                                  count: activeSelections.length,
+                                })
+                              : t('workbench:workbench.stepReview')}
                           </span>
                           <span className="workflow-line" />
                           <span className="workflow-step">

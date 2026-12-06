@@ -4,6 +4,7 @@ import type {
   ChangeEntry,
   GitOperation,
   HistoryCommit,
+  Profile,
   Report,
   RepositoryStatus,
   Snapshot,
@@ -12,17 +13,22 @@ import type {
 import {
   ACCENT_THEMES,
   HISTORY_AUTO_LOAD_LIMIT,
+  MAX_MULTI_REVIEW_MODELS,
   POLL_BASE_MS,
   POLL_MAX_MS,
   POLL_REVIEW_MS,
   activeSessionFailure,
+  activeWorkspaceReviewTasks,
   applyMultiSelect,
+  batchIncompleteTasks,
+  batchReusableSnapshotIds,
   buildChangeGroups,
   buildPushFailContext,
   clampCommitPopoverTop,
   clearCommittedDrafts,
-  consumeCompletedSessionReview,
+  consumeSettledSessionTasks,
   countSelectedDirectoryFiles,
+  createSessionBatchTracker,
   decodeModelChoice,
   directoryCoverage,
   encodeModelChoice,
@@ -44,7 +50,9 @@ import {
   nextSessionFailures,
   parseRefs,
   positionContextMenu,
+  pruneDeletedBatchReports,
   pushFailDetailText,
+  registerBatchRetry,
   reportDurationMs,
   reportFileStats,
   reportFileTarget,
@@ -59,10 +67,13 @@ import {
   resolveAccent,
   resolveActiveReportId,
   resolveAnchoredLineRange,
+  resolveBatchVisibleTasks,
   resolveCompletionSwitch,
   resolveHistoryExpandedRepos,
   resolveShiftAnchor,
   resolveTheme,
+  sanitizeSelectedModels,
+  settleSessionBatchTask,
   shouldAutoLoadHistoryPage,
   shouldCloseAnchoredPopoverOnScroll,
   shouldSuppressPreviewOnClick,
@@ -71,6 +82,7 @@ import {
   snapshotFileGlyph,
   splitDisplayPath,
   toggleDirectoryPrefix,
+  toggleSelectedModel,
   workspaceStatusSignature,
 } from '../src/workbench';
 import {
@@ -981,35 +993,35 @@ describe('session report opening ignores historical reports on startup and avoid
     };
 
     // 历史已完成任务不在 pending 集合中，不会被自动打开。
-    const coldStart = consumeCompletedSessionReview(new Set(), [historicalCompleted]);
-    expect(coldStart.completed).toBeNull();
+    const coldStart = consumeSettledSessionTasks(new Set(), [historicalCompleted]);
+    expect(coldStart.settled).toEqual([]);
     expect(coldStart.nextPending.size).toBe(0);
 
     // 本会话发起的任务运行中时保持等待。
-    const whileRunning = consumeCompletedSessionReview(new Set(['sess-1', 'sess-2']), [
+    const whileRunning = consumeSettledSessionTasks(new Set(['sess-1', 'sess-2']), [
       runningTask,
       historicalCompleted,
     ]);
-    expect(whileRunning.completed).toBeNull();
+    expect(whileRunning.settled).toEqual([]);
     expect([...whileRunning.nextPending]).toEqual(['sess-1', 'sess-2']);
 
-    // 本会话发起的任务完成时自动返回新报告并移出 pending，后续轮询不会再次触发；已取消任务同步清理。
-    const onComplete = consumeCompletedSessionReview(whileRunning.nextPending, [
+    // 本会话发起的任务完成或取消时均被消费并移出 pending，后续轮询不会再次触发。
+    const onComplete = consumeSettledSessionTasks(whileRunning.nextPending, [
       finishedTask,
       cancelledTask,
       historicalCompleted,
     ]);
-    expect(onComplete.completed).toEqual({ workspaceId: 'ws-a', reportId: 'rep-new' });
+    expect(onComplete.settled.map((t) => [t.taskId, t.state, t.reportId])).toEqual([
+      ['sess-1', 'completed', 'rep-new'],
+      ['sess-2', 'cancelled', undefined],
+    ]);
     expect(onComplete.nextPending.size).toBe(0);
 
-    const nextPoll = consumeCompletedSessionReview(onComplete.nextPending, [
-      finishedTask,
-      historicalCompleted,
-    ]);
-    expect(nextPoll.completed).toBeNull();
+    const nextPoll = consumeSettledSessionTasks(onComplete.nextPending, [finishedTask, historicalCompleted]);
+    expect(nextPoll.settled).toEqual([]);
 
-    // 兜底兼容：若仅 reviewId 命中待观察集合也能正常触发自动切换。
-    const viaReviewId = consumeCompletedSessionReview(new Set(['rev-alias']), [
+    // 兜底兼容：若仅 reviewId 命中待观察集合也能正常消费。
+    const viaReviewId = consumeSettledSessionTasks(new Set(['rev-alias']), [
       {
         taskId: 'task-external',
         reviewId: 'rev-alias',
@@ -1018,7 +1030,7 @@ describe('session report opening ignores historical reports on startup and avoid
         reportId: 'rep-alias',
       },
     ]);
-    expect(viaReviewId.completed).toEqual({ workspaceId: 'ws-a', reportId: 'rep-alias' });
+    expect(viaReviewId.settled.map((t) => t.reportId)).toEqual(['rep-alias']);
     expect(viaReviewId.nextPending.size).toBe(0);
   });
 });
@@ -1888,5 +1900,394 @@ describe('multi-repo history PaneView layout, sash resizing and auto-scroll pagi
         hasError: false,
       }),
     ).toBe(false);
+  });
+});
+
+describe('multi-model independent review selection and batch task helpers', () => {
+  const sampleProfiles: Profile[] = [
+    {
+      id: 'p-openai',
+      name: 'OpenAI',
+      version: 1,
+      hasKey: true,
+      config: {
+        provider: 'compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-5',
+        models: ['gpt-5', 'gpt-5-mini'],
+        authMode: 'stored',
+        maxInputBytes: 200000,
+        maxOutputTokens: 4096,
+        maxToolCalls: 20,
+        timeoutSeconds: 120,
+        exclusions: [],
+        thinking: 'default',
+      },
+    },
+    {
+      id: 'p-anthropic',
+      name: 'Anthropic',
+      version: 1,
+      hasKey: true,
+      config: {
+        provider: 'compatible',
+        baseUrl: 'https://api.anthropic.com',
+        model: 'claude-sonnet-4-5',
+        models: ['claude-sonnet-4-5', 'claude-opus-4-1'],
+        authMode: 'stored',
+        maxInputBytes: 200000,
+        maxOutputTokens: 4096,
+        maxToolCalls: 20,
+        timeoutSeconds: 120,
+        exclusions: [],
+        thinking: 'default',
+      },
+    },
+  ];
+
+  it('sanitizes persisted selectedModels by filtering removed models, deduplicating, and falling back', () => {
+    const cleaned = sanitizeSelectedModels(
+      [
+        { profileId: 'p-openai', model: 'gpt-5' },
+        { profileId: 'p-openai', model: 'gpt-5' },
+        { profileId: 'p-openai', model: 'removed-model' },
+        { profileId: 'missing-profile', model: 'gpt-5' },
+        { profileId: 'p-anthropic', model: 'claude-sonnet-4-5' },
+      ],
+      sampleProfiles,
+    );
+    expect(cleaned).toEqual([
+      { profileId: 'p-openai', model: 'gpt-5' },
+      { profileId: 'p-anthropic', model: 'claude-sonnet-4-5' },
+    ]);
+
+    const withFallback = sanitizeSelectedModels([], sampleProfiles, {
+      profileId: 'p-anthropic',
+      model: 'claude-opus-4-1',
+    });
+    expect(withFallback).toEqual([{ profileId: 'p-anthropic', model: 'claude-opus-4-1' }]);
+  });
+
+  it('toggles selected models while enforcing minimum 1 and maximum model limit', () => {
+    const start = [{ profileId: 'p-openai', model: 'gpt-5' }];
+    const minBlocked = toggleSelectedModel(start, { profileId: 'p-openai', model: 'gpt-5' });
+    expect(minBlocked.status).toBe('min_one');
+    expect(minBlocked.next).toEqual(start);
+
+    const added = toggleSelectedModel(start, { profileId: 'p-anthropic', model: 'claude-sonnet-4-5' });
+    expect(added.status).toBe('added');
+    expect(added.next).toHaveLength(2);
+
+    const removed = toggleSelectedModel(added.next, { profileId: 'p-openai', model: 'gpt-5' });
+    expect(removed.status).toBe('removed');
+    expect(removed.next).toEqual([{ profileId: 'p-anthropic', model: 'claude-sonnet-4-5' }]);
+
+    const atLimit = Array.from({ length: MAX_MULTI_REVIEW_MODELS }, (_, idx) => ({
+      profileId: 'p-openai',
+      model: `m-${idx}`,
+    }));
+    const capped = toggleSelectedModel(atLimit, { profileId: 'p-anthropic', model: 'claude-opus-4-1' });
+    expect(capped.status).toBe('max_reached');
+    expect(capped.next).toHaveLength(MAX_MULTI_REVIEW_MODELS);
+  });
+
+  it('tracks multiple concurrent workspace review tasks and consumes settled batch tasks together', () => {
+    const batchTasks: Task[] = [
+      {
+        taskId: 't-1',
+        reviewId: 't-1',
+        workspaceId: 'ws-1',
+        batchId: 'batch-1',
+        model: 'gpt-5',
+        state: 'completed',
+        reportId: 'rep-1',
+      },
+      {
+        taskId: 't-2',
+        reviewId: 't-2',
+        workspaceId: 'ws-1',
+        batchId: 'batch-1',
+        model: 'claude-sonnet-4-5',
+        state: 'running',
+      },
+      {
+        taskId: 't-3',
+        reviewId: 't-3',
+        workspaceId: 'ws-1',
+        batchId: 'batch-1',
+        model: 'gemini-2.5-pro',
+        state: 'failed',
+      },
+      {
+        taskId: 't-4',
+        reviewId: 't-4',
+        workspaceId: 'ws-1',
+        batchId: 'batch-1',
+        model: 'deepseek-r1',
+        state: 'completed',
+        reportId: 'rep-4',
+      },
+    ];
+
+    expect(activeWorkspaceReviewTasks(batchTasks).map((t) => t.taskId)).toEqual(['t-2']);
+
+    const { settled, nextPending } = consumeSettledSessionTasks(
+      new Set(['t-1', 't-2', 't-3', 't-4']),
+      batchTasks,
+    );
+    expect(settled.map((t) => [t.taskId, t.state, t.reportId])).toEqual([
+      ['t-1', 'completed', 'rep-1'],
+      ['t-3', 'failed', undefined],
+      ['t-4', 'completed', 'rep-4'],
+    ]);
+    expect([...nextPending]).toEqual(['t-2']);
+  });
+
+  it('retains incomplete models after batch settlement and supports post-batch single-model retry on the same snapshot', () => {
+    const tA: Task = {
+      taskId: 't-a',
+      workspaceId: 'ws-1',
+      batchId: 'batch-1',
+      profileId: 'p-openai',
+      model: 'gpt-5',
+      state: 'running',
+      snapshotIds: ['snap-shared'],
+    };
+    const tB: Task = {
+      taskId: 't-b',
+      workspaceId: 'ws-1',
+      batchId: 'batch-1',
+      profileId: 'p-anthropic',
+      model: 'claude-sonnet-4-5',
+      state: 'running',
+      snapshotIds: ['snap-shared'],
+    };
+    const tC: Task = {
+      taskId: 't-c',
+      workspaceId: 'ws-1',
+      batchId: 'batch-1',
+      profileId: 'p-openai',
+      model: 'gpt-5-mini',
+      state: 'running',
+      snapshotIds: ['snap-shared'],
+    };
+
+    let tracker = createSessionBatchTracker('batch-1', 'ws-1', [tA, tB, tC]);
+
+    // A 先完成，B 和 C 仍在运行
+    const step1 = settleSessionBatchTask({
+      batch: tracker,
+      item: { ...tA, state: 'completed', reportId: 'rep-a' },
+      workspaceTasks: [{ ...tA, state: 'completed', reportId: 'rep-a' }, tB, tC],
+      focusedTaskId: 't-a',
+    });
+    expect(step1.kind).toBe('running');
+    tracker = step1.nextBatch;
+
+    // B 失败（网络超时），C 仍在运行
+    const failedB: Task = {
+      ...tB,
+      state: 'failed',
+      error: { code: 'TIMEOUT', message: 'Request timed out', retry: 'retryable' },
+    };
+    const step2 = settleSessionBatchTask({
+      batch: tracker,
+      item: failedB,
+      workspaceTasks: [{ ...tA, state: 'completed', reportId: 'rep-a' }, failedB, tC],
+      focusedTaskId: 't-a',
+    });
+    expect(step2.kind).toBe('running');
+    tracker = step2.nextBatch;
+
+    // C 完成 -> 整批结算，但因为 B 失败，retainBatch 必须为 true 以保留单路重试入口与错误详情
+    const doneC: Task = { ...tC, state: 'completed', reportId: 'rep-c' };
+    const step3 = settleSessionBatchTask({
+      batch: tracker,
+      item: doneC,
+      workspaceTasks: [
+        // 模拟 SQLite 轮询读回缺少 batchId/model/profileId 的旧记录
+        { taskId: 't-a', workspaceId: 'ws-1', state: 'completed', reportId: 'rep-a' },
+        { taskId: 't-b', workspaceId: 'ws-1', state: 'failed' },
+        doneC,
+      ],
+      focusedTaskId: 't-a',
+    });
+    expect(step3.kind).toBe('settled');
+    if (step3.kind !== 'settled') throw new Error('expected settled');
+    expect(step3.targetReportId).toBe('rep-a');
+    expect(step3.completedCount).toBe(2);
+    expect(step3.retainBatch).toBe(true);
+    expect(step3.incompleteTasks).toHaveLength(1);
+    expect(step3.incompleteTasks[0].model).toBe('claude-sonnet-4-5');
+    expect(step3.incompleteTasks[0].profileId).toBe('p-anthropic');
+    expect(step3.incompleteTasks[0].error?.code).toBe('TIMEOUT');
+    expect(batchReusableSnapshotIds(step3.nextBatch, step3.incompleteTasks[0])).toEqual(['snap-shared']);
+
+    // 结算后对 B 发起单路重试 -> 原位替换 t-b，隐藏旧失败任务，再跑完后所有模型全部完成并释放批次
+    const retryB: Task = {
+      taskId: 't-b2',
+      workspaceId: 'ws-1',
+      batchId: 'batch-1',
+      profileId: 'p-anthropic',
+      model: 'claude-sonnet-4-5',
+      state: 'running',
+      snapshotIds: ['snap-shared'],
+    };
+    const afterRetry = registerBatchRetry(step3.nextBatch, 't-b', retryB);
+    expect(resolveBatchVisibleTasks(afterRetry).map((t) => t.taskId)).toEqual(['t-a', 't-b2', 't-c']);
+    expect(batchIncompleteTasks(afterRetry)).toHaveLength(0);
+
+    const step4 = settleSessionBatchTask({
+      batch: afterRetry,
+      item: { ...retryB, state: 'completed', reportId: 'rep-b2' },
+      workspaceTasks: [{ ...retryB, state: 'completed', reportId: 'rep-b2' }],
+      focusedTaskId: 't-b2',
+    });
+    expect(step4.kind).toBe('settled');
+    if (step4.kind !== 'settled') throw new Error('expected settled');
+    expect(step4.targetReportId).toBe('rep-b2');
+    expect(step4.completedCount).toBe(3);
+    expect(step4.retainBatch).toBe(false);
+    expect(step4.invalidateReportIds.sort()).toEqual(['rep-a', 'rep-b2', 'rep-c']);
+  });
+
+  it('prunes reports deleted mid-batch so settlement never auto-opens a deleted report', () => {
+    const tA: Task = {
+      taskId: 't-a',
+      workspaceId: 'ws-1',
+      batchId: 'batch-del',
+      profileId: 'p-openai',
+      model: 'gpt-5',
+      state: 'running',
+    };
+    const tB: Task = {
+      taskId: 't-b',
+      workspaceId: 'ws-1',
+      batchId: 'batch-del',
+      profileId: 'p-anthropic',
+      model: 'claude-sonnet-4-5',
+      state: 'running',
+    };
+    let tracker = createSessionBatchTracker('batch-del', 'ws-1', [tA, tB]);
+
+    // A 先完成产出 rep-a，且当前焦点停留在 t-a
+    const mid = settleSessionBatchTask({
+      batch: tracker,
+      item: { ...tA, state: 'completed', reportId: 'rep-a' },
+      workspaceTasks: [{ ...tA, state: 'completed', reportId: 'rep-a' }, tB],
+      focusedTaskId: 't-a',
+    });
+    expect(mid.kind).toBe('running');
+    tracker = mid.nextBatch;
+
+    // 批次尚未结束时，用户从左侧报告历史删除了 rep-a
+    const prunedMap = pruneDeletedBatchReports({ 'batch-del': tracker }, new Set(['rep-a']));
+    tracker = prunedMap['batch-del'];
+    expect(tracker.completedByTask).toEqual({});
+    expect(tracker.tasksById['t-a'].reportId).toBeNull();
+
+    // B 随后完成产出 rep-b -> 结算绝不能打开已删除的 rep-a，必须落到存活的 rep-b 且数量为 1
+    const settled = settleSessionBatchTask({
+      batch: tracker,
+      item: { ...tB, state: 'completed', reportId: 'rep-b' },
+      workspaceTasks: [
+        { ...tA, state: 'completed', reportId: null },
+        { ...tB, state: 'completed', reportId: 'rep-b' },
+      ],
+      focusedTaskId: 't-a',
+    });
+    expect(settled.kind).toBe('settled');
+    if (settled.kind !== 'settled') throw new Error('expected settled');
+    expect(settled.targetReportId).toBe('rep-b');
+    expect(settled.completedCount).toBe(1);
+    expect(settled.retainBatch).toBe(false);
+  });
+
+  it('retains all-failed batch for per-model inspection and retry, while dismissing all-cancelled batch cleanly', () => {
+    const tA: Task = {
+      taskId: 't-a',
+      workspaceId: 'ws-1',
+      batchId: 'batch-fail',
+      profileId: 'p-openai',
+      model: 'gpt-5',
+      state: 'running',
+    };
+    const tB: Task = {
+      taskId: 't-b',
+      workspaceId: 'ws-1',
+      batchId: 'batch-fail',
+      profileId: 'p-anthropic',
+      model: 'claude-sonnet-4-5',
+      state: 'running',
+    };
+    const failedA: Task = {
+      ...tA,
+      state: 'failed',
+      error: { code: 'RATE_LIMITED', message: '429', retry: 'retryable' },
+    };
+    const failedB: Task = {
+      ...tB,
+      state: 'failed',
+      error: { code: 'AUTH_REQUIRED', message: '401', retry: 'user_action' },
+    };
+
+    let failTracker = createSessionBatchTracker('batch-fail', 'ws-1', [tA, tB]);
+    const f1 = settleSessionBatchTask({
+      batch: failTracker,
+      item: failedA,
+      workspaceTasks: [failedA, tB],
+      focusedTaskId: 't-a',
+    });
+    expect(f1.kind).toBe('running');
+    failTracker = f1.nextBatch;
+
+    const f2 = settleSessionBatchTask({
+      batch: failTracker,
+      item: failedB,
+      workspaceTasks: [failedA, failedB],
+      focusedTaskId: 't-a',
+    });
+    expect(f2.kind).toBe('settled');
+    if (f2.kind !== 'settled') throw new Error('expected settled');
+    expect(f2.targetReportId).toBeNull();
+    expect(f2.completedCount).toBe(0);
+    expect(f2.hasFailed).toBe(true);
+    expect(f2.retainBatch).toBe(true);
+    expect(f2.incompleteTasks.map((t) => [t.model, t.error?.code])).toEqual([
+      ['gpt-5', 'RATE_LIMITED'],
+      ['claude-sonnet-4-5', 'AUTH_REQUIRED'],
+    ]);
+
+    // 全部手动停止且无报告 -> 不保留失败视图，干净返回准备页
+    let cancelTracker = createSessionBatchTracker('batch-cancel', 'ws-1', [
+      { ...tA, batchId: 'batch-cancel' },
+      { ...tB, batchId: 'batch-cancel' },
+    ]);
+    const c1 = settleSessionBatchTask({
+      batch: cancelTracker,
+      item: { ...tA, batchId: 'batch-cancel', state: 'cancelled' },
+      workspaceTasks: [
+        { ...tA, batchId: 'batch-cancel', state: 'cancelled' },
+        { ...tB, batchId: 'batch-cancel', state: 'running' },
+      ],
+      focusedTaskId: 't-a',
+    });
+    expect(c1.kind).toBe('running');
+    cancelTracker = c1.nextBatch;
+
+    const c2 = settleSessionBatchTask({
+      batch: cancelTracker,
+      item: { ...tB, batchId: 'batch-cancel', state: 'cancelled' },
+      workspaceTasks: [
+        { ...tA, batchId: 'batch-cancel', state: 'cancelled' },
+        { ...tB, batchId: 'batch-cancel', state: 'cancelled' },
+      ],
+      focusedTaskId: 't-a',
+    });
+    expect(c2.kind).toBe('settled');
+    if (c2.kind !== 'settled') throw new Error('expected settled');
+    expect(c2.completedCount).toBe(0);
+    expect(c2.hasFailed).toBe(false);
+    expect(c2.retainBatch).toBe(false);
   });
 });

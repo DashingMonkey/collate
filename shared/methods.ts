@@ -40,6 +40,7 @@ export const IPC_METHODS = [
   'git.reset',
   'snapshot.diff',
   'reviews.start',
+  'reviews.startBatch',
   'reviews.skip',
   'reviews.tasks',
   'reviews.cancel',

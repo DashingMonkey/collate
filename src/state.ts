@@ -14,6 +14,7 @@ import {
   type GitOperation,
   type MessageDraft,
   type MessageStreamEvent,
+  type ModelSelection,
   type Phase,
   type Profile,
   type Report,
@@ -29,9 +30,12 @@ import { createToast, dropToast, pushToast, type Toast, type ToastKind, type Toa
 import {
   resolveAccent,
   resolveTheme,
+  sanitizeSelectedModels,
   syncDocumentAppearance,
+  toggleSelectedModel,
   type AccentTheme,
   type ColorTheme,
+  type ToggleModelSelectionStatus,
 } from './workbench';
 
 export type { Toast, ToastKind, ToastOptions } from './toast';
@@ -119,6 +123,8 @@ interface State {
   profiles: Profile[];
   profileId: string;
   selectedModel: string;
+  multiModelEnabled: boolean;
+  selectedModels: ModelSelection[];
   exclusions: string[];
   theme: ColorTheme;
   accent: AccentTheme;
@@ -161,7 +167,19 @@ interface State {
   clearSessionFailure: (workspaceId: string) => void;
   persist: () => Promise<void>;
   persistShell: (
-    patch: Partial<Pick<State, 'theme' | 'accent' | 'locale' | 'aiLanguage' | 'profileId' | 'selectedModel'>>,
+    patch: Partial<
+      Pick<
+        State,
+        | 'theme'
+        | 'accent'
+        | 'locale'
+        | 'aiLanguage'
+        | 'profileId'
+        | 'selectedModel'
+        | 'multiModelEnabled'
+        | 'selectedModels'
+      >
+    >,
   ) => Promise<void>;
   setBusy: (key: string, value: boolean) => void;
   setTheme: (next?: ColorTheme) => void;
@@ -169,6 +187,9 @@ interface State {
   setLocale: (locale: LocalePreference) => void;
   setAiLanguage: (aiLanguage: AiLanguagePreference) => void;
   selectProfile: (id: string, model?: string) => void;
+  setMultiModelEnabled: (enabled: boolean) => void;
+  toggleModelSelection: (profileId: string, model: string) => ToggleModelSelectionStatus;
+  removeModelSelection: (profileId: string, model: string) => ToggleModelSelectionStatus;
   saveExclusions: (patterns: string[]) => Promise<void>;
   loadSkills: () => Promise<void>;
   importSkill: (params: {
@@ -285,6 +306,8 @@ export const useApp = create<State>((set, get) => ({
   profiles: [],
   profileId: '',
   selectedModel: '',
+  multiModelEnabled: false,
+  selectedModels: [],
   exclusions: [...DEFAULT_EXCLUSIONS],
   theme: initialTheme,
   accent: initialAccent,
@@ -496,9 +519,73 @@ export const useApp = create<State>((set, get) => ({
     const profile = get().profiles.find((p) => p.id === profileId);
     const models = profile ? profileModels(profile.config) : [];
     const nextModel = model && models.includes(model) ? model : model || profile?.config.model || '';
-    set({ profileId, selectedModel: nextModel });
-    void persistShellPatch({ profileId, selectedModel: nextModel }).catch(get().setError);
+    const nextSelectedModels =
+      !get().multiModelEnabled && profileId && nextModel
+        ? [{ profileId, model: nextModel }]
+        : get().selectedModels;
+    set({ profileId, selectedModel: nextModel, selectedModels: nextSelectedModels });
+    void persistShellPatch({
+      profileId,
+      selectedModel: nextModel,
+      ...(get().multiModelEnabled ? {} : { selectedModels: nextSelectedModels }),
+    }).catch(get().setError);
   },
+  setMultiModelEnabled: (enabled) => {
+    const state = get();
+    const fallback =
+      state.profileId && state.selectedModel
+        ? { profileId: state.profileId, model: state.selectedModel }
+        : null;
+    const sanitized = sanitizeSelectedModels(state.selectedModels, state.profiles, fallback);
+    if (enabled) {
+      set({ multiModelEnabled: true, selectedModels: sanitized });
+      void persistShellPatch({ multiModelEnabled: true, selectedModels: sanitized }).catch(state.setError);
+      return;
+    }
+    const primary = sanitized[0] ?? fallback;
+    const nextProfileId = primary?.profileId ?? state.profileId;
+    const nextModel = primary?.model ?? state.selectedModel;
+    const nextSelected = primary ? [primary] : [];
+    set({
+      multiModelEnabled: false,
+      profileId: nextProfileId,
+      selectedModel: nextModel,
+      selectedModels: nextSelected,
+    });
+    void persistShellPatch({
+      multiModelEnabled: false,
+      profileId: nextProfileId,
+      selectedModel: nextModel,
+      selectedModels: nextSelected,
+    }).catch(state.setError);
+  },
+  toggleModelSelection: (profileId, model) => {
+    const state = get();
+    const fallback =
+      state.profileId && state.selectedModel
+        ? { profileId: state.profileId, model: state.selectedModel }
+        : null;
+    const current = sanitizeSelectedModels(state.selectedModels, state.profiles, fallback);
+    const { next, status } = toggleSelectedModel(current, { profileId, model });
+    if (status === 'min_one' || status === 'max_reached') {
+      return status;
+    }
+    const primary = next[0] ?? fallback;
+    const nextProfileId = primary?.profileId ?? state.profileId;
+    const nextModel = primary?.model ?? state.selectedModel;
+    set({
+      selectedModels: next,
+      profileId: nextProfileId,
+      selectedModel: nextModel,
+    });
+    void persistShellPatch({
+      selectedModels: next,
+      profileId: nextProfileId,
+      selectedModel: nextModel,
+    }).catch(state.setError);
+    return status;
+  },
+  removeModelSelection: (profileId, model) => get().toggleModelSelection(profileId, model),
   saveExclusions: async (patterns) => {
     const cleaned = patterns.map((s) => s.trim()).filter(Boolean);
     await call(window.collate.settings.set({ key: 'exclusions', value: cleaned }));
@@ -589,7 +676,16 @@ export const useApp = create<State>((set, get) => ({
         return [] as Skill[];
       });
       const saved = (shell ?? {}) as Partial<
-        Pick<State, 'activeId' | 'theme' | 'accent' | 'profileId' | 'selectedModel'>
+        Pick<
+          State,
+          | 'activeId'
+          | 'theme'
+          | 'accent'
+          | 'profileId'
+          | 'selectedModel'
+          | 'multiModelEnabled'
+          | 'selectedModels'
+        >
       > & { lastClosedWorkspaceId?: string; locale?: unknown; aiLanguage?: unknown };
       const savedUi = (ui ?? {}) as {
         workspaces?: Record<string, WorkspaceUI>;
@@ -610,6 +706,12 @@ export const useApp = create<State>((set, get) => ({
         saved.selectedModel && allowedModels.includes(saved.selectedModel)
           ? saved.selectedModel
           : (chosenProfile?.config.model ?? '');
+      const nextMultiEnabled = Boolean(saved.multiModelEnabled);
+      const nextSelectedModels = sanitizeSelectedModels(
+        saved.selectedModels,
+        profiles,
+        nextProfileId && nextModel ? { profileId: nextProfileId, model: nextModel } : null,
+      );
       const visibleWorkspaces = workspaces.filter((w) => !w.forgotten);
       const bootMode = window.collate?.initialMode;
       const bootWorkspaceId = window.collate?.initialWorkspaceId;
@@ -646,6 +748,8 @@ export const useApp = create<State>((set, get) => ({
         aiLanguage: nextAiLanguage,
         profileId: nextProfileId,
         selectedModel: nextModel,
+        multiModelEnabled: nextMultiEnabled,
+        selectedModels: nextSelectedModels,
         activeId: nextActiveId,
         workspaceUi: sanitizePersistedWorkspaceUi(savedUi.workspaces),
         drafts: sanitizePersistedDrafts(savedUi.drafts),
@@ -936,6 +1040,20 @@ export const useApp = create<State>((set, get) => ({
         savedModel && allowedModels.includes(savedModel)
           ? savedModel
           : (chosenProfile?.config.model ?? state.selectedModel);
+      const nextMultiEnabled =
+        typeof value.multiModelEnabled === 'boolean' ? value.multiModelEnabled : state.multiModelEnabled;
+      const nextSelectedModels =
+        value.selectedModels !== undefined
+          ? sanitizeSelectedModels(
+              value.selectedModels,
+              state.profiles,
+              nextProfileId && nextModel ? { profileId: nextProfileId, model: nextModel } : null,
+            )
+          : sanitizeSelectedModels(
+              state.selectedModels,
+              state.profiles,
+              nextProfileId && nextModel ? { profileId: nextProfileId, model: nextModel } : null,
+            );
       syncDocumentAppearance(nextTheme, nextAccent);
       if (nextResolvedLocale !== state.resolvedLocale) {
         setRendererLocale(nextResolvedLocale);
@@ -948,6 +1066,8 @@ export const useApp = create<State>((set, get) => ({
         aiLanguage: nextAiLanguage,
         profileId: nextProfileId,
         selectedModel: nextModel,
+        multiModelEnabled: nextMultiEnabled,
+        selectedModels: nextSelectedModels,
       });
       return;
     }
@@ -971,7 +1091,17 @@ export const useApp = create<State>((set, get) => ({
       state.selectedModel && allowedModels.includes(state.selectedModel)
         ? state.selectedModel
         : (chosenProfile?.config.model ?? '');
-    set({ profiles, profileId: nextProfileId, selectedModel: nextModel });
+    const nextSelectedModels = sanitizeSelectedModels(
+      state.selectedModels,
+      profiles,
+      nextProfileId && nextModel ? { profileId: nextProfileId, model: nextModel } : null,
+    );
+    set({
+      profiles,
+      profileId: nextProfileId,
+      selectedModel: nextModel,
+      selectedModels: nextSelectedModels,
+    });
   },
   syncSkills: async () => {
     set({ skills: await call(window.collate.skills.list({})) });

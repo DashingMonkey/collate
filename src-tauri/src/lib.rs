@@ -89,6 +89,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "git.reset",
     "snapshot.diff",
     "reviews.start",
+    "reviews.startBatch",
     "reviews.skip",
     "reviews.tasks",
     "reviews.cancel",
@@ -163,6 +164,7 @@ const WRITE_METHODS: &[&str] = &[
 
 const API_TASK_METHODS: &[&str] = &[
     "reviews.start",
+    "reviews.startBatch",
     "messages.generate",
     "rules.infer",
     "diagrams.repair",
@@ -2024,6 +2026,7 @@ async fn dispatch_rpc(
             Ok(json!(state.executor.cancel_message(request_id)))
         }
         "reviews.start" => state.executor.start(params),
+        "reviews.startBatch" => state.executor.start_batch(params),
         "reviews.skip" => {
             let workspace_id = require_str(&params, "workspaceId")?.to_string();
             let snapshots = state.core.call("snapshot.captureBatch", params).await?;

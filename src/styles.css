@@ -1018,12 +1018,92 @@ svg {
   flex: none;
   color: var(--muted);
 }
+.mp-multi-ic {
+  flex: none;
+  color: var(--accent);
+}
+.mp-multi-ic.warn {
+  color: var(--warn);
+}
 .xselect-menu.mp-menu {
   width: 300px;
   padding: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+.mp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--sidebar);
+  flex: none;
+}
+.mp-head-title {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+.mp-multi-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 5px;
+  color: var(--sub);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+.mp-multi-toggle:hover:not(:disabled),
+.mp-multi-toggle:focus-visible {
+  background: var(--hover);
+  color: var(--ink);
+}
+.mp-multi-toggle.on {
+  color: var(--ink);
+}
+.mp-multi-label {
+  line-height: 1;
+}
+.switch.mp-switch {
+  display: inline-block;
+  width: 28px;
+  height: 16px;
+}
+.switch.mp-switch i {
+  width: 12px;
+  height: 12px;
+}
+.switch.mp-switch.on i {
+  left: 14px;
+}
+.info-tooltip.mp-multi-tip {
+  padding: 6px 9px;
+  max-width: min(248px, calc(100vw - 16px));
+}
+.mp-check {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--line-strong);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: #ffffff;
+  background: transparent;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+.mp-check.on {
+  background: var(--primary);
+  border-color: var(--primary);
 }
 .mp-list {
   flex: 1;

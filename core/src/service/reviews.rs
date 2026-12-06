@@ -706,9 +706,60 @@ impl Service {
                     .iter()
                     .map(|id| self.snapshot(id))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(
-                    json!({"id":report,"reviewId":review,"rawMarkdown":markdown,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":serde_json::from_str::<Value>(&metadata)?,"createdAt":time,"snapshots":snaps,"workspaceId":task["workspaceId"]}),
-                )
+                let metadata_val: Value = serde_json::from_str(&metadata)?;
+                let batch_reports = if let Some(batch_id) = metadata_val
+                    .get("batchId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && let Some(ws_id) = task.get("workspaceId").and_then(Value::as_str)
+                {
+                    let mut stmt = self.store.db.prepare(
+                        "SELECT r.id, r.metadata_json, r.created_at FROM reports r JOIN review_sessions s ON s.id=r.review_id WHERE s.workspace_id=?1 AND json_extract(r.metadata_json, '$.batchId')=?2 ORDER BY r.created_at ASC, r.id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![ws_id, batch_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    let mut siblings = Vec::new();
+                    for row in rows {
+                        let (sib_id, sib_meta_str, sib_created) = row?;
+                        let sib_meta: Value =
+                            serde_json::from_str(&sib_meta_str).unwrap_or(Value::Null);
+                        let sib_model = sib_meta
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let sib_profile = sib_meta
+                            .get("profileId")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        let mut entry = json!({
+                            "id": sib_id,
+                            "model": sib_model,
+                            "createdAt": sib_created,
+                        });
+                        if let (Some(pid), Some(obj)) = (sib_profile, entry.as_object_mut()) {
+                            obj.insert("profileId".to_string(), json!(pid));
+                        }
+                        siblings.push(entry);
+                    }
+                    if siblings.len() > 1 {
+                        Some(siblings)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut out = json!({"id":report,"reviewId":review,"rawMarkdown":markdown,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":metadata_val,"createdAt":time,"snapshots":snaps,"workspaceId":task["workspaceId"]});
+                if let (Some(siblings), Some(obj)) = (batch_reports, out.as_object_mut()) {
+                    obj.insert("batchReports".to_string(), Value::Array(siblings));
+                }
+                Ok(out)
             }
             "reports.delete" => {
                 let report = string(p, "reportId")?;

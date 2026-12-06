@@ -98,6 +98,16 @@ export interface CodebaseReviewSelection {
   repoName: string;
   paths: string[];
 }
+export interface ModelSelection {
+  profileId: string;
+  model: string;
+}
+export interface BatchReportRef {
+  id: string;
+  model: string;
+  profileId?: string;
+  createdAt: string;
+}
 export interface ReportSummary {
   id: string;
   reviewId: string;
@@ -110,6 +120,7 @@ export interface Report extends ReportSummary {
   rawMarkdown: string;
   snapshots: Snapshot[];
   metadata: Record<string, unknown>;
+  batchReports?: BatchReportRef[];
 }
 export interface StorageGcStats {
   snapshots: number;
@@ -157,6 +168,9 @@ export interface Task {
   taskId: string;
   workspaceId: string;
   state: string;
+  batchId?: string | null;
+  profileId?: string;
+  model?: string;
   version?: number;
   reportId?: string | null;
   reviewId?: string;

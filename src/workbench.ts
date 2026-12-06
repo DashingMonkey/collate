@@ -6,7 +6,9 @@ import type {
   ChangeEntry,
   ColorTheme,
   GitOperation,
+  ModelSelection,
   PreviewTarget,
+  Profile,
   Report,
   ReportReadFile,
   ReportTargetMeta,
@@ -15,6 +17,7 @@ import type {
   Snapshot,
   Task,
 } from '../shared/types';
+import { profileModels } from '../shared/models';
 
 export type { AccentTheme, ColorTheme };
 
@@ -649,6 +652,67 @@ export function decodeModelChoice(value: string): { profileId: string; model: st
   return profileId && model ? { profileId, model } : null;
 }
 
+export const MAX_MULTI_REVIEW_MODELS = 12;
+
+/** 清洗多选模型列表：过滤失效服务商或已移除模型并按 (profileId, model) 去重，为空时回退当前单选模型。 */
+export function sanitizeSelectedModels(
+  raw: unknown,
+  profiles: readonly Profile[],
+  fallback?: ModelSelection | null,
+  maxCount = MAX_MULTI_REVIEW_MODELS,
+): ModelSelection[] {
+  const allowedByProfile = new Map<string, Set<string>>();
+  for (const profile of profiles) {
+    allowedByProfile.set(profile.id, new Set(profileModels(profile.config)));
+  }
+  const out: ModelSelection[] = [];
+  const seen = new Set<string>();
+  const tryPush = (candidate: unknown) => {
+    if (out.length >= maxCount || !candidate || typeof candidate !== 'object') return;
+    const rec = candidate as { profileId?: unknown; model?: unknown };
+    if (typeof rec.profileId !== 'string' || typeof rec.model !== 'string') return;
+    const allowed = allowedByProfile.get(rec.profileId);
+    if (!allowed || !allowed.has(rec.model)) return;
+    const key = encodeModelChoice(rec.profileId, rec.model);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push({ profileId: rec.profileId, model: rec.model });
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) tryPush(item);
+  }
+  if (out.length === 0 && fallback) {
+    tryPush(fallback);
+  }
+  return out;
+}
+
+export type ToggleModelSelectionStatus = 'added' | 'removed' | 'min_one' | 'max_reached';
+
+/** 多选模型切换：保证至少保留 1 个模型，并受单次上限约束。 */
+export function toggleSelectedModel(
+  current: readonly ModelSelection[],
+  target: ModelSelection,
+  maxCount = MAX_MULTI_REVIEW_MODELS,
+): { next: ModelSelection[]; status: ToggleModelSelectionStatus } {
+  const targetKey = encodeModelChoice(target.profileId, target.model);
+  if (!targetKey) return { next: [...current], status: 'min_one' };
+  const exists = current.some((item) => encodeModelChoice(item.profileId, item.model) === targetKey);
+  if (exists) {
+    if (current.length <= 1) {
+      return { next: [...current], status: 'min_one' };
+    }
+    return {
+      next: current.filter((item) => encodeModelChoice(item.profileId, item.model) !== targetKey),
+      status: 'removed',
+    };
+  }
+  if (current.length >= maxCount) {
+    return { next: [...current], status: 'max_reached' };
+  }
+  return { next: [...current, target], status: 'added' };
+}
+
 /** 标题栏完整路径：按平台还原原生分隔符（Windows 反斜杠 / macOS 斜杠），并去掉 Windows 长路径前缀。 */
 export function fullPath(path?: string | null, platform?: string) {
   if (!path) return '';
@@ -771,18 +835,18 @@ export function resolveActiveReportId(
 
 /**
  * 核对本会话主动发起的审查任务集合：
- * 若某任务已变为 completed 并产出 reportId，返回需要自动打开的报告引用并将其移出待观察集合；
- * 若任务已终结（failed / cancelled）也同步清理，防止重复触发并免疫定时 refresh 与事件推送竞态。
+ * 一次消费所有已进入终态（`completed` 且含 `reportId`，或 `failed` / `cancelled`）的任务并移出待观察集合，
+ * 防止重复触发并免疫定时 refresh 与事件推送竞态。
  */
-export function consumeCompletedSessionReview(
+export function consumeSettledSessionTasks(
   pendingTaskIds: ReadonlySet<string>,
   tasks: readonly Task[],
-): { completed: SelectedReportRef | null; nextPending: Set<string> } {
+): { settled: Task[]; nextPending: Set<string> } {
   if (pendingTaskIds.size === 0 || tasks.length === 0) {
-    return { completed: null, nextPending: new Set(pendingTaskIds) };
+    return { settled: [], nextPending: new Set(pendingTaskIds) };
   }
   const nextPending = new Set(pendingTaskIds);
-  let completed: SelectedReportRef | null = null;
+  const settled: Task[] = [];
   for (const item of tasks) {
     const matchedId = nextPending.has(item.taskId)
       ? item.taskId
@@ -790,17 +854,334 @@ export function consumeCompletedSessionReview(
         ? item.reviewId
         : null;
     if (!matchedId) continue;
-    if (item.state === 'completed' && item.reportId) {
+    if (
+      (item.state === 'completed' && item.reportId) ||
+      item.state === 'failed' ||
+      item.state === 'cancelled'
+    ) {
       nextPending.delete(matchedId);
-      if (!completed) completed = { workspaceId: item.workspaceId, reportId: item.reportId };
-    } else if (item.state === 'failed' || item.state === 'cancelled') {
-      nextPending.delete(matchedId);
+      settled.push(item);
     }
   }
-  return { completed, nextPending };
+  return { settled, nextPending };
 }
 
-/** 判断审查失败是否与模型服务配置或鉴权凭据有关，用于提供直达模型设置的入口。 */
+/** 单次多模型独立审查批次的前端跟踪状态（单源真相，免疫 SQLite 轮询缺字段与中途删报告）。 */
+export interface SessionBatchTracker {
+  batchId: string;
+  workspaceId: string;
+  taskOrder: string[];
+  pendingTaskIds: string[];
+  /** 每个任务最近一次完整快照（保留 batchId/profileId/model/snapshotIds 与各路独立 error）。 */
+  tasksById: Record<string, Task>;
+  /** taskId -> reportId（仅保留仍存在、未被删除的报告）。 */
+  completedByTask: Record<string, string>;
+  /** 已被重试替代的旧失败/已停止任务 ID。 */
+  supersededTaskIds: string[];
+}
+
+export type SettleSessionBatchResult =
+  | {
+      kind: 'running';
+      nextBatch: SessionBatchTracker;
+      completedReportId: string | null;
+      invalidateReportIds: string[];
+    }
+  | {
+      kind: 'settled';
+      nextBatch: SessionBatchTracker;
+      targetReportId: string | null;
+      completedCount: number;
+      incompleteTasks: Task[];
+      hasFailed: boolean;
+      retainBatch: boolean;
+      invalidateReportIds: string[];
+    };
+
+/** 合并同任务快照：当定时 refresh 从 SQLite 读回缺少 batchId/profileId/model 的任务时保留原批次元信息。 */
+export function mergeTaskPreservingBatchMeta(
+  previous: Task | undefined,
+  incoming: Task,
+  batchId: string,
+): Task {
+  return {
+    ...previous,
+    ...incoming,
+    batchId: incoming.batchId ?? previous?.batchId ?? batchId,
+    profileId: incoming.profileId ?? previous?.profileId,
+    model: incoming.model ?? previous?.model,
+    snapshotIds: incoming.snapshotIds?.length ? incoming.snapshotIds : previous?.snapshotIds,
+    reportId: incoming.reportId !== undefined ? incoming.reportId : previous?.reportId,
+    error: incoming.error ?? (incoming.state === 'failed' ? previous?.error : undefined),
+    orchestration: incoming.orchestration ?? previous?.orchestration,
+    usage: incoming.usage ?? previous?.usage,
+  };
+}
+
+/** 创建多模型独立审查批次跟踪器。 */
+export function createSessionBatchTracker(
+  batchId: string,
+  workspaceId: string,
+  created: readonly Task[],
+): SessionBatchTracker {
+  const tasksById: Record<string, Task> = {};
+  const taskOrder: string[] = [];
+  const pendingTaskIds: string[] = [];
+  for (const item of created) {
+    tasksById[item.taskId] = mergeTaskPreservingBatchMeta(undefined, item, batchId);
+    taskOrder.push(item.taskId);
+    pendingTaskIds.push(item.taskId);
+  }
+  return {
+    batchId,
+    workspaceId,
+    taskOrder,
+    pendingTaskIds,
+    tasksById,
+    completedByTask: {},
+    supersededTaskIds: [],
+  };
+}
+
+/** 将最新推送/轮询到的任务状态同步进批次跟踪器，并保留每路模型的完整元信息与错误详情。 */
+export function syncBatchTrackerTasks(
+  batch: SessionBatchTracker,
+  incomingTasks: readonly Task[],
+): SessionBatchTracker {
+  if (incomingTasks.length === 0) return batch;
+  const superseded = new Set(batch.supersededTaskIds);
+  let nextTasksById: Record<string, Task> | null = null;
+  for (const item of incomingTasks) {
+    if (superseded.has(item.taskId)) continue;
+    const prev = batch.tasksById[item.taskId];
+    if (!prev && item.batchId !== batch.batchId) continue;
+    const merged = mergeTaskPreservingBatchMeta(prev, item, batch.batchId);
+    if (
+      prev &&
+      prev.state === merged.state &&
+      prev.progress === merged.progress &&
+      prev.preview === merged.preview &&
+      prev.reportId === merged.reportId &&
+      prev.error === merged.error &&
+      prev.orchestration === merged.orchestration &&
+      prev.usage === merged.usage &&
+      prev.toolCalls === merged.toolCalls &&
+      prev.snapshotIds === merged.snapshotIds
+    ) {
+      continue;
+    }
+    if (!nextTasksById) nextTasksById = { ...batch.tasksById };
+    nextTasksById[item.taskId] = merged;
+  }
+  return nextTasksById ? { ...batch, tasksById: nextTasksById } : batch;
+}
+
+/** 返回批次内当前可见的有序任务列表（按初始选择顺序排列，过滤已被重试替代的旧任务）。 */
+export function resolveBatchVisibleTasks(batch: SessionBatchTracker, liveTasks?: readonly Task[]): Task[] {
+  const synced = liveTasks ? syncBatchTrackerTasks(batch, liveTasks) : batch;
+  const superseded = new Set(synced.supersededTaskIds);
+  const seen = new Set<string>();
+  const ordered: Task[] = [];
+  for (const tid of synced.taskOrder) {
+    if (superseded.has(tid) || seen.has(tid)) continue;
+    const item = synced.tasksById[tid];
+    if (item) {
+      seen.add(tid);
+      ordered.push(item);
+    }
+  }
+  const extras = Object.values(synced.tasksById)
+    .filter((item) => !superseded.has(item.taskId) && !seen.has(item.taskId))
+    .sort((a, b) => (a.model ?? '').localeCompare(b.model ?? '') || a.taskId.localeCompare(b.taskId));
+  return [...ordered, ...extras];
+}
+
+/** 返回批次内所有处于失败或已停止状态的任务（用于批次结算后保留单路重试入口）。 */
+export function batchIncompleteTasks(batch: SessionBatchTracker, liveTasks?: readonly Task[]): Task[] {
+  return resolveBatchVisibleTasks(batch, liveTasks).filter(
+    (item) => item.state === 'failed' || item.state === 'cancelled',
+  );
+}
+
+/** 从批次任务或当前打开报告中提取可复用的冻结快照 ID，用于单模型同快照重试。 */
+export function batchReusableSnapshotIds(
+  batch: SessionBatchTracker,
+  targetTask?: Task | null,
+  fallbackReportSnapshots?: readonly { id: string }[] | null,
+): string[] | undefined {
+  if (targetTask?.snapshotIds && targetTask.snapshotIds.length > 0) {
+    return targetTask.snapshotIds;
+  }
+  for (const item of resolveBatchVisibleTasks(batch)) {
+    if (item.snapshotIds && item.snapshotIds.length > 0) {
+      return item.snapshotIds;
+    }
+  }
+  if (fallbackReportSnapshots && fallbackReportSnapshots.length > 0) {
+    return fallbackReportSnapshots.map((s) => s.id);
+  }
+  return undefined;
+}
+
+/** 登记某一路失败/已停止任务的重试新任务：原位替换卡片顺序、隐藏旧任务并加入待观察列表。 */
+export function registerBatchRetry(
+  batch: SessionBatchTracker,
+  replacedTaskId: string,
+  created: Task,
+): SessionBatchTracker {
+  const nextSuperseded = batch.supersededTaskIds.includes(replacedTaskId)
+    ? batch.supersededTaskIds
+    : [...batch.supersededTaskIds, replacedTaskId];
+  const hasSlot = batch.taskOrder.includes(replacedTaskId);
+  const nextOrder = hasSlot
+    ? batch.taskOrder.map((id) => (id === replacedTaskId ? created.taskId : id))
+    : [...batch.taskOrder, created.taskId];
+  const nextPending = [
+    ...batch.pendingTaskIds.filter((id) => id !== replacedTaskId && id !== created.taskId),
+    created.taskId,
+  ];
+  const nextCompletedByTask = { ...batch.completedByTask };
+  delete nextCompletedByTask[replacedTaskId];
+  const nextTasksById = {
+    ...batch.tasksById,
+    [created.taskId]: mergeTaskPreservingBatchMeta(undefined, created, batch.batchId),
+  };
+  return {
+    ...batch,
+    taskOrder: nextOrder,
+    pendingTaskIds: nextPending,
+    tasksById: nextTasksById,
+    completedByTask: nextCompletedByTask,
+    supersededTaskIds: nextSuperseded,
+  };
+}
+
+/** 删除报告时同步裁剪各批次跟踪器中的已删报告引用，避免结算自动打开已不存在的报告。 */
+export function pruneDeletedBatchReports(
+  batches: Record<string, SessionBatchTracker>,
+  deletedReportIds: ReadonlySet<string>,
+): Record<string, SessionBatchTracker> {
+  if (deletedReportIds.size === 0) return batches;
+  let changed = false;
+  const next: Record<string, SessionBatchTracker> = {};
+  for (const [batchId, batch] of Object.entries(batches)) {
+    let batchChanged = false;
+    const nextCompleted: Record<string, string> = {};
+    for (const [tid, rid] of Object.entries(batch.completedByTask)) {
+      if (deletedReportIds.has(rid)) {
+        batchChanged = true;
+      } else {
+        nextCompleted[tid] = rid;
+      }
+    }
+    let nextTasksById: Record<string, Task> | null = null;
+    for (const [tid, task] of Object.entries(batch.tasksById)) {
+      if (task.reportId && deletedReportIds.has(task.reportId)) {
+        if (!nextTasksById) nextTasksById = { ...batch.tasksById };
+        nextTasksById[tid] = { ...task, reportId: null };
+        batchChanged = true;
+      }
+    }
+    if (batchChanged) {
+      changed = true;
+      next[batchId] = {
+        ...batch,
+        completedByTask: nextCompleted,
+        tasksById: nextTasksById ?? batch.tasksById,
+      };
+    } else {
+      next[batchId] = batch;
+    }
+  }
+  return changed ? next : batches;
+}
+
+/**
+ * 推进多模型批次单路任务落定状态机：
+ * - 仍有兄弟运行中：返回 `running`（仅提示单路完成并刷新兄弟报告缓存）；
+ * - 最后一路落定：返回 `settled`，仅从仍存活报告中挑选目标报告，并判断是否需要保留批次上下文以供失败/已停止模型重试。
+ */
+export function settleSessionBatchTask(params: {
+  batch: SessionBatchTracker;
+  item: Task;
+  workspaceTasks: readonly Task[];
+  focusedTaskId: string | null;
+}): SettleSessionBatchResult {
+  const { batch, item, workspaceTasks, focusedTaskId } = params;
+  const synced = syncBatchTrackerTasks(batch, workspaceTasks);
+  const mergedItem = mergeTaskPreservingBatchMeta(synced.tasksById[item.taskId], item, batch.batchId);
+  const nextTasksById = {
+    ...synced.tasksById,
+    [item.taskId]: mergedItem,
+  };
+  const nextPending = synced.pendingTaskIds.filter(
+    (id) => id !== item.taskId && (!item.reviewId || id !== item.reviewId),
+  );
+  const nextCompletedByTask = { ...synced.completedByTask };
+  if (mergedItem.state === 'completed' && mergedItem.reportId) {
+    nextCompletedByTask[item.taskId] = mergedItem.reportId;
+  } else if (mergedItem.state === 'failed' || mergedItem.state === 'cancelled') {
+    delete nextCompletedByTask[item.taskId];
+  }
+  const nextBatch: SessionBatchTracker = {
+    ...synced,
+    pendingTaskIds: nextPending,
+    tasksById: nextTasksById,
+    completedByTask: nextCompletedByTask,
+  };
+
+  const liveReportIds = [...new Set(Object.values(nextCompletedByTask))];
+  const visibleTasks = resolveBatchVisibleTasks(nextBatch);
+  const hasActiveSibling =
+    nextPending.length > 0 ||
+    visibleTasks.some((t) => t.taskId !== item.taskId && ACTIVE_REVIEW_STATES.includes(t.state));
+
+  if (hasActiveSibling) {
+    return {
+      kind: 'running',
+      nextBatch,
+      completedReportId: mergedItem.state === 'completed' ? (mergedItem.reportId ?? null) : null,
+      invalidateReportIds: liveReportIds,
+    };
+  }
+
+  let targetReportId: string | null =
+    (focusedTaskId ? nextCompletedByTask[focusedTaskId] : undefined) ?? null;
+  if (!targetReportId) {
+    for (const tid of nextBatch.taskOrder) {
+      const rid = nextCompletedByTask[tid];
+      if (rid) {
+        targetReportId = rid;
+        break;
+      }
+    }
+  }
+  if (!targetReportId) {
+    targetReportId = nextCompletedByTask[item.taskId] ?? liveReportIds[0] ?? null;
+  }
+
+  const incompleteTasks = batchIncompleteTasks(nextBatch);
+  const hasFailed = incompleteTasks.some((t) => t.state === 'failed');
+  const retainBatch = incompleteTasks.length > 0 && (liveReportIds.length > 0 || hasFailed);
+
+  return {
+    kind: 'settled',
+    nextBatch,
+    targetReportId,
+    completedCount: liveReportIds.length,
+    incompleteTasks,
+    hasFailed,
+    retainBatch,
+    invalidateReportIds: liveReportIds,
+  };
+}
+
+/** 返回指定工作空间当前所有活跃（进行中）的审查任务。 */
+export function activeWorkspaceReviewTasks(tasks: readonly Task[]): Task[] {
+  return tasks.filter((item) => ACTIVE_REVIEW_STATES.includes(item.state));
+}
+
+/** 根据错误码判断是否需要引导用户前往设置补充模型服务或策略配置。 */
 export function needsProfileSettings(error?: AppError | null): boolean {
   return Boolean(
     error && ['AUTH_REQUIRED', 'EXECUTOR_NOT_CONFIGURED', 'POLICY_REQUIRED'].includes(error.code),

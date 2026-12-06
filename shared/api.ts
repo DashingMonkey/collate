@@ -101,6 +101,14 @@ export interface ParamsMap {
     profileId: string;
     model?: string;
     skillId?: string;
+    batchId?: string;
+    snapshotIds?: string[];
+  };
+  'reviews.startBatch': WorkspaceParams & {
+    repositories: ReviewTarget[];
+    intent: string;
+    targets: { profileId: string; model?: string }[];
+    skillId?: string;
   };
   'reviews.skip': WorkspaceParams & { repositories: RepoParams[] };
   'reviews.tasks': WorkspaceParams;
@@ -252,6 +260,7 @@ export interface Outputs {
   'git.reset': GitOperation;
   'snapshot.diff': Diff;
   'reviews.start': Task;
+  'reviews.startBatch': Task[];
   'reviews.skip': { id: string; kind: string };
   'reviews.tasks': Task[];
   'reviews.cancel': null;

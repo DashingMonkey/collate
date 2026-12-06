@@ -1744,6 +1744,29 @@
   letter-spacing: -0.015em;
   white-space: nowrap;
 }
+.batch-report-tabs {
+  min-width: 0;
+  max-width: min(560px, 58%);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.batch-report-tabs::-webkit-scrollbar {
+  display: none;
+}
+.batch-report-tabs > button {
+  padding: 2px 9px;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  flex: none;
+}
+.batch-report-tab-name {
+  display: inline-block;
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
 .wb-controls {
   display: flex;
   align-items: center;
@@ -2108,6 +2131,53 @@
 .scope-chip:hover .scope-chip-hint {
   color: color-mix(in srgb, var(--accent) 75%, var(--muted));
 }
+.ready-models-hint {
+  font-weight: 450;
+  color: var(--muted);
+}
+.ready-model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ready-model-chip {
+  height: 26px;
+  max-width: 100%;
+  padding: 0 5px 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accentbg);
+  color: var(--ink);
+  font-size: var(--text-xs);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ready-model-chip-ic {
+  color: var(--accent);
+  flex: none;
+}
+.ready-model-chip-name {
+  min-width: 0;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ready-model-chip-x {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 3px;
+  color: var(--muted);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.ready-model-chip-x:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
 .ready-foot {
   display: flex;
   align-items: center;
@@ -2314,6 +2384,228 @@
 .completed-banner-ic {
   color: var(--ok);
   flex: none;
+}
+.batch-run-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+.batch-run-strip {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  gap: 8px;
+  padding: 10px 18px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.batch-run-card {
+  flex: 1 1 180px;
+  min-width: 170px;
+  max-width: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 8px 11px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease;
+}
+.batch-run-card:hover {
+  background: var(--surface-hover);
+}
+.batch-run-card.active {
+  border-color: var(--accent-border);
+  background: var(--accentbg);
+}
+.batch-run-card.is-done:not(.active) {
+  border-color: var(--ok-border);
+}
+.batch-run-card.is-failed:not(.active) {
+  border-color: var(--bad-border);
+}
+.batch-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.batch-card-model {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.batch-card-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+}
+.batch-card-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.batch-card-sub-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.batch-card-sub-text.ok {
+  color: var(--ok);
+}
+.batch-card-sub-text.bad {
+  color: var(--bad);
+}
+.batch-card-tokens {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.batch-ic {
+  flex: none;
+}
+.batch-ic.ok {
+  color: var(--ok);
+}
+.batch-ic.bad {
+  color: var(--bad);
+}
+.batch-ic.muted {
+  color: var(--muted);
+}
+.batch-focus-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 848px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 12px 38px 0;
+}
+.batch-focus-progress {
+  font-size: var(--text-xs);
+  color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.batch-early-banner {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 18px;
+  font-size: var(--text-xs);
+  border-bottom: 1px solid var(--ok-border);
+  background: color-mix(in srgb, var(--sidebar) 88%, var(--ok-soft));
+  color: var(--ink);
+}
+.batch-settled-banner,
+.batch-incomplete-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 18px;
+  font-size: var(--text-xs);
+  border-bottom: 1px solid var(--bad-border);
+  background: color-mix(in srgb, var(--sidebar) 88%, var(--bad-soft));
+  color: var(--ink);
+}
+.batch-incomplete-banner {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+.batch-incomplete-banner strong {
+  font-weight: 600;
+  color: var(--bad);
+  white-space: nowrap;
+}
+.batch-incomplete-items {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.batch-incomplete-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  max-width: 100%;
+}
+.batch-incomplete-model {
+  font-size: 11px;
+  color: var(--ink);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.batch-incomplete-tag {
+  font-size: 10.5px;
+  color: var(--muted);
+  flex: none;
+}
+.batch-incomplete-tag.bad {
+  color: var(--bad);
+}
+.batch-incomplete-retry {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 11px;
+  gap: 4px;
+}
+.batch-focus-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 36px 20px;
+}
+.batch-cancelled-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 480px;
+  padding: 28px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  text-align: center;
+}
+.batch-cancelled-title {
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--ink);
 }
 .report {
   max-width: 800px;

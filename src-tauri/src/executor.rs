@@ -39,7 +39,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::{Notify, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -147,6 +147,14 @@ pub struct TaskSnapshot {
     pub workspace_id: String,
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_id: Option<String>,
@@ -235,7 +243,18 @@ struct CachedToolResult {
     status: String,
     content: Value,
     file_path: Option<String>,
+    error_code: Option<String>,
 }
+
+type SharedDiffCache = Arc<Mutex<HashMap<String, Arc<OnceCell<CachedToolResult>>>>>;
+
+enum PreparedSnapshots {
+    CaptureFresh,
+    SharedWatch(watch::Receiver<Option<Result<Vec<Snapshot>, AppError>>>),
+    ExistingIds(Vec<String>),
+}
+
+const MAX_BATCH_REVIEW_MODELS: usize = 12;
 
 fn is_valid_uuid(s: &str) -> bool {
     Uuid::parse_str(s).is_ok()
@@ -523,7 +542,7 @@ struct ReviewRuntime {
     fetched_diffs: Mutex<HashSet<String>>,
     read_files: Mutex<HashMap<String, ReadFileRecord>>,
     limitations: Mutex<Vec<String>>,
-    diff_cache: Mutex<HashMap<String, Arc<OnceCell<CachedToolResult>>>>,
+    diff_cache: SharedDiffCache,
     context_cache: Mutex<HashMap<String, Arc<OnceCell<CachedToolResult>>>>,
 }
 
@@ -704,10 +723,6 @@ impl ReviewRuntime {
                                 .cloned()
                                 .and_then(|v| serde_json::from_value(v).ok())
                                 .unwrap_or_else(Content::absent);
-                            self.fetched_diffs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(diff_key.clone());
                             let patch = unified_patch(
                                 &file.display_path,
                                 file.old_display_path.as_deref(),
@@ -718,6 +733,7 @@ impl ReviewRuntime {
                             CachedToolResult {
                                 status: "completed".to_string(),
                                 file_path: Some(file.display_path.clone()),
+                                error_code: None,
                                 content: json!({
                                     "snapshotId": snap.id,
                                     "repoId": snap.repo_id,
@@ -729,25 +745,33 @@ impl ReviewRuntime {
                                 }),
                             }
                         }
-                        Err(e) => {
-                            self.limitations
-                                .lock()
-                                .unwrap_or_else(|err| err.into_inner())
-                                .push(ai_t(
-                                    "desktop",
-                                    "reportAudit.limitationDiffReadFailed",
-                                    &[("path", &file.display_path), ("code", &e.code)],
-                                    self.ai_locale,
-                                ));
-                            CachedToolResult {
-                                status: "failed".to_string(),
-                                file_path: None,
-                                content: json!({ "error": { "code": e.code, "message": e.message } }),
-                            }
-                        }
+                        Err(e) => CachedToolResult {
+                            status: "failed".to_string(),
+                            file_path: None,
+                            error_code: Some(e.code.clone()),
+                            content: json!({ "error": { "code": e.code, "message": e.message } }),
+                        },
                     }
                 })
                 .await;
+
+            // 同批次多模型共享只读 diff_cache，但每个模型独立记录自己的已读 diff 与失败限制。
+            if resolved.status == "completed" {
+                self.fetched_diffs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(diff_key.clone());
+            } else if let Some(ref code) = resolved.error_code {
+                self.limitations
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(ai_t(
+                        "desktop",
+                        "reportAudit.limitationDiffReadFailed",
+                        &[("path", &file.display_path), ("code", code)],
+                        self.ai_locale,
+                    ));
+            }
 
             return ToolExecutionOutcome {
                 valid: true,
@@ -960,6 +984,7 @@ impl ReviewRuntime {
                             status: "completed".to_string(),
                             content: result,
                             file_path,
+                            error_code: None,
                         }
                     }
                     Err(e) => {
@@ -981,6 +1006,7 @@ impl ReviewRuntime {
                             status: "failed".to_string(),
                             content: json!({ "error": { "code": e.code, "message": msg } }),
                             file_path: None,
+                            error_code: Some(e.code),
                         }
                     }
                 }
@@ -1386,43 +1412,20 @@ impl Executor {
         Ok(Value::Array(out))
     }
 
-    pub fn start(self: &Arc<Self>, params: Value) -> Result<Value, AppError> {
-        if self.cancelling_all.load(Ordering::SeqCst) {
-            return Err(collate_error("CANCELLED", "executor.closingCancelled", &[]));
-        }
-        let workspace_id = params
-            .get("workspaceId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
-            .to_string();
-        let repositories = params
-            .get("repositories")
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty() && a.len() <= 100)
-            .cloned()
-            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
-        let intent = params
-            .get("intent")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let profile_id = params
-            .get("profileId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
-            .to_string();
-        let model = params
-            .get("model")
-            .and_then(Value::as_str)
-            .map(String::from);
-        let skill_id = params
-            .get("skillId")
-            .and_then(Value::as_str)
-            .map(String::from);
-
-        let review_mode = classify_review_targets(&repositories)?;
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_review_task(
+        self: &Arc<Self>,
+        workspace_id: String,
+        repositories: Vec<Value>,
+        intent: String,
+        profile_id: String,
+        model: Option<String>,
+        skill_id: Option<String>,
+        batch_id: Option<String>,
+        prepared_snapshots: PreparedSnapshots,
+        shared_diff_cache: SharedDiffCache,
+        review_mode: ReviewMode,
+    ) -> Value {
         let task_id = Uuid::new_v4().to_string();
         let initial_progress = match review_mode {
             ReviewMode::Commit => desktop_t("executor.capturingCommit"),
@@ -1434,6 +1437,10 @@ impl Executor {
             task_id: task_id.clone(),
             workspace_id: workspace_id.clone(),
             state: "capturing".to_string(),
+            batch_id: batch_id.clone(),
+            profile_id: Some(profile_id.clone()),
+            model: model.clone(),
+            snapshot_ids: None,
             report_id: None,
             review_id: None,
             preview: Some(String::new()),
@@ -1471,6 +1478,9 @@ impl Executor {
                     profile_id,
                     model,
                     skill_id,
+                    batch_id,
+                    prepared_snapshots,
+                    shared_diff_cache,
                     Arc::clone(&running_bg),
                 )
                 .await;
@@ -1531,7 +1541,229 @@ impl Executor {
             running_bg.done_notify.notify_waiters();
         });
 
+        initial_json
+    }
+
+    pub fn start(self: &Arc<Self>, params: Value) -> Result<Value, AppError> {
+        if self.cancelling_all.load(Ordering::SeqCst) {
+            return Err(collate_error("CANCELLED", "executor.closingCancelled", &[]));
+        }
+        let workspace_id = params
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let repositories = params
+            .get("repositories")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty() && a.len() <= 100)
+            .cloned()
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        let intent = params
+            .get("intent")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let profile_id = params
+            .get("profileId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let skill_id = params
+            .get("skillId")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let batch_id = match params.get("batchId").and_then(Value::as_str) {
+            Some(raw) if !raw.trim().is_empty() => {
+                if !is_valid_uuid(raw.trim()) {
+                    return Err(collate_error(
+                        "INVALID_ARGUMENT",
+                        "generic.invalidArgument",
+                        &[],
+                    ));
+                }
+                Some(raw.trim().to_string())
+            }
+            _ => None,
+        };
+        let existing_snapshot_ids = match params.get("snapshotIds") {
+            Some(Value::Array(arr)) if !arr.is_empty() && arr.len() <= 100 => {
+                let mut ids = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[])
+                        })?;
+                    ids.push(s.to_string());
+                }
+                Some(ids)
+            }
+            Some(Value::Null) | None => None,
+            Some(_) => {
+                return Err(collate_error(
+                    "INVALID_ARGUMENT",
+                    "generic.invalidArgument",
+                    &[],
+                ));
+            }
+        };
+
+        let review_mode = classify_review_targets(&repositories)?;
+        let prepared = match existing_snapshot_ids {
+            Some(ids) if review_mode != ReviewMode::Codebase => PreparedSnapshots::ExistingIds(ids),
+            _ => PreparedSnapshots::CaptureFresh,
+        };
+        let diff_cache: SharedDiffCache = Arc::new(Mutex::new(HashMap::new()));
+        let initial_json = self.spawn_review_task(
+            workspace_id,
+            repositories,
+            intent,
+            profile_id,
+            model,
+            skill_id,
+            batch_id,
+            prepared,
+            diff_cache,
+            review_mode,
+        );
         Ok(initial_json)
+    }
+
+    /// 多选模型独立审查入口：先单次冻结同一份不可变快照，再为每个模型派发完全独立的审查会话与报告。
+    pub fn start_batch(self: &Arc<Self>, params: Value) -> Result<Value, AppError> {
+        if self.cancelling_all.load(Ordering::SeqCst) {
+            return Err(collate_error("CANCELLED", "executor.closingCancelled", &[]));
+        }
+        let workspace_id = params
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+        let repositories = params
+            .get("repositories")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty() && a.len() <= 100)
+            .cloned()
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        let intent = params
+            .get("intent")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let skill_id = params
+            .get("skillId")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let raw_targets = params
+            .get("targets")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty() && a.len() <= MAX_BATCH_REVIEW_MODELS)
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+
+        let mut targets: Vec<(String, Option<String>)> = Vec::with_capacity(raw_targets.len());
+        let mut seen_keys: HashSet<(String, Option<String>)> = HashSet::new();
+        for item in raw_targets {
+            let pid = item
+                .get("profileId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+                .to_string();
+            let model = item
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if seen_keys.insert((pid.clone(), model.clone())) {
+                targets.push((pid, model));
+            }
+        }
+        if targets.is_empty() {
+            return Err(collate_error(
+                "INVALID_ARGUMENT",
+                "generic.invalidArgument",
+                &[],
+            ));
+        }
+
+        let review_mode = classify_review_targets(&repositories)?;
+        let batch_id = if targets.len() > 1 {
+            Some(Uuid::new_v4().to_string())
+        } else {
+            None
+        };
+        let shared_diff_cache: SharedDiffCache = Arc::new(Mutex::new(HashMap::new()));
+
+        let shared_rx = if review_mode != ReviewMode::Codebase && targets.len() > 1 {
+            let (tx, rx) = watch::channel::<Option<Result<Vec<Snapshot>, AppError>>>(None);
+            let core_cap = self.core.clone();
+            let ws_cap = workspace_id.clone();
+            let repos_cap = repositories.clone();
+            tokio::spawn(async move {
+                let res = match core_cap
+                    .call(
+                        "snapshot.captureBatch",
+                        json!({
+                            "workspaceId": ws_cap,
+                            "repositories": repos_cap,
+                        }),
+                    )
+                    .await
+                {
+                    Ok(snaps_val) => {
+                        serde_json::from_value::<Vec<Snapshot>>(snaps_val).map_err(|e| {
+                            AppError::i18n(
+                                "STORAGE_ERROR",
+                                "generic.operationFailed",
+                                e.to_string(),
+                            )
+                        })
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = tx.send(Some(res));
+            });
+            Some(rx)
+        } else {
+            None
+        };
+
+        let mut created = Vec::with_capacity(targets.len());
+        for (pid, model) in targets {
+            let prepared = match &shared_rx {
+                Some(rx) => PreparedSnapshots::SharedWatch(rx.clone()),
+                None => PreparedSnapshots::CaptureFresh,
+            };
+            let task_json = self.spawn_review_task(
+                workspace_id.clone(),
+                repositories.clone(),
+                intent.clone(),
+                pid,
+                model,
+                skill_id.clone(),
+                batch_id.clone(),
+                prepared,
+                Arc::clone(&shared_diff_cache),
+                review_mode,
+            );
+            created.push(task_json);
+        }
+
+        Ok(Value::Array(created))
     }
 
     fn emit_task_snapshot(&self, running: &RunningReview) {
@@ -1644,6 +1876,9 @@ impl Executor {
         profile_id: String,
         model: Option<String>,
         skill_id: Option<String>,
+        batch_id: Option<String>,
+        prepared_snapshots: PreparedSnapshots,
+        shared_diff_cache: SharedDiffCache,
         running: Arc<RunningReview>,
     ) -> Result<(), AppError> {
         let review_started_at = Instant::now();
@@ -1655,6 +1890,11 @@ impl Executor {
         let is_codebase = review_mode == ReviewMode::Codebase;
 
         let profile = self.load_profile(&profile_id, model.as_deref()).await?;
+        {
+            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+            t.profile_id = Some(profile.id.clone());
+            t.model = Some(profile.config.model.clone());
+        }
         let key = self.credentials.resolve_key(&profile.id, None).await?;
         let custom_skill_id = skill_id
             .as_deref()
@@ -1719,26 +1959,76 @@ impl Executor {
                 )],
             };
         } else {
-            let snaps_val = self
-                .core
-                .call(
-                    "snapshot.captureBatch",
-                    json!({
-                        "workspaceId": workspace_id,
-                        "repositories": repositories,
-                    }),
-                )
-                .await?;
-            if cancel.is_cancelled() {
-                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
-            }
-            snapshots = serde_json::from_value(snaps_val).map_err(|e| {
-                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-            })?;
+            snapshots = match prepared_snapshots {
+                PreparedSnapshots::CaptureFresh => {
+                    let snaps_val = self
+                        .core
+                        .call(
+                            "snapshot.captureBatch",
+                            json!({
+                                "workspaceId": workspace_id,
+                                "repositories": repositories,
+                            }),
+                        )
+                        .await?;
+                    if cancel.is_cancelled() {
+                        return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                    }
+                    serde_json::from_value(snaps_val).map_err(|e| {
+                        AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+                    })?
+                }
+                PreparedSnapshots::SharedWatch(mut rx) => {
+                    let resolved = loop {
+                        if let Some(res) = rx.borrow().clone() {
+                            break res;
+                        }
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                            }
+                            changed = rx.changed() => {
+                                if changed.is_err() {
+                                    break Err(collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]));
+                                }
+                            }
+                        }
+                    }?;
+                    if cancel.is_cancelled() {
+                        return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                    }
+                    resolved
+                }
+                PreparedSnapshots::ExistingIds(ids) => {
+                    let mut loaded = Vec::with_capacity(ids.len());
+                    for sid in ids {
+                        if cancel.is_cancelled() {
+                            return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                        }
+                        let snap_val = self
+                            .core
+                            .call("snapshot.get", json!({ "snapshotId": sid }))
+                            .await?;
+                        let snap: Snapshot = serde_json::from_value(snap_val).map_err(|e| {
+                            AppError::i18n(
+                                "STORAGE_ERROR",
+                                "generic.operationFailed",
+                                e.to_string(),
+                            )
+                        })?;
+                        loaded.push(snap);
+                    }
+                    loaded
+                }
+            };
             let (payload_vec, cov) = Self::build_manifest(&snapshots, &profile, ai_locale)?;
             coverage = cov;
             source_payload = Value::Array(payload_vec);
-            let snap_ids: Vec<&str> = snapshots.iter().map(|s| s.id.as_str()).collect();
+            let snap_ids: Vec<String> = snapshots.iter().map(|s| s.id.clone()).collect();
+            {
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                t.snapshot_ids = Some(snap_ids.clone());
+            }
             created_val = self
                 .core
                 .call(
@@ -1931,7 +2221,7 @@ impl Executor {
             fetched_diffs: Mutex::new(HashSet::new()),
             read_files: Mutex::new(HashMap::new()),
             limitations: Mutex::new(coverage.limitations.clone()),
-            diff_cache: Mutex::new(HashMap::new()),
+            diff_cache: shared_diff_cache,
             context_cache: Mutex::new(HashMap::new()),
         });
 
@@ -2275,6 +2565,9 @@ impl Executor {
                     metadata.insert("profileId".to_string(), json!(profile.id));
                     metadata.insert("profileVersion".to_string(), json!(profile.version));
                     metadata.insert("model".to_string(), json!(profile.config.model));
+                    if let Some(ref bid) = batch_id {
+                        metadata.insert("batchId".to_string(), json!(bid));
+                    }
                     if let Some((ref sid, ref skill_name, _)) = custom_skill {
                         metadata.insert("skillId".to_string(), json!(sid));
                         metadata.insert("skillName".to_string(), json!(skill_name));
@@ -4218,5 +4511,454 @@ mod tests {
         })])
         .unwrap();
         assert_eq!(mode, ReviewMode::Codebase);
+    }
+
+    #[tokio::test]
+    async fn start_batch_shares_snapshot_diff_cache_and_isolates_reports() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let saved_prof = creds
+            .save(json!({
+                "name": "MultiLocal",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "model-alpha",
+                    "models": ["model-alpha", "model-beta"],
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_prof["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let re_c = Arc::clone(&review_events);
+        let executor = Arc::new(Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(move |ev| {
+                re_c.lock().unwrap().push(ev);
+            }),
+            Arc::new(|_| {}),
+        ));
+
+        // 并发接收两个模型的首轮 read_diff 请求与次轮终稿请求，记录收到的 snapshotId 以校验单次共享快照。
+        let seen_snapshots = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_c = Arc::clone(&seen_snapshots);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_inner = Arc::clone(&seen_c);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body_idx = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let req_json: Value = serde_json::from_str(&req[body_idx..]).unwrap();
+                    let model = req_json["model"].as_str().unwrap_or("unknown").to_string();
+                    let messages = req_json["messages"].as_array().unwrap();
+                    let has_tool_result = messages.iter().any(|m| m["role"] == "tool");
+                    let resp = if !has_tool_result {
+                        let user_str = messages[1]["content"].as_str().unwrap();
+                        let user_val: Value = serde_json::from_str(user_str).unwrap();
+                        let snap_id = user_val["snapshots"][0]["snapshotId"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        let path_key = user_val["snapshots"][0]["files"][0]["pathKey"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        seen_inner.lock().unwrap().push(snap_id.clone());
+                        let diff_args =
+                            json!({ "snapshotId": snap_id, "pathKey": path_key }).to_string();
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": format!("call_diff_{model}"),
+                                        "type": "function",
+                                        "function": { "name": "read_diff", "arguments": diff_args }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    } else {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "content": format!("# Independent Report from {model}\n\nVerified change independently.")
+                                },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 60, "completion_tokens": 30, "total_tokens": 90 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let started = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "targets": [
+                    { "profileId": profile_id, "model": "model-alpha" },
+                    { "profileId": profile_id, "model": "model-beta" }
+                ]
+            }))
+            .unwrap();
+        let started_arr = started.as_array().unwrap();
+        assert_eq!(started_arr.len(), 2);
+        let batch_id = started_arr[0]["batchId"].as_str().unwrap().to_string();
+        assert_eq!(started_arr[1]["batchId"].as_str(), Some(batch_id.as_str()));
+        let task_ids: Vec<String> = started_arr
+            .iter()
+            .map(|t| t["taskId"].as_str().unwrap().to_string())
+            .collect();
+
+        for _ in 0..300 {
+            let done_count = {
+                let evs = review_events.lock().unwrap();
+                task_ids
+                    .iter()
+                    .filter(|tid| {
+                        evs.iter()
+                            .any(|e| e["taskId"] == tid.as_str() && e["state"] == "completed")
+                    })
+                    .count()
+            };
+            if done_count == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let completed_evs: Vec<Value> = {
+            let evs = review_events.lock().unwrap();
+            task_ids
+                .iter()
+                .map(|tid| {
+                    evs.iter()
+                        .rev()
+                        .find(|e| e["taskId"] == tid.as_str() && e["state"] == "completed")
+                        .cloned()
+                        .expect("batch task should complete")
+                })
+                .collect()
+        };
+
+        // 两个模型必须严格读取同一份冻结快照。
+        let snaps = seen_snapshots.lock().unwrap().clone();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0], snaps[1]);
+
+        let rep_a_id = completed_evs[0]["reportId"].as_str().unwrap().to_string();
+        let rep_b_id = completed_evs[1]["reportId"].as_str().unwrap().to_string();
+        assert_ne!(rep_a_id, rep_b_id);
+
+        let rep_a = core
+            .call("reports.get", json!({ "reportId": rep_a_id }))
+            .await
+            .unwrap();
+        let rep_b = core
+            .call("reports.get", json!({ "reportId": rep_b_id }))
+            .await
+            .unwrap();
+        assert_eq!(rep_a["metadata"]["batchId"], json!(batch_id));
+        assert_eq!(rep_b["metadata"]["batchId"], json!(batch_id));
+        assert_eq!(rep_a["metadata"]["model"], json!("model-alpha"));
+        assert_eq!(rep_b["metadata"]["model"], json!("model-beta"));
+        // 共享 diff_cache 命中时每路依然准确统计各自的 fetchedDiffCount。
+        assert_eq!(rep_a["metadata"]["fetchedDiffCount"], json!(1));
+        assert_eq!(rep_b["metadata"]["fetchedDiffCount"], json!(1));
+        assert!(
+            rep_a["rawMarkdown"]
+                .as_str()
+                .unwrap()
+                .contains("model-alpha")
+        );
+        assert!(
+            rep_b["rawMarkdown"]
+                .as_str()
+                .unwrap()
+                .contains("model-beta")
+        );
+        assert_eq!(rep_a["batchReports"].as_array().unwrap().len(), 2);
+        assert_eq!(rep_b["batchReports"].as_array().unwrap().len(), 2);
+        assert_eq!(rep_a["snapshots"][0]["id"], rep_b["snapshots"][0]["id"]);
+
+        // 删除其中一份独立报告后，另一份报告的快照完好且 batchReports 自动收敛为空。
+        core.call("reports.delete", json!({ "reportId": rep_b_id }))
+            .await
+            .unwrap();
+        let rep_a_after = core
+            .call("reports.get", json!({ "reportId": rep_a_id }))
+            .await
+            .unwrap();
+        assert!(rep_a_after.get("batchReports").is_none());
+        assert_eq!(
+            rep_a_after["snapshots"][0]["id"],
+            rep_a["snapshots"][0]["id"]
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn start_batch_isolates_partial_failure_and_supports_single_model_retry_on_same_snapshot()
+    {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let saved_prof = creds
+            .save(json!({
+                "name": "PartialFail",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "model-ok",
+                    "models": ["model-ok", "model-flaky"],
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_prof["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let re_c = Arc::clone(&review_events);
+        let executor = Arc::new(Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(move |ev| {
+                re_c.lock().unwrap().push(ev);
+            }),
+            Arc::new(|_| {}),
+        ));
+
+        let allow_flaky = Arc::new(AtomicBool::new(false));
+        let allow_c = Arc::clone(&allow_flaky);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let allow_inner = Arc::clone(&allow_c);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body_idx = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let req_json: Value = serde_json::from_str(&req[body_idx..]).unwrap();
+                    let model = req_json["model"].as_str().unwrap_or("unknown").to_string();
+                    let resp = if model == "model-flaky" && !allow_inner.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"error\":{\"message\":\"boom500\"}}"
+                            .to_string()
+                    } else {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": format!("# Report from {model}\n\nAll good.") },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 40 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let started = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "targets": [
+                    { "profileId": profile_id, "model": "model-ok" },
+                    { "profileId": profile_id, "model": "model-flaky" }
+                ]
+            }))
+            .unwrap();
+        let arr = started.as_array().unwrap();
+        let batch_id = arr[0]["batchId"].as_str().unwrap().to_string();
+        let ok_tid = arr[0]["taskId"].as_str().unwrap().to_string();
+        let flaky_tid = arr[1]["taskId"].as_str().unwrap().to_string();
+
+        for _ in 0..300 {
+            let (ok_done, flaky_failed) = {
+                let evs = review_events.lock().unwrap();
+                (
+                    evs.iter()
+                        .any(|e| e["taskId"] == ok_tid && e["state"] == "completed"),
+                    evs.iter()
+                        .any(|e| e["taskId"] == flaky_tid && e["state"] == "failed"),
+                )
+            };
+            if ok_done && flaky_failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let ok_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == ok_tid && e["state"] == "completed")
+            .cloned()
+            .expect("model-ok should succeed even when sibling fails");
+        let flaky_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == flaky_tid && e["state"] == "failed")
+            .cloned()
+            .expect("model-flaky should fail");
+        let snap_ids = ok_ev["snapshotIds"].as_array().cloned().unwrap();
+        assert_eq!(snap_ids.len(), 1);
+        assert_eq!(flaky_ev["batchId"], json!(batch_id));
+
+        // 开启 model-flaky 正常响应后，在同 batchId 与同 snapshotIds 上单独重试该模型。
+        allow_flaky.store(true, Ordering::SeqCst);
+        let retried = executor
+            .start(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "profileId": profile_id,
+                "model": "model-flaky",
+                "batchId": batch_id,
+                "snapshotIds": snap_ids,
+            }))
+            .unwrap();
+        let retry_tid = retried["taskId"].as_str().unwrap().to_string();
+
+        for _ in 0..300 {
+            let done = review_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["taskId"] == retry_tid && e["state"] == "completed");
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let retry_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == retry_tid && e["state"] == "completed")
+            .cloned()
+            .expect("retried model-flaky should complete");
+        let rep_ok = core
+            .call(
+                "reports.get",
+                json!({ "reportId": ok_ev["reportId"].as_str().unwrap() }),
+            )
+            .await
+            .unwrap();
+        let rep_retry = core
+            .call(
+                "reports.get",
+                json!({ "reportId": retry_ev["reportId"].as_str().unwrap() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rep_ok["snapshots"][0]["id"],
+            rep_retry["snapshots"][0]["id"]
+        );
+        assert_eq!(rep_retry["metadata"]["batchId"], json!(batch_id));
+        assert_eq!(rep_retry["batchReports"].as_array().unwrap().len(), 2);
+
+        server.abort();
     }
 }
