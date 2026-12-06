@@ -3,6 +3,8 @@
   "actions": {
     "close": "关闭",
     "cancel": "取消",
+    "confirm": "确认",
+    "discard": "放弃",
     "save": "保存",
     "delete": "删除",
     "remove": "移除",
@@ -10,7 +12,9 @@
     "edit": "编辑",
     "copy": "复制",
     "done": "完成",
+    "continue": "继续",
     "retry": "重新尝试",
+    "restartReview": "重新审查",
     "back": "返回",
     "clear": "清除",
     "undo": "撤销",
@@ -108,7 +112,9 @@
     "summaryTotal": "合计 {{total}} tokens",
     "consumedPrefix": "已消耗",
     "consumedBeforeAbort": "中止前已消耗 {{total}} tokens",
-    "consumedBeforeAbortSplit": "（输入 {{input}} / 输出 {{output}}）"
+    "consumedBeforeAbortSplit": "（输入 {{input}} / 输出 {{output}}）",
+    "ranBeforeAbort": "中断前已运行 {{duration}}",
+    "ranBeforeStop": "停止前已运行 {{duration}}"
   },
   "fatal": {
     "title": "工作台暂时无法显示",
@@ -119,5 +125,9 @@
     "regionLabel": "通知",
     "close": "关闭通知",
     "repeated": "重复 {{count}} 次"
+  },
+  "confirm": {
+    "title": "确认操作",
+    "discardTitle": "放弃未保存的修改"
   }
 }

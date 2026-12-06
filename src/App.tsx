@@ -83,7 +83,6 @@ import {
   activeSessionFailure,
   activeWorkspaceReviewTasks,
   applyMultiSelect,
-  batchIncompleteTasks,
   batchReusableSnapshotIds,
   buildChangeGroups,
   buildPushFailContext,
@@ -109,9 +108,11 @@ import {
   nextSessionFailures,
   positionContextMenu,
   pruneDeletedBatchReports,
+  registerBatchResume,
   registerBatchRetry,
   resetDiscardPaths,
   resolveActiveReportId,
+  resolveBatchToolbarTabs,
   resolveBatchVisibleTasks,
   resolveCompletionSwitch,
   resolveShiftAnchor,
@@ -136,6 +137,7 @@ import { TokenUsagePill } from './components/TokenUsagePill';
 import { BuiltInMultiAgentView, ElapsedTimer } from './components/AgentRunView';
 import { RuleEditor, Settings, type SettingsTab } from './components/Settings';
 import { PushFailModal, ResetConfirmModal } from './components/GitModals';
+import { ConfirmDialogHost } from './components/ConfirmDialog';
 import { ToastStack } from './components/Toast';
 import { Select } from './components/Select';
 import { Segmented } from './components/Segmented';
@@ -1860,11 +1862,17 @@ export default function App() {
     [historyRefreshToken, setHistoryRefreshToken] = useState(0),
     [reportRefreshToken, setReportRefreshToken] = useState(0),
     [focusedBatchTaskId, setFocusedBatchTaskId] = useState<string | null>(null),
+    [selectedBatchTask, setSelectedBatchTask] = useState<{
+      workspaceId: string;
+      batchId: string;
+      taskId: string;
+    } | null>(null),
     [reportCacheBump, setReportCacheBump] = useState(0),
     [retryingTaskIds, setRetryingTaskIds] = useState<Set<string>>(() => new Set()),
+    [resumingTaskIds, setResumingTaskIds] = useState<Set<string>>(() => new Set()),
     [batchTrackers, setBatchTrackers] = useState<Record<string, SessionBatchTracker>>({}),
     [settledBatchByWorkspace, setSettledBatchByWorkspace] = useState<Record<string, string>>({}),
-    [dismissedIncompleteBatches, setDismissedIncompleteBatches] = useState<Set<string>>(() => new Set());
+    [settledBatchIds, setSettledBatchIds] = useState<Set<string>>(() => new Set());
   const pushRetrySeqRef = useRef(0);
   const panelRefreshSeqRef = useRef(0);
   /** 记录本会话主动发起的审查任务 ID，用于任务完成时准确自动打开新报告且免疫轮询竞态。 */
@@ -1883,7 +1891,9 @@ export default function App() {
   >({});
   /** 单源批次跟踪状态 ref（与 batchTrackers 同步，供事件回调实时读取避免竞态）。 */
   const batchTrackersRef = useRef<Record<string, SessionBatchTracker>>(batchTrackers);
+  const settledBatchIdsRef = useRef<Set<string>>(settledBatchIds);
   const retryingTaskIdsRef = useRef<Set<string>>(new Set());
+  const resumingTaskIdsRef = useRef<Set<string>>(new Set());
   const updateBatchTrackers = useCallback(
     (updater: (prev: Record<string, SessionBatchTracker>) => Record<string, SessionBatchTracker>) => {
       const next = updater(batchTrackersRef.current);
@@ -1894,9 +1904,28 @@ export default function App() {
     },
     [],
   );
+  const markBatchSettled = useCallback((batchId: string) => {
+    if (settledBatchIdsRef.current.has(batchId)) return;
+    const next = new Set(settledBatchIdsRef.current);
+    next.add(batchId);
+    settledBatchIdsRef.current = next;
+    setSettledBatchIds(next);
+  }, []);
+  const unmarkBatchSettled = useCallback((batchId: string) => {
+    if (!settledBatchIdsRef.current.has(batchId)) return;
+    const next = new Set(settledBatchIdsRef.current);
+    next.delete(batchId);
+    settledBatchIdsRef.current = next;
+    setSettledBatchIds(next);
+  }, []);
   /** 后台工作空间在本会话新完成的审查报告，切回该工作空间时自动展示一次。 */
   const pendingSessionReportsRef = useRef<Record<string, string>>({});
   const selectedReportRef = useRef<SelectedReportRef | null>(selectedReport);
+  const selectedBatchTaskRef = useRef<{
+    workspaceId: string;
+    batchId: string;
+    taskId: string;
+  } | null>(selectedBatchTask);
   const focusedBatchTaskIdRef = useRef<string | null>(focusedBatchTaskId);
   const previewRef = useRef<PreviewTarget | null>(preview);
   const commitFilesMapRef = useRef<Record<string, SnapshotFile[]>>(commitFilesMap);
@@ -1907,12 +1936,21 @@ export default function App() {
   const reviewToastsRef = useRef<Array<{ toastId: string; workspaceId: string; reportIds: string[] }>>([]);
   useLayoutEffect(() => {
     selectedReportRef.current = selectedReport;
+    selectedBatchTaskRef.current = selectedBatchTask;
     focusedBatchTaskIdRef.current = focusedBatchTaskId;
     previewRef.current = preview;
     commitFilesMapRef.current = commitFilesMap;
     repoTreesRef.current = repoTrees;
     expandedDirReposRef.current = expandedDirRepos;
-  }, [selectedReport, focusedBatchTaskId, preview, commitFilesMap, repoTrees, expandedDirRepos]);
+  }, [
+    selectedReport,
+    selectedBatchTask,
+    focusedBatchTaskId,
+    preview,
+    commitFilesMap,
+    repoTrees,
+    expandedDirRepos,
+  ]);
   const activePushFail = pushFailQueue[0] ?? null;
 
   const commitMode = reviewCommits.length > 0;
@@ -2160,26 +2198,26 @@ export default function App() {
   );
   const settledBatchId =
     !running && !showCommitReady && !showRepoReady ? (settledBatchByWorkspace[activeId] ?? null) : null;
-  const displayBatchId = runningBatchId ?? settledBatchId;
+  const isInitialMultiBatchRunning = Boolean(
+    running && runningBatchId && !settledBatchIds.has(runningBatchId),
+  );
   const displayBatchTasks = useMemo(() => {
-    if (!displayBatchId) return EMPTY_TASKS;
-    const tracker = batchTrackers[displayBatchId];
+    if (!isInitialMultiBatchRunning || !runningBatchId) return EMPTY_TASKS;
+    const tracker = batchTrackers[runningBatchId];
     if (tracker) {
       return resolveBatchVisibleTasks(tracker, tasks);
     }
-    if (!running) return EMPTY_TASKS;
     return tasks
-      .filter((item) => item.batchId === displayBatchId)
+      .filter((item) => item.batchId === runningBatchId)
       .sort((a, b) => (a.model ?? '').localeCompare(b.model ?? '') || a.taskId.localeCompare(b.taskId));
-  }, [displayBatchId, batchTrackers, tasks, running]);
-  const isMultiBatchRunning = running && runningBatchId !== null && displayBatchTasks.length > 1;
-  const isMultiBatchView = displayBatchTasks.length > 1 && (isMultiBatchRunning || Boolean(settledBatchId));
+  }, [isInitialMultiBatchRunning, runningBatchId, batchTrackers, tasks]);
+  const isMultiBatchRunning = isInitialMultiBatchRunning && displayBatchTasks.length > 1;
   const focusedBatchTask = useMemo(() => {
-    if (!isMultiBatchView) return null;
+    if (!isMultiBatchRunning) return null;
     return (
       displayBatchTasks.find((item) => item.taskId === focusedBatchTaskId) ?? displayBatchTasks[0] ?? null
     );
-  }, [isMultiBatchView, displayBatchTasks, focusedBatchTaskId]);
+  }, [isMultiBatchRunning, displayBatchTasks, focusedBatchTaskId]);
   const batchDoneCount = useMemo(
     () => displayBatchTasks.filter((item) => item.state === 'completed').length,
     [displayBatchTasks],
@@ -2188,20 +2226,67 @@ export default function App() {
     report && typeof report.metadata?.batchId === 'string' && report.metadata.batchId
       ? report.metadata.batchId
       : null;
-  const reportIncompleteTasks = useMemo(() => {
-    if (
-      running ||
-      !reportBatchId ||
-      dismissedIncompleteBatches.has(reportBatchId) ||
-      !batchContextRef.current[reportBatchId]
-    ) {
-      return EMPTY_TASKS;
+  const activeBatchTaskRef =
+    selectedBatchTask && selectedBatchTask.workspaceId === activeId ? selectedBatchTask : null;
+  const resumedRunningBatchId =
+    running && runningBatchId && settledBatchIds.has(runningBatchId) ? runningBatchId : null;
+  const effectiveBatchTaskRef = useMemo(() => {
+    if (activeBatchTaskRef) return activeBatchTaskRef;
+    if (report) return null;
+    if (resumedRunningBatchId && activeTasks[0]) {
+      return { workspaceId: activeId, batchId: resumedRunningBatchId, taskId: activeTasks[0].taskId };
     }
-    const tracker = batchTrackers[reportBatchId];
-    return tracker ? batchIncompleteTasks(tracker, tasks) : EMPTY_TASKS;
-  }, [running, reportBatchId, dismissedIncompleteBatches, batchTrackers, tasks]);
+    if (!running && settledBatchId) {
+      const tracker = batchTrackers[settledBatchId];
+      if (tracker) {
+        const visible = resolveBatchVisibleTasks(tracker, tasks);
+        const first = visible.find((t) => t.state === 'failed') ?? visible[0];
+        if (first) return { workspaceId: activeId, batchId: settledBatchId, taskId: first.taskId };
+      }
+    }
+    return null;
+  }, [
+    activeBatchTaskRef,
+    report,
+    resumedRunningBatchId,
+    activeTasks,
+    activeId,
+    running,
+    settledBatchId,
+    batchTrackers,
+    tasks,
+  ]);
+  const activeSettledBatchId = reportBatchId ?? effectiveBatchTaskRef?.batchId ?? settledBatchId ?? null;
+  const activeSettledTracker = activeSettledBatchId ? (batchTrackers[activeSettledBatchId] ?? null) : null;
+  const batchToolbarTabs = useMemo(() => {
+    if (isMultiBatchRunning || (!report && !effectiveBatchTaskRef)) return [];
+    return resolveBatchToolbarTabs({
+      tracker: activeSettledTracker,
+      liveTasks: tasks,
+      reportBatchReports: report?.batchReports,
+    });
+  }, [isMultiBatchRunning, report, effectiveBatchTaskRef, activeSettledTracker, tasks]);
+  const activeBatchTask = useMemo(() => {
+    if (isMultiBatchRunning || report || !effectiveBatchTaskRef) return null;
+    const tracker = batchTrackers[effectiveBatchTaskRef.batchId];
+    if (tracker) {
+      const visible = resolveBatchVisibleTasks(tracker, tasks);
+      return visible.find((item) => item.taskId === effectiveBatchTaskRef.taskId) ?? null;
+    }
+    return tasks.find((item) => item.taskId === effectiveBatchTaskRef.taskId) ?? null;
+  }, [isMultiBatchRunning, report, effectiveBatchTaskRef, batchTrackers, tasks]);
+  const isSettledBatchTaskView = !isMultiBatchRunning && !report && Boolean(activeBatchTask);
+  const activeBatchTaskRunning = Boolean(
+    activeBatchTask && ACTIVE_REVIEW_STATES.includes(activeBatchTask.state),
+  );
+  const isViewingSameBatchResume = Boolean(
+    running &&
+    runningBatchId &&
+    activeSettledBatchId === runningBatchId &&
+    settledBatchIds.has(runningBatchId),
+  );
   const focusedEarlyReportId =
-    isMultiBatchView && focusedBatchTask?.state === 'completed' && focusedBatchTask.reportId
+    isMultiBatchRunning && focusedBatchTask?.state === 'completed' && focusedBatchTask.reportId
       ? focusedBatchTask.reportId
       : null;
   const focusedEarlyReport = useApp((s) =>
@@ -2233,13 +2318,21 @@ export default function App() {
     const observedAt = Date.now();
     for (const item of activeTasks) {
       const orchStart = item.orchestration?.startedAt;
-      const resolved = orchStart ?? runningStartedAtMapRef.current.get(item.taskId) ?? observedAt;
+      const fallbackStart =
+        typeof item.elapsedMs === 'number' && item.elapsedMs > 0 ? observedAt - item.elapsedMs : observedAt;
+      const resolved = orchStart ?? runningStartedAtMapRef.current.get(item.taskId) ?? fallbackStart;
       runningStartedAtMapRef.current.set(item.taskId, resolved);
     }
-    const primary = focusedBatchTask ?? task;
+    const primary = focusedBatchTask ?? (activeBatchTaskRunning ? activeBatchTask : null) ?? task;
     if (primary && ACTIVE_REVIEW_STATES.includes(primary.state)) {
+      const fallbackStart =
+        typeof primary.elapsedMs === 'number' && primary.elapsedMs > 0
+          ? observedAt - primary.elapsedMs
+          : observedAt;
       const resolved =
-        primary.orchestration?.startedAt ?? runningStartedAtMapRef.current.get(primary.taskId) ?? observedAt;
+        primary.orchestration?.startedAt ??
+        runningStartedAtMapRef.current.get(primary.taskId) ??
+        fallbackStart;
       setRunningTimer((prev) =>
         prev?.taskId === primary.taskId && prev.startedAt === resolved
           ? prev
@@ -2253,10 +2346,17 @@ export default function App() {
     focusedBatchTask?.taskId,
     focusedBatchTask?.state,
     focusedBatchTask?.orchestration?.startedAt,
+    focusedBatchTask?.elapsedMs,
+    activeBatchTask?.taskId,
+    activeBatchTask?.state,
+    activeBatchTask?.orchestration?.startedAt,
+    activeBatchTask?.elapsedMs,
+    activeBatchTaskRunning,
     task?.taskId,
     task?.orchestration?.startedAt,
+    task?.elapsedMs,
   ]);
-  const primaryActiveTask = focusedBatchTask ?? task;
+  const primaryActiveTask = focusedBatchTask ?? (activeBatchTaskRunning ? activeBatchTask : null) ?? task;
   const activeReviewStartedAt =
     primaryActiveTask?.orchestration?.startedAt ??
     (runningTimer && primaryActiveTask && runningTimer.taskId === primaryActiveTask.taskId
@@ -2312,6 +2412,7 @@ export default function App() {
   const openPreview = useCallback(
     (target: PreviewTarget) => {
       if (target.kind === 'report') {
+        setSelectedBatchTask(null);
         setSelectedReport({ workspaceId: activeId, reportId: target.reportId });
         setReadyCompletedReport((cur) => (cur?.reportId === target.reportId ? null : cur));
         setShowCommitReady(false);
@@ -2397,6 +2498,7 @@ export default function App() {
       }
       setShowCommitReady(true);
       setSelectedReport(null);
+      setSelectedBatchTask(null);
       useApp.getState().notify(
         'info',
         replaced
@@ -2428,6 +2530,7 @@ export default function App() {
     setReviewCommits([]);
     setShowCommitReady(false);
     setSelectedReport(null);
+    setSelectedBatchTask(null);
     setReport(null);
   }, [running]);
 
@@ -2451,6 +2554,7 @@ export default function App() {
       }
       setShowRepoReady(true);
       setSelectedReport(null);
+      setSelectedBatchTask(null);
       if (!exists) {
         useApp
           .getState()
@@ -2484,6 +2588,7 @@ export default function App() {
     setExpandedDirRepos(new Set());
     setDirQueries({});
     setSelectedReport(null);
+    setSelectedBatchTask(null);
     setReadyCompletedReport(null);
     setReport(null);
   }, [running]);
@@ -2495,6 +2600,7 @@ export default function App() {
         const bid = prev[workspaceId];
         if (!bid) return prev;
         delete batchContextRef.current[bid];
+        unmarkBatchSettled(bid);
         updateBatchTrackers((trackers) => {
           if (!trackers[bid]) return trackers;
           const next = { ...trackers };
@@ -2505,10 +2611,11 @@ export default function App() {
         delete next[workspaceId];
         return next;
       });
+      setSelectedBatchTask((curr) => (curr && curr.workspaceId === workspaceId ? null : curr));
       setFocusedBatchTaskId(null);
       useApp.getState().clearSessionFailure(workspaceId);
     },
-    [updateBatchTrackers],
+    [updateBatchTrackers, unmarkBatchSettled],
   );
 
   /** 关闭当前报告并回到「准备审查暂存」页面（主动点击返回或回退提交后调用）。 */
@@ -2521,6 +2628,7 @@ export default function App() {
       clearSettledBatch(currentWorkspaceId);
     }
     setSelectedReport(null);
+    setSelectedBatchTask(null);
     setReadyCompletedReport(null);
     setReport(null);
     setReviewCommits([]);
@@ -2533,13 +2641,14 @@ export default function App() {
 
   /** 左侧暂存变动时仅收起旧的暂存审查报告，避免误清无关的仓库范围、目录过滤、提交选择与失败诊断。 */
   const handleStagingChanged = useCallback(() => {
-    if (running || commitMode || repoMode || failure) return;
+    if (running || commitMode || repoMode || failure || selectedBatchTaskRef.current) return;
     if (report && (isCommitReport(report) || isCodebaseReport(report))) return;
     const currentWorkspaceId = useApp.getState().activeId;
     if (currentWorkspaceId) {
       delete pendingSessionReportsRef.current[currentWorkspaceId];
     }
     setSelectedReport(null);
+    setSelectedBatchTask(null);
     setReadyCompletedReport(null);
     setReport(null);
   }, [running, commitMode, repoMode, failure, report]);
@@ -2555,6 +2664,7 @@ export default function App() {
     for (const item of next) loadRepoTree(item.repoId, repoReviewSource);
     setShowRepoReady(true);
     setSelectedReport(null);
+    setSelectedBatchTask(null);
   }, [repositories, reviewRepos, loadRepoTree, repoReviewSource]);
 
   const addAllReposToReview = useCallback(() => {
@@ -2705,6 +2815,7 @@ export default function App() {
     setReport(null);
     setReadyCompletedReport(null);
     setFocusedBatchTaskId(null);
+    setSelectedBatchTask(null);
     setSelectedReport(
       pendingReportId && activeId ? { workspaceId: activeId, reportId: pendingReportId } : null,
     );
@@ -2757,6 +2868,7 @@ export default function App() {
             run: () => {
               if (useApp.getState().activeId !== completed.workspaceId) return;
               setReadyCompletedReport(null);
+              setSelectedBatchTask(null);
               setPreview(null);
               setSelectedReport({ workspaceId: completed.workspaceId, reportId: decision.reportId });
             },
@@ -2771,6 +2883,7 @@ export default function App() {
         return;
       }
       setReadyCompletedReport(null);
+      setSelectedBatchTask(null);
       setPreview(null);
       setSelectedReport({ workspaceId: completed.workspaceId, reportId: decision.reportId });
       if (decision.previousReportId) {
@@ -2787,6 +2900,7 @@ export default function App() {
             label: i18n.t('workbench:workbench.returnToPreviousReport'),
             run: () => {
               if (useApp.getState().activeId !== completed.workspaceId) return;
+              setSelectedBatchTask(null);
               setPreview(null);
               setSelectedReport({ workspaceId: completed.workspaceId, reportId: prevReportId });
             },
@@ -2811,6 +2925,7 @@ export default function App() {
       }
 
       const wsTasks = useApp.getState().tasks[workspaceId] ?? [];
+      const wasAlreadySettled = settledBatchIdsRef.current.has(batchId);
       const existingTracker =
         batchTrackersRef.current[batchId] ??
         createSessionBatchTracker(
@@ -2841,6 +2956,72 @@ export default function App() {
         setReportRefreshToken((n) => n + 1);
       }
 
+      if (wasAlreadySettled) {
+        if (outcome.kind === 'running' || outcome.retainBatch) {
+          updateBatchTrackers((prev) => ({ ...prev, [batchId]: outcome.nextBatch }));
+        } else {
+          delete batchContextRef.current[batchId];
+          unmarkBatchSettled(batchId);
+          updateBatchTrackers((prev) => {
+            if (!prev[batchId]) return prev;
+            const next = { ...prev };
+            delete next[batchId];
+            return next;
+          });
+        }
+
+        const viewingThisTask =
+          selectedBatchTaskRef.current?.workspaceId === workspaceId &&
+          selectedBatchTaskRef.current?.taskId === item.taskId;
+        const viewingSameBatchReport = Boolean(
+          selectedReportRef.current &&
+          selectedReportRef.current.workspaceId === workspaceId &&
+          outcome.invalidateReportIds.includes(selectedReportRef.current.reportId),
+        );
+
+        if (item.state === 'completed' && item.reportId) {
+          setSettledBatchByWorkspace((prev) => {
+            if (prev[workspaceId] !== batchId) return prev;
+            const next = { ...prev };
+            delete next[workspaceId];
+            return next;
+          });
+          if (viewingThisTask) {
+            setSelectedBatchTask(null);
+            setPreview(null);
+            setSelectedReport({ workspaceId, reportId: item.reportId });
+            if (showToast && useApp.getState().activeId === workspaceId) {
+              useApp.getState().notify(
+                'success',
+                i18n.t('workbench:workbench.batchModelCompletedToast', {
+                  model: item.model || '',
+                }),
+              );
+            }
+          } else if (viewingSameBatchReport) {
+            if (showToast && useApp.getState().activeId === workspaceId) {
+              useApp.getState().notify(
+                'success',
+                i18n.t('workbench:workbench.batchModelCompletedToast', {
+                  model: item.model || '',
+                }),
+              );
+            }
+          } else {
+            applySessionReviewCompleted({ workspaceId, reportId: item.reportId }, showToast);
+          }
+        } else if (outcome.kind === 'settled' && !outcome.retainBatch) {
+          if (viewingThisTask) setSelectedBatchTask(null);
+          setSettledBatchByWorkspace((prev) => {
+            if (prev[workspaceId] !== batchId) return prev;
+            const next = { ...prev };
+            delete next[workspaceId];
+            return next;
+          });
+        }
+        return;
+      }
+
       if (outcome.kind === 'running') {
         updateBatchTrackers((prev) => ({ ...prev, [batchId]: outcome.nextBatch }));
         if (outcome.completedReportId && showToast && useApp.getState().activeId === workspaceId) {
@@ -2854,10 +3035,12 @@ export default function App() {
         return;
       }
 
+      markBatchSettled(batchId);
       if (outcome.retainBatch) {
         updateBatchTrackers((prev) => ({ ...prev, [batchId]: outcome.nextBatch }));
       } else {
         delete batchContextRef.current[batchId];
+        unmarkBatchSettled(batchId);
         updateBatchTrackers((prev) => {
           if (!prev[batchId]) return prev;
           const next = { ...prev };
@@ -2873,28 +3056,40 @@ export default function App() {
           delete next[workspaceId];
           return next;
         });
+        const keepFocusedInterruptedTask =
+          outcome.retainBatch &&
+          item.state !== 'completed' &&
+          focusedBatchTaskIdRef.current === item.taskId &&
+          useApp.getState().activeId === workspaceId;
         setFocusedBatchTaskId(null);
         useApp.getState().clearSessionFailure(workspaceId);
-        applySessionReviewCompleted({ workspaceId, reportId: outcome.targetReportId }, false);
-        if (showToast || outcome.completedCount > 1) {
-          useApp
-            .getState()
-            .notify(
-              'success',
-              outcome.completedCount > 1
-                ? i18n.t('workbench:workbench.batchAllCompletedToast', { count: outcome.completedCount })
-                : i18n.t('workbench:workbench.reviewCompletedToast'),
-            );
+        if (keepFocusedInterruptedTask) {
+          setSelectedReport(null);
+          setSelectedBatchTask({ workspaceId, batchId, taskId: item.taskId });
+        } else {
+          setSelectedBatchTask(null);
+          applySessionReviewCompleted({ workspaceId, reportId: outcome.targetReportId }, false);
+          if (showToast || outcome.completedCount > 1) {
+            useApp
+              .getState()
+              .notify(
+                'success',
+                outcome.completedCount > 1
+                  ? i18n.t('workbench:workbench.batchAllCompletedToast', { count: outcome.completedCount })
+                  : i18n.t('workbench:workbench.reviewCompletedToast'),
+              );
+          }
         }
       } else if (outcome.retainBatch) {
-        // 整批 0 报告但存在失败模型：保留批次视图展示每路独立错误与重试入口。
+        // 整批 0 报告但存在失败或可继续模型：落入顶栏多模型 Tab 视图展示各路错误/停止详情与继续入口。
         useApp.getState().clearSessionFailure(workspaceId);
         setSettledBatchByWorkspace((prev) => ({ ...prev, [workspaceId]: batchId }));
-        const firstFailed = outcome.incompleteTasks.find((t) => t.state === 'failed');
-        if (firstFailed) {
-          setFocusedBatchTaskId((curr) =>
-            curr && outcome.nextBatch.taskOrder.includes(curr) ? curr : firstFailed.taskId,
-          );
+        setFocusedBatchTaskId(null);
+        setSelectedReport(null);
+        const firstTarget =
+          outcome.incompleteTasks.find((t) => t.state === 'failed') ?? outcome.incompleteTasks[0];
+        if (firstTarget) {
+          setSelectedBatchTask({ workspaceId, batchId, taskId: firstTarget.taskId });
         }
       } else {
         setSettledBatchByWorkspace((prev) => {
@@ -2904,9 +3099,10 @@ export default function App() {
           return next;
         });
         setFocusedBatchTaskId(null);
+        setSelectedBatchTask(null);
       }
     },
-    [applySessionReviewCompleted, updateBatchTrackers],
+    [applySessionReviewCompleted, updateBatchTrackers, markBatchSettled, unmarkBatchSettled],
   );
 
   // 监测本会话主动发起的审查任务（同时覆盖 review.updated 推送与定时 refresh 轮询，消除竞态）。
@@ -3083,7 +3279,9 @@ export default function App() {
                 ),
               ],
             },
-            sessionFailures: nextSessionFailures(s.sessionFailures, workspaceId, updated),
+            sessionFailures: updated.batchId
+              ? s.sessionFailures
+              : nextSessionFailures(s.sessionFailures, workspaceId, updated),
           }));
           const nowReviewActive = hasActiveReviewTask(useApp.getState().tasks, useApp.getState().activeId);
           if (updated.batchId && batchTrackersRef.current[updated.batchId]) {
@@ -3097,6 +3295,8 @@ export default function App() {
                 prevSnap?.state !== updated.state ||
                 prevSnap?.reportId !== updated.reportId ||
                 prevSnap?.error !== updated.error ||
+                prevSnap?.elapsedMs !== updated.elapsedMs ||
+                prevSnap?.resumable !== updated.resumable ||
                 (updated.snapshotIds?.length ?? 0) !== (prevSnap?.snapshotIds?.length ?? 0);
               if (metaChanged) {
                 setBatchTrackers(batchTrackersRef.current);
@@ -3235,6 +3435,7 @@ export default function App() {
     }
     const reviewRepositories = buildReviewRepositories();
     setSelectedReport(null);
+    setSelectedBatchTask(null);
     setReadyCompletedReport(null);
     setShowCommitReady(false);
     setShowRepoReady(false);
@@ -3266,12 +3467,7 @@ export default function App() {
           };
           const tracker = createSessionBatchTracker(batchId, store.activeId, createdList);
           updateBatchTrackers((prev) => ({ ...prev, [batchId]: tracker }));
-          setDismissedIncompleteBatches((prev) => {
-            if (!prev.has(batchId)) return prev;
-            const next = new Set(prev);
-            next.delete(batchId);
-            return next;
-          });
+          unmarkBatchSettled(batchId);
           setFocusedBatchTaskId(createdList[0]?.taskId ?? null);
         }
         useApp.setState((s) => ({
@@ -3326,6 +3522,72 @@ export default function App() {
     );
   }
 
+  async function resumeTask(targetTask: Task) {
+    const store = useApp.getState();
+    if (!targetTask.resumable || resumingTaskIdsRef.current.has(targetTask.taskId) || store.closing) {
+      return;
+    }
+    resumingTaskIdsRef.current.add(targetTask.taskId);
+    setResumingTaskIds((prev) => {
+      const next = new Set(prev);
+      next.add(targetTask.taskId);
+      return next;
+    });
+    try {
+      const resumed = await call(window.collate.reviews.resume({ taskId: targetTask.taskId }));
+      sessionReviewTasksRef.current.add(resumed.taskId);
+      runningStartedAtMapRef.current.set(
+        resumed.taskId,
+        Date.now() - (typeof resumed.elapsedMs === 'number' && resumed.elapsedMs > 0 ? resumed.elapsedMs : 0),
+      );
+      const batchId = resumed.batchId ?? targetTask.batchId ?? null;
+      if (batchId) {
+        updateBatchTrackers((prev) => {
+          const current = prev[batchId];
+          if (!current) return prev;
+          return { ...prev, [batchId]: registerBatchResume(current, resumed) };
+        });
+        if (settledBatchIdsRef.current.has(batchId)) {
+          setSelectedReport(null);
+          setPreview(null);
+          setSelectedBatchTask({
+            workspaceId: resumed.workspaceId,
+            batchId,
+            taskId: resumed.taskId,
+          });
+        } else {
+          setFocusedBatchTaskId(resumed.taskId);
+        }
+      } else {
+        store.clearSessionFailure(resumed.workspaceId);
+        setSelectedReport(null);
+        setSelectedBatchTask(null);
+        setPreview(null);
+      }
+      useApp.setState((s) => ({
+        tasks: {
+          ...s.tasks,
+          [resumed.workspaceId]: [
+            resumed,
+            ...(s.tasks[resumed.workspaceId] ?? []).filter(
+              (t) => t.taskId !== resumed.taskId && t.taskId !== resumed.reviewId,
+            ),
+          ],
+        },
+      }));
+    } catch (e) {
+      store.setError(e);
+    } finally {
+      resumingTaskIdsRef.current.delete(targetTask.taskId);
+      setResumingTaskIds((prev) => {
+        if (!prev.has(targetTask.taskId)) return prev;
+        const next = new Set(prev);
+        next.delete(targetTask.taskId);
+        return next;
+      });
+    }
+  }
+
   async function retryBatchTask(failedTask: Task) {
     const batchId = failedTask.batchId ?? null;
     const store = useApp.getState();
@@ -3370,12 +3632,6 @@ export default function App() {
         if (!current) return prev;
         return { ...prev, [batchId]: registerBatchRetry(current, failedTask.taskId, created) };
       });
-      setDismissedIncompleteBatches((prev) => {
-        if (!prev.has(batchId)) return prev;
-        const next = new Set(prev);
-        next.delete(batchId);
-        return next;
-      });
       setSettledBatchByWorkspace((prev) => {
         if (prev[ctx.workspaceId] !== batchId) return prev;
         const next = { ...prev };
@@ -3384,7 +3640,15 @@ export default function App() {
       });
       setSelectedReport(null);
       setPreview(null);
-      setFocusedBatchTaskId(created.taskId);
+      if (settledBatchIdsRef.current.has(batchId)) {
+        setSelectedBatchTask({
+          workspaceId: ctx.workspaceId,
+          batchId,
+          taskId: created.taskId,
+        });
+      } else {
+        setFocusedBatchTaskId(created.taskId);
+      }
       useApp.setState((s) => ({
         tasks: {
           ...s.tasks,
@@ -3795,7 +4059,10 @@ export default function App() {
 
   const liveUsage = useMemo(() => normalizeUsage(task?.usage), [task?.usage]);
   const focusedLiveUsage = useMemo(() => normalizeUsage(focusedBatchTask?.usage), [focusedBatchTask?.usage]);
-  const failureUsage = useMemo(() => normalizeUsage(failure?.usage), [failure?.usage]);
+  const activeBatchTaskUsage = useMemo(
+    () => normalizeUsage(activeBatchTask?.usage),
+    [activeBatchTask?.usage],
+  );
 
   const readyEngineSummary = isMultiModel
     ? selectedSkill
@@ -3834,6 +4101,197 @@ export default function App() {
         </div>
       </div>
     ) : null;
+
+  const renderInterruptedTaskCard = (targetTask: Task, options: { singleModel?: boolean } = {}) => {
+    const isFailed = targetTask.state === 'failed';
+    const isSingle = Boolean(options.singleModel);
+    const taskUsage = normalizeUsage(targetTask.usage);
+    const elapsedMs =
+      typeof targetTask.elapsedMs === 'number' && targetTask.elapsedMs > 0
+        ? targetTask.elapsedMs
+        : targetTask.orchestration?.startedAt && targetTask.orchestration?.updatedAt
+          ? Math.max(0, targetTask.orchestration.updatedAt - targetTask.orchestration.startedAt)
+          : null;
+    const metricParts: string[] = [];
+    if (elapsedMs !== null) {
+      metricParts.push(
+        t(isFailed ? 'common:usage.ranBeforeAbort' : 'common:usage.ranBeforeStop', {
+          duration: formatDuration(elapsedMs),
+        }),
+      );
+    }
+    if (taskUsage && taskUsage.totalTokens > 0) {
+      metricParts.push(
+        `${t('common:usage.consumedPrefix')} ${formatTokenCompact(taskUsage.totalTokens)} tokens`,
+      );
+    }
+    if (typeof targetTask.toolCalls === 'number' && targetTask.toolCalls > 0) {
+      metricParts.push(t('common:counts.toolCallsFull', { count: targetTask.toolCalls }));
+    }
+    const canResume = Boolean(targetTask.resumable);
+    const isResuming = resumingTaskIds.has(targetTask.taskId);
+    const isRetrying = retryingTaskIds.has(targetTask.taskId);
+    const canRetryBatch = Boolean(
+      !isSingle && targetTask.batchId && batchContextRef.current[targetTask.batchId] && targetTask.profileId,
+    );
+    const singleRestartDisabled =
+      (commitMode ? !reviewCommits.length : repoMode ? !reviewRepos.length : !fileCount) ||
+      busyReviewStart ||
+      closing;
+    const showProfileSettings = isFailed && needsProfileSettings(targetTask.error);
+    const restartIsPrimary = !canResume && !showProfileSettings;
+
+    if (isFailed) {
+      return (
+        <div className="report-empty-failure">
+          <AlertTriangle size={22} className="danger" />
+          <p className="report-empty-title">
+            {targetTask.model
+              ? `${targetTask.model} · ${t('workbench:workbench.reviewFailedTitle')}`
+              : t('workbench:workbench.reviewFailedTitle')}
+          </p>
+          <p className="report-empty-reason">
+            {targetTask.error
+              ? formatAppError(targetTask.error, t)
+              : t('workbench:workbench.reviewFailedToast')}
+          </p>
+          {metricParts.length > 0 && (
+            <p
+              className="report-empty-usage mono"
+              title={taskUsage ? formatUsageSummaryTitle(taskUsage, targetTask.toolCalls, t) : undefined}
+            >
+              {metricParts.join(' · ')}
+            </p>
+          )}
+          <div className="report-empty-actions">
+            {showProfileSettings && (
+              <button className="btn primary small" onClick={() => setSettingsTab('providers')}>
+                {t('workbench:workbench.checkModelConfig')}
+              </button>
+            )}
+            {canResume && (
+              <button
+                type="button"
+                className={`btn small ${showProfileSettings ? 'ghost' : 'primary'}`}
+                disabled={isResuming || isRetrying || closing}
+                onClick={() => void resumeTask(targetTask)}
+              >
+                {isResuming ? <span className="spinner sm" /> : <Play size={12} />}
+                {t('common:actions.continue')}
+              </button>
+            )}
+            {isSingle ? (
+              <button
+                type="button"
+                className={`btn small ${restartIsPrimary ? 'primary' : 'ghost'}`}
+                disabled={singleRestartDisabled || isResuming}
+                onClick={() => (profileId ? void startReview() : setSettingsTab('providers'))}
+              >
+                <RotateCcw size={12} />
+                {t('common:actions.restartReview')}
+              </button>
+            ) : (
+              canRetryBatch && (
+                <button
+                  type="button"
+                  className={`btn small ${restartIsPrimary ? 'primary' : 'ghost'}`}
+                  disabled={isRetrying || isResuming || closing}
+                  onClick={() => void retryBatchTask(targetTask)}
+                >
+                  {isRetrying ? <span className="spinner sm" /> : <RotateCcw size={12} />}
+                  {t('common:actions.restartReview')}
+                </button>
+              )
+            )}
+            {isSingle && (
+              <button
+                type="button"
+                className="btn ghost small"
+                onClick={() => useApp.getState().clearSessionFailure(activeId)}
+              >
+                {t('common:actions.back')}
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="batch-cancelled-card">
+        <Square size={18} className="muted" />
+        <p className="batch-cancelled-title">
+          {targetTask.model
+            ? `${targetTask.model} · ${t(isSingle ? 'workbench:workbench.reviewStoppedTitle' : 'workbench:workbench.batchModelCancelledTitle')}`
+            : t(
+                isSingle
+                  ? 'workbench:workbench.reviewStoppedTitle'
+                  : 'workbench:workbench.batchModelCancelledTitle',
+              )}
+        </p>
+        <p className="report-empty-reason">
+          {t(
+            isSingle
+              ? 'workbench:workbench.reviewStoppedHint'
+              : 'workbench:workbench.batchModelCancelledHint',
+          )}
+        </p>
+        {metricParts.length > 0 && (
+          <p
+            className="report-empty-usage mono"
+            title={taskUsage ? formatUsageSummaryTitle(taskUsage, targetTask.toolCalls, t) : undefined}
+          >
+            {metricParts.join(' · ')}
+          </p>
+        )}
+        <div className="report-empty-actions">
+          {canResume && (
+            <button
+              type="button"
+              className="btn primary small"
+              disabled={isResuming || isRetrying || closing}
+              onClick={() => void resumeTask(targetTask)}
+            >
+              {isResuming ? <span className="spinner sm" /> : <Play size={12} />}
+              {t('common:actions.continue')}
+            </button>
+          )}
+          {isSingle ? (
+            <button
+              type="button"
+              className={`btn small ${canResume ? 'ghost' : 'primary'}`}
+              disabled={singleRestartDisabled || isResuming}
+              onClick={() => (profileId ? void startReview() : setSettingsTab('providers'))}
+            >
+              <RotateCcw size={12} />
+              {t('common:actions.restartReview')}
+            </button>
+          ) : (
+            canRetryBatch && (
+              <button
+                type="button"
+                className={`btn small ${canResume ? 'ghost' : 'primary'}`}
+                disabled={isRetrying || isResuming || closing}
+                onClick={() => void retryBatchTask(targetTask)}
+              >
+                {isRetrying ? <span className="spinner sm" /> : <RotateCcw size={12} />}
+                {t('common:actions.restartReview')}
+              </button>
+            )
+          )}
+          {isSingle && (
+            <button
+              type="button"
+              className="btn ghost small"
+              onClick={() => useApp.getState().clearSessionFailure(activeId)}
+            >
+              {t('common:actions.back')}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   const renderRunningTaskBody = (
     targetTask: Task,
@@ -4261,10 +4719,19 @@ export default function App() {
                                 total: displayBatchTasks.length,
                               })
                             : (task?.progress ?? undefined),
-                          active: !report,
+                          active: !report && (!isSettledBatchTaskView || activeBatchTaskRunning),
                           onOpen: () => {
                             setSelectedReport(null);
                             setPreview(null);
+                            if (runningBatchId && settledBatchIds.has(runningBatchId) && activeTasks[0]) {
+                              setSelectedBatchTask({
+                                workspaceId: activeId,
+                                batchId: runningBatchId,
+                                taskId: activeTasks[0].taskId,
+                              });
+                            } else {
+                              setSelectedBatchTask(null);
+                            }
                           },
                         }
                       : null
@@ -4385,23 +4852,25 @@ export default function App() {
             <>
               <header className="review-toolbar">
                 <div className="wb-status-group">
-                  {(report || (!running && isMultiBatchView)) && (
+                  {((report && !isViewingSameBatchResume) ||
+                    (isSettledBatchTaskView && !activeBatchTaskRunning && !running)) && (
                     <button
                       type="button"
                       className="icon-btn sm wb-back-btn"
                       aria-label={
-                        running
+                        running && !isViewingSameBatchResume
                           ? t('workbench:workbench.backToLiveReview')
                           : t('workbench:workbench.backToWorkbench')
                       }
                       title={
-                        running
+                        running && !isViewingSameBatchResume
                           ? t('workbench:workbench.backToLiveReviewTitle')
                           : t('workbench:workbench.backToWorkbenchTitle')
                       }
                       onClick={() => {
-                        if (running) {
+                        if (running && !isViewingSameBatchResume) {
                           setSelectedReport(null);
+                          setSelectedBatchTask(null);
                           setPreview(null);
                         } else if (!report && settledBatchId) {
                           clearSettledBatch(activeId);
@@ -4416,29 +4885,59 @@ export default function App() {
                   <span className="wb-title">{t('workbench:workbench.title')}</span>
                 </div>
 
-                {report?.batchReports && report.batchReports.length > 1 && (
+                {batchToolbarTabs.length > 1 && (
                   <Segmented
                     className="batch-report-tabs"
                     role="tablist"
                     aria-label={t('workbench:workbench.batchTabsAria')}
                   >
-                    {report.batchReports.map((sibling) => {
-                      const isCurrent = sibling.id === report.id;
+                    {batchToolbarTabs.map((tab) => {
+                      const isCurrent =
+                        tab.kind === 'report'
+                          ? tab.reportId === report?.id
+                          : tab.task.taskId === activeBatchTask?.taskId;
+                      const stateCls =
+                        tab.state === 'failed'
+                          ? ' is-failed'
+                          : tab.state === 'cancelled'
+                            ? ' is-cancelled'
+                            : '';
                       return (
                         <button
-                          key={sibling.id}
+                          key={tab.key}
                           type="button"
                           role="tab"
                           aria-selected={isCurrent}
-                          className={isCurrent ? 'active' : ''}
-                          title={sibling.model}
+                          className={`${isCurrent ? 'active' : ''}${stateCls}`.trim()}
+                          title={
+                            tab.kind === 'task' && tab.state === 'failed' && tab.task.error
+                              ? `${tab.model} · ${formatAppError(tab.task.error, t)}`
+                              : tab.model
+                          }
                           onClick={() => {
                             if (isCurrent) return;
-                            setSelectedReport({ workspaceId: activeId, reportId: sibling.id });
                             setPreview(null);
+                            if (tab.kind === 'report') {
+                              setSelectedBatchTask(null);
+                              setSelectedReport({ workspaceId: activeId, reportId: tab.reportId });
+                            } else if (activeSettledBatchId) {
+                              setSelectedReport(null);
+                              setSelectedBatchTask({
+                                workspaceId: activeId,
+                                batchId: activeSettledBatchId,
+                                taskId: tab.task.taskId,
+                              });
+                            }
                           }}
                         >
-                          <span className="batch-report-tab-name mono">{sibling.model}</span>
+                          {tab.state === 'running' ? (
+                            <span className="spinner sm" />
+                          ) : tab.state === 'failed' ? (
+                            <AlertTriangle size={12} className="batch-ic bad" />
+                          ) : tab.state === 'cancelled' ? (
+                            <Square size={10} className="batch-ic muted" />
+                          ) : null}
+                          <span className="batch-report-tab-name mono">{tab.model}</span>
                         </button>
                       );
                     })}
@@ -4476,6 +4975,24 @@ export default function App() {
                         <Download size={14} />
                       </button>
                     </>
+                  ) : isSettledBatchTaskView && activeBatchTask ? (
+                    activeBatchTaskRunning ? (
+                      <button
+                        type="button"
+                        className="btn review-button"
+                        disabled={activeBatchTask.state === 'cancel_requested'}
+                        onClick={() =>
+                          void call(window.collate.reviews.cancel({ taskId: activeBatchTask.taskId })).catch(
+                            useApp.getState().setError,
+                          )
+                        }
+                      >
+                        <Square size={11} />
+                        {activeBatchTask.state === 'cancel_requested'
+                          ? t('workbench:workbench.stopping')
+                          : t('workbench:workbench.stopThisModel')}
+                      </button>
+                    ) : null
                   ) : (
                     <>
                       <Select
@@ -4555,6 +5072,7 @@ export default function App() {
                         onClick={() => {
                           const target = readyCompletedReport;
                           setReadyCompletedReport(null);
+                          setSelectedBatchTask(null);
                           setPreview(null);
                           setSelectedReport(target);
                         }}
@@ -4571,237 +5089,152 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                {(running || isMultiBatchView) && !report ? (
-                  isMultiBatchView && focusedBatchTask ? (
-                    <div className="batch-run-wrap">
-                      {!running && settledBatchId && (
-                        <div className="batch-settled-banner" role="status">
-                          <AlertTriangle size={14} className="batch-ic bad" />
-                          <span>{t('workbench:workbench.batchSettledFailedBanner')}</span>
+                {isMultiBatchRunning && !report && focusedBatchTask ? (
+                  <div className="batch-run-wrap">
+                    <div
+                      className="batch-run-strip"
+                      role="tablist"
+                      aria-label={t('workbench:workbench.batchRunningAria')}
+                    >
+                      {displayBatchTasks.map((item) => {
+                        const isFocused = item.taskId === focusedBatchTask.taskId;
+                        const itemActive = ACTIVE_REVIEW_STATES.includes(item.state);
+                        const itemUsage = normalizeUsage(item.usage);
+                        const itemStart =
+                          item.orchestration?.startedAt ??
+                          runningStartedAtMapRef.current.get(item.taskId) ??
+                          null;
+                        const finalDurationMs = !itemActive
+                          ? typeof item.elapsedMs === 'number' && item.elapsedMs > 0
+                            ? item.elapsedMs
+                            : item.orchestration?.startedAt && item.orchestration?.updatedAt
+                              ? Math.max(0, item.orchestration.updatedAt - item.orchestration.startedAt)
+                              : null
+                          : null;
+                        const stateClass = itemActive
+                          ? 'is-running'
+                          : item.state === 'completed'
+                            ? 'is-done'
+                            : item.state === 'failed'
+                              ? 'is-failed'
+                              : 'is-cancelled';
+                        return (
+                          <button
+                            key={item.taskId}
+                            type="button"
+                            role="tab"
+                            aria-selected={isFocused}
+                            className={`batch-run-card ${stateClass}${isFocused ? ' active' : ''}`}
+                            onClick={() => setFocusedBatchTaskId(item.taskId)}
+                          >
+                            <div className="batch-card-top">
+                              {itemActive ? (
+                                <span className="spinner sm" />
+                              ) : item.state === 'completed' ? (
+                                <Check size={13} className="batch-ic ok" />
+                              ) : item.state === 'failed' ? (
+                                <AlertTriangle size={13} className="batch-ic bad" />
+                              ) : (
+                                <Square size={11} className="batch-ic muted" />
+                              )}
+                              <span className="batch-card-model mono" title={item.model || activeModel}>
+                                {item.model || activeModel}
+                              </span>
+                              {itemActive && itemStart !== null ? (
+                                <ElapsedTimer
+                                  startedAt={itemStart}
+                                  minNow={item.orchestration?.updatedAt}
+                                  className="batch-card-time"
+                                />
+                              ) : finalDurationMs !== null ? (
+                                <span className="batch-card-time tabular">
+                                  {formatDuration(finalDurationMs)}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="batch-card-sub">
+                              <span
+                                className={`batch-card-sub-text${
+                                  item.state === 'completed' ? ' ok' : item.state === 'failed' ? ' bad' : ''
+                                }`}
+                              >
+                                {item.state === 'completed'
+                                  ? t('workbench:workbench.batchCardDone')
+                                  : item.state === 'failed'
+                                    ? t(
+                                        item.resumable
+                                          ? 'workbench:workbench.batchCardFailed'
+                                          : 'workbench:workbench.batchCardFailedRetry',
+                                      )
+                                    : item.state === 'cancelled'
+                                      ? t(
+                                          item.resumable
+                                            ? 'workbench:workbench.batchCardCancelledResumable'
+                                            : 'workbench:workbench.batchCardCancelled',
+                                        )
+                                      : (item.progress ?? t('workbench:workbench.runningProgressFallback'))}
+                              </span>
+                              {itemUsage && itemUsage.totalTokens > 0 && (
+                                <span className="batch-card-tokens mono">
+                                  {formatTokenCompact(itemUsage.totalTokens)}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {ACTIVE_REVIEW_STATES.includes(focusedBatchTask.state) ? (
+                      <>
+                        <div
+                          className={`batch-focus-bar${focusedBatchTask.orchestration ? '' : ' is-stream'}`}
+                        >
+                          <span className="pill accent mono">{focusedBatchTask.model || activeModel}</span>
+                          <span className="batch-focus-progress">
+                            {focusedBatchTask.progress ?? t('workbench:workbench.runningProgressFallback')}
+                          </span>
                           <span className="spacer" />
                           <button
                             type="button"
                             className="btn small ghost"
-                            onClick={() => clearSettledBatch(activeId)}
+                            disabled={focusedBatchTask.state === 'cancel_requested'}
+                            onClick={() =>
+                              void call(
+                                window.collate.reviews.cancel({ taskId: focusedBatchTask.taskId }),
+                              ).catch(useApp.getState().setError)
+                            }
                           >
-                            {t('common:actions.back')}
+                            <Square size={11} />
+                            {focusedBatchTask.state === 'cancel_requested'
+                              ? t('workbench:workbench.stopping')
+                              : t('workbench:workbench.stopThisModel')}
                           </button>
                         </div>
-                      )}
-                      <div
-                        className="batch-run-strip"
-                        role="tablist"
-                        aria-label={t('workbench:workbench.batchRunningAria')}
-                      >
-                        {displayBatchTasks.map((item) => {
-                          const isFocused = item.taskId === focusedBatchTask.taskId;
-                          const itemActive = ACTIVE_REVIEW_STATES.includes(item.state);
-                          const itemUsage = normalizeUsage(item.usage);
-                          const itemStart =
-                            item.orchestration?.startedAt ??
-                            runningStartedAtMapRef.current.get(item.taskId) ??
-                            null;
-                          const finalDurationMs =
-                            !itemActive && item.orchestration?.startedAt && item.orchestration?.updatedAt
-                              ? Math.max(0, item.orchestration.updatedAt - item.orchestration.startedAt)
-                              : null;
-                          const stateClass = itemActive
-                            ? 'is-running'
-                            : item.state === 'completed'
-                              ? 'is-done'
-                              : item.state === 'failed'
-                                ? 'is-failed'
-                                : 'is-cancelled';
-                          return (
-                            <button
-                              key={item.taskId}
-                              type="button"
-                              role="tab"
-                              aria-selected={isFocused}
-                              className={`batch-run-card ${stateClass}${isFocused ? ' active' : ''}`}
-                              onClick={() => setFocusedBatchTaskId(item.taskId)}
-                            >
-                              <div className="batch-card-top">
-                                {itemActive ? (
-                                  <span className="spinner sm" />
-                                ) : item.state === 'completed' ? (
-                                  <Check size={13} className="batch-ic ok" />
-                                ) : item.state === 'failed' ? (
-                                  <AlertTriangle size={13} className="batch-ic bad" />
-                                ) : (
-                                  <Square size={11} className="batch-ic muted" />
-                                )}
-                                <span className="batch-card-model mono" title={item.model || activeModel}>
-                                  {item.model || activeModel}
-                                </span>
-                                {itemActive && itemStart !== null ? (
-                                  <ElapsedTimer
-                                    startedAt={itemStart}
-                                    minNow={item.orchestration?.updatedAt}
-                                    className="batch-card-time"
-                                  />
-                                ) : finalDurationMs !== null ? (
-                                  <span className="batch-card-time tabular">
-                                    {formatDuration(finalDurationMs)}
-                                  </span>
-                                ) : null}
-                              </div>
-                              <div className="batch-card-sub">
-                                <span
-                                  className={`batch-card-sub-text${
-                                    item.state === 'completed' ? ' ok' : item.state === 'failed' ? ' bad' : ''
-                                  }`}
-                                >
-                                  {item.state === 'completed'
-                                    ? t('workbench:workbench.batchCardDone')
-                                    : item.state === 'failed'
-                                      ? t('workbench:workbench.batchCardFailed')
-                                      : item.state === 'cancelled'
-                                        ? t('workbench:workbench.batchCardCancelled')
-                                        : (item.progress ?? t('workbench:workbench.runningProgressFallback'))}
-                                </span>
-                                {itemActive && itemUsage && itemUsage.totalTokens > 0 && (
-                                  <span className="batch-card-tokens mono">
-                                    {formatTokenCompact(itemUsage.totalTokens)}
-                                  </span>
-                                )}
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      {ACTIVE_REVIEW_STATES.includes(focusedBatchTask.state) ? (
-                        <>
-                          <div
-                            className={`batch-focus-bar${focusedBatchTask.orchestration ? '' : ' is-stream'}`}
-                          >
-                            <span className="pill accent mono">{focusedBatchTask.model || activeModel}</span>
-                            <span className="batch-focus-progress">
-                              {focusedBatchTask.progress ?? t('workbench:workbench.runningProgressFallback')}
-                            </span>
-                            <span className="spacer" />
-                            <button
-                              type="button"
-                              className="btn small ghost"
-                              disabled={focusedBatchTask.state === 'cancel_requested'}
-                              onClick={() =>
-                                void call(
-                                  window.collate.reviews.cancel({ taskId: focusedBatchTask.taskId }),
-                                ).catch(useApp.getState().setError)
-                              }
-                            >
-                              <Square size={11} />
-                              {focusedBatchTask.state === 'cancel_requested'
-                                ? t('workbench:workbench.stopping')
-                                : t('workbench:workbench.stopThisModel')}
-                            </button>
-                          </div>
-                          {renderRunningTaskBody(focusedBatchTask, focusedLiveUsage, activeReviewStartedAt)}
-                        </>
-                      ) : focusedBatchTask.state === 'completed' && focusedBatchTask.reportId ? (
-                        focusedEarlyReport ? (
-                          <Report report={focusedEarlyReport} open={openPreview} />
-                        ) : (
-                          <div className="empty">
-                            <span className="spinner" />
-                          </div>
-                        )
-                      ) : focusedBatchTask.state === 'failed' ? (
-                        <div className="batch-focus-state">
-                          <div className="report-empty-failure">
-                            <AlertTriangle size={22} className="danger" />
-                            <p className="report-empty-title">
-                              {focusedBatchTask.model
-                                ? `${focusedBatchTask.model} · ${t('workbench:workbench.reviewFailedTitle')}`
-                                : t('workbench:workbench.reviewFailedTitle')}
-                            </p>
-                            <p className="report-empty-reason">
-                              {focusedBatchTask.error
-                                ? formatAppError(focusedBatchTask.error, t)
-                                : t('workbench:workbench.reviewFailedToast')}
-                            </p>
-                            <div className="report-empty-actions">
-                              {needsProfileSettings(focusedBatchTask.error) && (
-                                <button
-                                  className="btn primary small"
-                                  onClick={() => setSettingsTab('providers')}
-                                >
-                                  {t('workbench:workbench.checkModelConfig')}
-                                </button>
-                              )}
-                              {focusedBatchTask.batchId &&
-                                batchContextRef.current[focusedBatchTask.batchId] &&
-                                focusedBatchTask.profileId && (
-                                  <button
-                                    className={`btn small ${needsProfileSettings(focusedBatchTask.error) ? 'ghost' : 'primary'}`}
-                                    disabled={retryingTaskIds.has(focusedBatchTask.taskId) || closing}
-                                    onClick={() => void retryBatchTask(focusedBatchTask)}
-                                  >
-                                    {retryingTaskIds.has(focusedBatchTask.taskId) ? (
-                                      <span className="spinner sm" />
-                                    ) : (
-                                      <RotateCcw size={12} />
-                                    )}
-                                    {t('common:actions.retry')}
-                                  </button>
-                                )}
-                              {!running && settledBatchId && (
-                                <button
-                                  className="btn ghost small"
-                                  onClick={() => clearSettledBatch(activeId)}
-                                >
-                                  {t('common:actions.back')}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </div>
+                        {renderRunningTaskBody(focusedBatchTask, focusedLiveUsage, activeReviewStartedAt)}
+                      </>
+                    ) : focusedBatchTask.state === 'completed' && focusedBatchTask.reportId ? (
+                      focusedEarlyReport ? (
+                        <Report report={focusedEarlyReport} open={openPreview} />
                       ) : (
-                        <div className="batch-focus-state">
-                          <div className="batch-cancelled-card">
-                            <Square size={18} className="muted" />
-                            <p className="batch-cancelled-title">
-                              {focusedBatchTask.model
-                                ? `${focusedBatchTask.model} · ${t('workbench:workbench.batchModelCancelledTitle')}`
-                                : t('workbench:workbench.batchModelCancelledTitle')}
-                            </p>
-                            <p className="report-empty-reason">
-                              {t('workbench:workbench.batchModelCancelledHint')}
-                            </p>
-                            <div className="report-empty-actions">
-                              {focusedBatchTask.batchId &&
-                                batchContextRef.current[focusedBatchTask.batchId] &&
-                                focusedBatchTask.profileId && (
-                                  <button
-                                    className="btn primary small"
-                                    disabled={retryingTaskIds.has(focusedBatchTask.taskId) || closing}
-                                    onClick={() => void retryBatchTask(focusedBatchTask)}
-                                  >
-                                    {retryingTaskIds.has(focusedBatchTask.taskId) ? (
-                                      <span className="spinner sm" />
-                                    ) : (
-                                      <RotateCcw size={12} />
-                                    )}
-                                    {t('common:actions.retry')}
-                                  </button>
-                                )}
-                              {!running && settledBatchId && (
-                                <button
-                                  className="btn ghost small"
-                                  onClick={() => clearSettledBatch(activeId)}
-                                >
-                                  {t('common:actions.back')}
-                                </button>
-                              )}
-                            </div>
-                          </div>
+                        <div className="empty">
+                          <span className="spinner" />
                         </div>
-                      )}
-                    </div>
+                      )
+                    ) : (
+                      <div className="batch-focus-state">{renderInterruptedTaskCard(focusedBatchTask)}</div>
+                    )}
+                  </div>
+                ) : isSettledBatchTaskView && activeBatchTask ? (
+                  activeBatchTaskRunning ? (
+                    renderRunningTaskBody(activeBatchTask, activeBatchTaskUsage, activeReviewStartedAt)
                   ) : (
-                    renderRunningTaskBody(task, liveUsage, activeReviewStartedAt)
+                    <div className="batch-focus-state is-settled">
+                      {renderInterruptedTaskCard(activeBatchTask)}
+                    </div>
                   )
+                ) : running && !report ? (
+                  renderRunningTaskBody(task, liveUsage, activeReviewStartedAt)
                 ) : commitMode && showCommitReady ? (
                   <div className="report-empty commit-ready-view">
                     <div className="ready-wrap">
@@ -5239,7 +5672,7 @@ export default function App() {
                   </div>
                 ) : report ? (
                   <>
-                    {running ? (
+                    {running && !isViewingSameBatchResume && (
                       <div className="live-review-banner" role="status">
                         <span className="spinner sm" />
                         <strong>{t('workbench:workbench.viewingHistoryWhileRunning')}</strong>
@@ -5274,129 +5707,27 @@ export default function App() {
                           onClick={() => {
                             setSelectedReport(null);
                             setPreview(null);
+                            if (runningBatchId && settledBatchIds.has(runningBatchId) && activeTasks[0]) {
+                              setSelectedBatchTask({
+                                workspaceId: activeId,
+                                batchId: runningBatchId,
+                                taskId: activeTasks[0].taskId,
+                              });
+                            } else {
+                              setSelectedBatchTask(null);
+                            }
                           }}
                         >
                           {t('workbench:workbench.backToLiveReview')}
                         </button>
                       </div>
-                    ) : (
-                      reportIncompleteTasks.length > 0 &&
-                      reportBatchId && (
-                        <div className="batch-incomplete-banner" role="status">
-                          <AlertTriangle size={14} className="batch-ic bad" />
-                          <strong>
-                            {t('workbench:workbench.batchIncompleteBanner', {
-                              count: reportIncompleteTasks.length,
-                            })}
-                          </strong>
-                          <div className="batch-incomplete-items">
-                            {reportIncompleteTasks.map((item) => {
-                              const reason =
-                                item.state === 'failed'
-                                  ? item.error
-                                    ? formatAppError(item.error, t)
-                                    : t('workbench:workbench.reviewFailedToast')
-                                  : t('workbench:workbench.batchModelCancelledHint');
-                              const isRetrying = retryingTaskIds.has(item.taskId);
-                              return (
-                                <span key={item.taskId} className="batch-incomplete-chip" title={reason}>
-                                  <span className="batch-incomplete-model mono">
-                                    {item.model || item.taskId}
-                                  </span>
-                                  <span
-                                    className={`batch-incomplete-tag${item.state === 'failed' ? ' bad' : ''}`}
-                                  >
-                                    {item.state === 'failed'
-                                      ? t('workbench:workbench.batchStatusFailedShort')
-                                      : t('workbench:workbench.batchStatusCancelledShort')}
-                                  </span>
-                                  {item.profileId && (
-                                    <button
-                                      type="button"
-                                      className="btn xs batch-incomplete-retry"
-                                      disabled={isRetrying || closing}
-                                      onClick={() => void retryBatchTask(item)}
-                                    >
-                                      {isRetrying ? <span className="spinner sm" /> : <RotateCcw size={11} />}
-                                      {t('common:actions.retry')}
-                                    </button>
-                                  )}
-                                </span>
-                              );
-                            })}
-                          </div>
-                          <span className="spacer" />
-                          <button
-                            type="button"
-                            className="icon-btn xs"
-                            aria-label={t('workbench:workbench.dismissBannerAria')}
-                            onClick={() =>
-                              setDismissedIncompleteBatches((prev) => {
-                                const next = new Set(prev);
-                                next.add(reportBatchId);
-                                return next;
-                              })
-                            }
-                          >
-                            <X size={12} />
-                          </button>
-                        </div>
-                      )
                     )}
                     <Report report={report} open={openPreview} />
                   </>
                 ) : (
                   <div className="report-empty">
                     {failure ? (
-                      <div className="report-empty-failure">
-                        <AlertTriangle size={22} className="danger" />
-                        <p className="report-empty-title">{t('workbench:workbench.reviewFailedTitle')}</p>
-                        <p className="report-empty-reason">{formatAppError(failure.error!, t)}</p>
-                        {failureUsage && (
-                          <p
-                            className="report-empty-usage mono"
-                            title={formatUsageSummaryTitle(failureUsage, failure.toolCalls, t)}
-                          >
-                            {t('common:usage.consumedBeforeAbort', {
-                              total: formatTokenCompact(failureUsage.totalTokens),
-                            })}
-                            {failureUsage.inputTokens > 0 || failureUsage.outputTokens > 0
-                              ? t('common:usage.consumedBeforeAbortSplit', {
-                                  input: formatTokenCompact(failureUsage.inputTokens),
-                                  output: formatTokenCompact(failureUsage.outputTokens),
-                                })
-                              : ''}
-                          </p>
-                        )}
-                        <div className="report-empty-actions">
-                          {needsProfileSettings(failure.error) && (
-                            <button className="btn primary small" onClick={() => setSettingsTab('providers')}>
-                              {t('workbench:workbench.checkModelConfig')}
-                            </button>
-                          )}
-                          <button
-                            className={`btn small ${needsProfileSettings(failure.error) ? 'ghost' : 'primary'}`}
-                            disabled={
-                              (commitMode
-                                ? !reviewCommits.length
-                                : repoMode
-                                  ? !reviewRepos.length
-                                  : !fileCount) ||
-                              busyReviewStart ||
-                              closing
-                            }
-                            onClick={() => (profileId ? void startReview() : setSettingsTab('providers'))}
-                          >
-                            {t('common:actions.retry')}
-                          </button>
-                          <button
-                            className="btn ghost small"
-                            onClick={() => useApp.getState().clearSessionFailure(activeId)}
-                          >
-                            {t('common:actions.back')}
-                          </button>
-                        </div>
-                      </div>
+                      renderInterruptedTaskCard(failure, { singleModel: true })
                     ) : (
                       <div className="ready-wrap">
                         <div className="ready-hero">
@@ -5582,6 +5913,7 @@ export default function App() {
         )}
       </footer>
       <ToastStack />
+      <ConfirmDialogHost />
       {settingsTab && <Settings initialTab={settingsTab} close={() => setSettingsTab(null)} />}
       {ruleRepo && (
         <RuleEditor repoId={ruleRepo.id} name={ruleRepo.displayName} close={() => setRuleRepo(null)} />

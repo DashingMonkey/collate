@@ -461,6 +461,21 @@ impl Service {
                 self.store.db.execute("UPDATE review_sessions SET state=?1,version=version+1,last_error_json=?2,updated_at=?3,finished_at=?3 WHERE id=?4 AND state IN ('queued','preparing','running','finalizing','cancel_requested')",params![state,error,now(),string(p,"reviewId")?])?;
                 self.review_method("reviews.inspect", p)
             }
+            "reviews.resume" => {
+                let review = string(p, "reviewId")?;
+                let updated = self.store.db.execute(
+                    "UPDATE review_sessions SET state='running',version=version+1,last_error_json=NULL,updated_at=?1,finished_at=NULL WHERE id=?2 AND state IN ('failed','cancelled') AND NOT EXISTS(SELECT 1 FROM reports WHERE review_id=?2)",
+                    params![now(), review],
+                )?;
+                if updated != 1 {
+                    return Err(AppError::i18n(
+                        "STATE_CHANGED",
+                        "reviews.stateChanged",
+                        "审查已取消、完成或状态发生改变",
+                    ));
+                }
+                self.review_method("reviews.inspect", &json!({"reviewId": review}))
+            }
             "reviews.finish" => {
                 let review = string(p, "reviewId")?;
                 let markdown = string(p, "rawMarkdown")?;

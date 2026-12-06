@@ -36,6 +36,7 @@ import type {
   SnapshotFile,
 } from '../../shared/types';
 import { i18n } from '../i18n';
+import { confirmDialog } from './ConfirmDialog';
 import {
   MOTION_EASE,
   MOTION_EASE_GLIDE,
@@ -2078,7 +2079,15 @@ export function ReportHistory({
       ids.length === 1
         ? t('workbench:reportList.deleteSingleConfirm')
         : t('workbench:reportList.deleteBatchConfirm', { count: ids.length });
-    if (!confirm(prompt)) return;
+    if (
+      !(await confirmDialog({
+        title: t('common:actions.delete'),
+        message: prompt,
+        confirmLabel: t('common:actions.delete'),
+        tone: 'danger',
+      }))
+    )
+      return;
     setDeleting(true);
     try {
       if (ids.length === 1) {

@@ -1520,6 +1520,161 @@ fn profile_save_persists_auth_mode_and_rejects_secret_fields() {
         .handle("profiles.disable", json!({"id": sid}))
         .unwrap_err();
     assert_eq!(dup.code, "NOT_FOUND");
+
+    // modelSettings 持久化往返与嵌套白名单校验。
+    let with_ms = f.call(
+        "profiles.save",
+        json!({
+            "name": "Multi Model Provider",
+            "config": {
+                "provider": "compatible",
+                "baseUrl": "https://openrouter.ai/api/v1",
+                "model": "google/gemini-4-neon",
+                "models": ["google/gemini-4-neon", "deepseek/deepseek-chat"],
+                "modelSettings": {
+                    "google/gemini-4-neon": {
+                        "thinking": "xhigh",
+                        "maxConcurrency": 2
+                    },
+                    "openai/gpt-6.2-sol": {
+                        "thinking": "max",
+                        "maxConcurrency": 0
+                    },
+                    "deepseek/deepseek-chat": {
+                        "contextTokens": 128000,
+                        "contextSource": "remote",
+                        "maxOutputTokens": 8192,
+                        "thinking": "disabled",
+                        "toolsEnabled": false
+                    }
+                },
+                "maxInputBytes": 4000000,
+                "maxOutputTokens": 32768,
+                "maxToolCalls": 48,
+                "maxConcurrency": 3,
+                "timeoutSeconds": 240,
+                "exclusions": [],
+                "thinking": "default"
+            }
+        }),
+    );
+    let ms_cred = f.call("profiles.credential", json!({"id": with_ms["id"]}));
+    assert_eq!(ms_cred["config"]["maxConcurrency"], 3);
+    assert_eq!(
+        ms_cred["config"]["modelSettings"]["google/gemini-4-neon"]["thinking"],
+        "xhigh"
+    );
+    assert_eq!(
+        ms_cred["config"]["modelSettings"]["google/gemini-4-neon"]["maxConcurrency"],
+        2
+    );
+    assert_eq!(
+        ms_cred["config"]["modelSettings"]["openai/gpt-6.2-sol"]["thinking"],
+        "max"
+    );
+    assert_eq!(
+        ms_cred["config"]["modelSettings"]["openai/gpt-6.2-sol"]["maxConcurrency"],
+        0
+    );
+    assert_eq!(
+        ms_cred["config"]["modelSettings"]["deepseek/deepseek-chat"]["contextTokens"],
+        128000
+    );
+    assert_eq!(
+        ms_cred["config"]["modelSettings"]["deepseek/deepseek-chat"]["toolsEnabled"],
+        false
+    );
+
+    let bad_top_conc = f
+        .service
+        .handle(
+            "profiles.save",
+            json!({
+                "name": "Bad Top Concurrency",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "m",
+                    "maxConcurrency": 9
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_top_conc.code, "INVALID_ARGUMENT");
+
+    let bad_model_conc = f
+        .service
+        .handle(
+            "profiles.save",
+            json!({
+                "name": "Bad Model Concurrency",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "m",
+                    "modelSettings": {
+                        "m": { "maxConcurrency": 12 }
+                    }
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_model_conc.code, "INVALID_ARGUMENT");
+
+    let bad_thinking = f
+        .service
+        .handle(
+            "profiles.save",
+            json!({
+                "name": "Bad Thinking",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "m",
+                    "modelSettings": {
+                        "m": { "thinking": "turbo" }
+                    }
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_thinking.code, "INVALID_ARGUMENT");
+
+    let bad_top_thinking = f
+        .service
+        .handle(
+            "profiles.save",
+            json!({
+                "name": "Bad Top Thinking",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "m",
+                    "thinking": "turbo"
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_top_thinking.code, "INVALID_ARGUMENT");
+
+    let bad_ms = f
+        .service
+        .handle(
+            "profiles.save",
+            json!({
+                "name": "Bad Nested",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "m",
+                    "modelSettings": {
+                        "m": { "apiKey": "secret-leak" }
+                    }
+                }
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_ms.code, "INVALID_ARGUMENT");
 }
 
 #[test]

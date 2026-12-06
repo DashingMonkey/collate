@@ -62,6 +62,9 @@
     "analyzingCommit": "正在分析历史提交",
     "exploringCodebase": "正在探索仓库代码",
     "analyzingSnapshot": "正在分析固定快照",
+    "resumingReview": "正在继续审查",
+    "rateLimitRetrying": "触发限流（429），{{seconds}} 秒后重试（{{attempt}}/{{max}}）…",
+    "rateLimitRetryingSoon": "触发限流（429），即将重试（{{attempt}}/{{max}}）…",
     "savingReport": "正在保存报告和证据",
     "archived": "已归档",
     "readingDiff": "正在读取差异 · {{path}}（第 {{count}} 次调用）",
@@ -97,7 +100,14 @@
     "subagentLeadDelegating": "已派发子代理并行取证…",
     "subagentLeadVerifying": "正在复核子代理证据并汇总报告",
     "subagentRunningProgress": "子代理并行取证中 · {{done}}/{{total}} 已完成",
-    "subagentLaneDone": "完成取证 · 已读 {{files}} 个文件"
+    "subagentLaneDone": "完成取证 · 已读 {{files}} 个文件",
+    "subagentLaneQueued": "排队等待并发槽位…",
+    "subagentLanePaused": "已暂停，等待继续",
+    "subagentLaneResuming": "正在恢复取证…",
+    "subagentLaneSkipped": "已关闭子代理，已跳过",
+    "waitingConcurrencySlot": "等待服务商并发槽位…",
+    "waitingRateLimitCooldown": "触发限流，冷却等待约 {{seconds}} 秒…",
+    "waitingRateLimitCooldownSoon": "触发限流，即将恢复请求…"
   },
   "reportAudit": {
     "heading": "应用记录的验证范围",
@@ -120,6 +130,7 @@
     "omittedTruncated": "单文件文本超过读取上限",
     "duplicateToolCallNotice": "相同参数的工具查询已执行过，请直接基于上文结果继续排查其他文件或输出报告。",
     "subagentLimitNotice": "本次审查已达到子代理派发上限（{{limit}} 个），请基于已回收的证据或直接调用只读工具完成核验并输出最终报告。",
+    "subagentDisabledNotice": "当前模型配置已关闭子代理（最大并发数为 0），请直接使用只读工具完成核验并输出最终报告。",
     "loopGuardNotice": "已触发重复调用熔断，工具已禁用，请立即基于已读取的代码证据汇总并输出完整审查报告。",
     "loopGuardWrapUpPrompt": "检测到连续多轮重复执行相同只读工具调用，已自动熔断并停止提供工具。请勿再尝试调用工具或输出任何工具调用/DSML/XML 标记，立即基于上文已获取的代码证据直接输出最终结果。",
     "roundLimitNotice": "已达到取证保护轮次上限，工具已禁用，请立即基于已读取的代码证据汇总并输出完整审查报告。",

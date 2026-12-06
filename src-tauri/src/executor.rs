@@ -3,8 +3,9 @@ use crate::{
     credentials::{ProfileCredentialService, ResolveKeyOverride, normalize_api_key},
     i18n::{Locale, ai_t, collate_error, current_ai_locale, desktop_t, desktop_t_params},
     orchestrator::{
-        ReviewOrchestrationState, SubagentCoordinator, SubagentCoordinatorOptions,
-        ToolExecutionOutcome, blocked_tool_notice_key, now_ms, tool_calls_blocked,
+        OrchestrationCheckpoint, PendingSubagentBatch, ReviewOrchestrationState,
+        SubagentCoordinator, SubagentCoordinatorOptions, ToolExecutionOutcome,
+        blocked_tool_notice_key, now_ms, tool_calls_blocked,
     },
     prompts::{
         ReviewMode, RuleInferSample, build_context_tools, build_readonly_tools,
@@ -12,10 +13,11 @@ use crate::{
         review_system_prompt, review_user_task_label, rule_infer_messages, tool_arg_error_hint,
     },
     provider::{
-        ChatMessage, CompleteOptions, ProfileConfig, RemoteModelInfo, ToolCall, ToolDefinition,
-        ToolDefinitionFunction, complete, compute_effective_tool_budget,
-        contains_leaked_tool_markup, context_soft_limit_bytes, estimate_request_bytes,
-        fetch_models, is_excluded,
+        ChatMessage, CompleteOptions, ConcurrencyPool, ProfileConfig, RemoteModelInfo,
+        RequestPriority, RetryNoticeCallback, ToolCall, ToolDefinition, ToolDefinitionFunction,
+        WaitNotice, WaitNoticeCallback, complete, compute_effective_tool_budget,
+        contains_leaked_tool_markup, context_soft_limit_bytes, context_soft_limit_tokens,
+        estimate_request_bytes, extract_prompt_tokens, fetch_models, is_excluded,
     },
     rules::{
         clean_code_fence, clean_streaming_code_fence, default_review_template,
@@ -47,6 +49,7 @@ const DEFAULT_EXCLUSIONS: &[&str] = &[".env*", "*.pem", "*.key", "id_rsa", "id_e
 const MAX_CONSECUTIVE_INVALID_TOOL_ROUNDS: usize = 3;
 pub const MAX_LEAD_SOFT_ROUNDS: usize = 200;
 const MESSAGE_STREAM_THROTTLE_MS: u64 = 40;
+const MAX_RESUMABLE_CHECKPOINTS: usize = 24;
 
 fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
@@ -169,6 +172,10 @@ pub struct TaskSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub orchestration: Option<ReviewOrchestrationState>,
 }
 
@@ -247,6 +254,118 @@ struct CachedToolResult {
 }
 
 type SharedDiffCache = Arc<Mutex<HashMap<String, Arc<OnceCell<CachedToolResult>>>>>;
+
+#[derive(Debug, Clone, Default)]
+struct ReviewLoopFlags {
+    rounds: usize,
+    lead_calls: usize,
+    consecutive_invalid_rounds: usize,
+    consecutive_duplicate_rounds: usize,
+    budget_notice_rounds: usize,
+    wrap_up_prompted: bool,
+    leaked_markup_retried: bool,
+    loop_guard_triggered: bool,
+    soft_round_limit_reached: bool,
+    context_soft_limit_reached: bool,
+    last_prompt_tokens: Option<u64>,
+}
+
+/// 主代理单轮工具执行中途因 429 熔断或手动停止保存的子代理批次断点：
+/// 恢复时跳过主代理与已完成子代理，仅原地续跑未完成子代理并补齐该轮工具结果。
+struct PendingTurnBatch {
+    tool_calls: Vec<ToolCall>,
+    round_outcomes: Vec<String>,
+    spawn_indices: Vec<usize>,
+    round_valid_calls: usize,
+    round_invalid_calls: usize,
+    round_duplicate_calls: usize,
+    round_budget_blocked_calls: usize,
+    round_tool_bytes: usize,
+    last_protocol_error: Option<AppError>,
+    subagent_batch: PendingSubagentBatch,
+}
+
+/// 内存级审查断点：仅在当前应用进程内保留，失败或手动停止后可从上一个干净轮次或批次断点继续。
+struct ReviewCheckpoint {
+    saved_at: Instant,
+    task_id: String,
+    workspace_id: String,
+    batch_id: Option<String>,
+    profile_id: String,
+    model: String,
+    repositories: Vec<Value>,
+    snapshots: Vec<Snapshot>,
+    review_mode: ReviewMode,
+    ai_locale: Locale,
+    custom_skill: Option<(String, String, String)>,
+    requirement: String,
+    first_turn_json: String,
+    coverage: Coverage,
+    review_target: Value,
+    repo_names: HashMap<String, String>,
+    repo_sources: HashMap<String, String>,
+    total_scope_files: usize,
+    total_excluded_files: usize,
+    active_tools: Vec<ToolDefinition>,
+    effective_max_tool_calls: Option<usize>,
+    tools_enabled: bool,
+    diff_cache: SharedDiffCache,
+    context_cache: HashMap<String, Arc<OnceCell<CachedToolResult>>>,
+    messages: Vec<ChatMessage>,
+    seen_tool_calls: HashSet<String>,
+    fetched_diffs: HashSet<String>,
+    read_files: HashMap<String, ReadFileRecord>,
+    limitations: Vec<String>,
+    usage_total: Map<String, Value>,
+    total_calls: usize,
+    elapsed_ms: u64,
+    orchestration: Option<OrchestrationCheckpoint>,
+    orchestration_state: Option<ReviewOrchestrationState>,
+    pending_batch: Option<PendingTurnBatch>,
+    flags: ReviewLoopFlags,
+}
+
+struct ReviewLoopInput {
+    task_id: String,
+    workspace_id: String,
+    batch_id: Option<String>,
+    repositories: Vec<Value>,
+    snapshots: Vec<Snapshot>,
+    profile: ProfileRecord,
+    key: String,
+    created_review_id: String,
+    expected_version: u64,
+    run_id: String,
+    review_mode: ReviewMode,
+    ai_locale: Locale,
+    custom_skill: Option<(String, String, String)>,
+    requirement: String,
+    first_turn_json: String,
+    coverage: Coverage,
+    review_target: Value,
+    repo_names: HashMap<String, String>,
+    repo_sources: HashMap<String, String>,
+    total_scope_files: usize,
+    total_excluded_files: usize,
+    active_tools: Vec<ToolDefinition>,
+    lead_tools: Vec<ToolDefinition>,
+    effective_max_tool_calls: Option<usize>,
+    tools_enabled: bool,
+    diff_cache: SharedDiffCache,
+    context_cache: HashMap<String, Arc<OnceCell<CachedToolResult>>>,
+    messages: Vec<ChatMessage>,
+    seen_tool_calls: HashSet<String>,
+    fetched_diffs: HashSet<String>,
+    read_files: HashMap<String, ReadFileRecord>,
+    limitations: Vec<String>,
+    usage_total: Map<String, Value>,
+    total_calls: usize,
+    prior_elapsed_ms: u64,
+    segment_started_at: Instant,
+    orchestration: Option<OrchestrationCheckpoint>,
+    pending_batch: Option<PendingTurnBatch>,
+    flags: ReviewLoopFlags,
+}
 
 enum PreparedSnapshots {
     CaptureFresh,
@@ -1091,6 +1210,8 @@ pub struct Executor {
     emit_review: ReviewEmitFn,
     emit_message_stream: MessageStreamEmitFn,
     running: Arc<Mutex<HashMap<String, Arc<RunningReview>>>>,
+    checkpoints: Arc<Mutex<HashMap<String, ReviewCheckpoint>>>,
+    concurrency_pool: Arc<ConcurrencyPool>,
     auxiliary: Arc<Mutex<HashMap<String, Arc<AuxiliaryTask>>>>,
     message_tasks: Arc<Mutex<HashMap<String, CancellationToken>>>,
     early_cancelled_messages: Arc<Mutex<HashMap<String, Instant>>>,
@@ -1112,11 +1233,38 @@ impl Executor {
             emit_review,
             emit_message_stream,
             running: Arc::new(Mutex::new(HashMap::new())),
+            checkpoints: Arc::new(Mutex::new(HashMap::new())),
+            concurrency_pool: Arc::new(ConcurrencyPool::default()),
             auxiliary: Arc::new(Mutex::new(HashMap::new())),
             message_tasks: Arc::new(Mutex::new(HashMap::new())),
             early_cancelled_messages: Arc::new(Mutex::new(HashMap::new())),
             cancelling_all: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn save_checkpoint(&self, mut cp: ReviewCheckpoint) {
+        let keep_id = cp.task_id.clone();
+        cp.saved_at = Instant::now();
+        let mut guard = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(keep_id.clone(), cp);
+        while guard.len() > MAX_RESUMABLE_CHECKPOINTS {
+            let oldest = guard
+                .iter()
+                .filter(|(k, _)| k.as_str() != keep_id.as_str())
+                .min_by_key(|(_, v)| v.saved_at)
+                .map(|(k, _)| k.clone());
+            let Some(evict_id) = oldest else {
+                break;
+            };
+            guard.remove(&evict_id);
+        }
+    }
+
+    fn remove_checkpoint(&self, task_id: &str) -> Option<ReviewCheckpoint> {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id)
     }
 
     pub fn has_active_tasks(&self) -> bool {
@@ -1195,9 +1343,7 @@ impl Executor {
             ));
         }
         profile.config.exclusions = self.resolve_exclusions(&profile).await;
-        if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-            profile.config.model = m.to_string();
-        }
+        profile.config.apply_model_settings(model_override);
         Ok(profile)
     }
 
@@ -1402,14 +1548,113 @@ impl Executor {
             }
         }
         if let Some(arr) = saved.as_array() {
+            let cp_meta: HashMap<String, Value> = {
+                let guard = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .values()
+                    .filter(|cp| cp.workspace_id == workspace_id)
+                    .map(|cp| {
+                        let mut m = Map::new();
+                        m.insert("resumable".to_string(), json!(true));
+                        if let Some(ref bid) = cp.batch_id {
+                            m.insert("batchId".to_string(), json!(bid));
+                        }
+                        m.insert("profileId".to_string(), json!(cp.profile_id));
+                        m.insert("model".to_string(), json!(cp.model));
+                        if !cp.usage_total.is_empty() {
+                            m.insert("usage".to_string(), Value::Object(cp.usage_total.clone()));
+                        }
+                        if cp.total_calls > 0 {
+                            m.insert("toolCalls".to_string(), json!(cp.total_calls));
+                        }
+                        m.insert("elapsedMs".to_string(), json!(cp.elapsed_ms));
+                        if let Some(ref orch) = cp.orchestration_state {
+                            m.insert(
+                                "orchestration".to_string(),
+                                serde_json::to_value(orch).unwrap_or(Value::Null),
+                            );
+                        }
+                        (cp.task_id.clone(), Value::Object(m))
+                    })
+                    .collect()
+            };
             for item in arr {
                 let tid = item.get("taskId").and_then(Value::as_str).unwrap_or("");
                 if !live_ids.contains(tid) {
-                    out.push(item.clone());
+                    let mut entry = item.clone();
+                    if let (Some(extra), Some(obj)) = (
+                        cp_meta.get(tid).and_then(Value::as_object),
+                        entry.as_object_mut(),
+                    ) {
+                        for (k, v) in extra {
+                            obj.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                    out.push(entry);
                 }
             }
         }
         Ok(Value::Array(out))
+    }
+
+    async fn finalize_failed_review(&self, running_bg: &Arc<RunningReview>, err: AppError) {
+        let cancelled = running_bg.cancel.is_cancelled();
+        let next_state = if cancelled { "cancelled" } else { "failed" };
+        {
+            let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+            t.state = next_state.to_string();
+            t.error = Some(err.clone());
+        }
+        let maybe_rev_id = running_bg
+            .review_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(rev_id) = maybe_rev_id {
+            let method = if cancelled {
+                "reviews.cancel"
+            } else {
+                "reviews.fail"
+            };
+            match self
+                .core
+                .call(method, json!({ "reviewId": rev_id, "error": err }))
+                .await
+            {
+                Ok(auth) => {
+                    let mut completed = false;
+                    {
+                        let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(s) = auth.get("state").and_then(Value::as_str) {
+                            t.state = s.to_string();
+                            completed = s == "completed";
+                        }
+                        if let Some(rid) = auth.get("reportId").and_then(Value::as_str) {
+                            t.report_id = Some(rid.to_string());
+                        }
+                        if completed {
+                            t.resumable = None;
+                        }
+                    }
+                    if completed {
+                        self.remove_checkpoint(&rev_id);
+                    }
+                }
+                Err(_) => {
+                    let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+                    t.error = Some(collate_error(
+                        "STORAGE_ERROR",
+                        "storage.saveFailedAfterFinish",
+                        &[],
+                    ));
+                }
+            }
+        }
+        let snap = {
+            let t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_value(&*t).unwrap_or(Value::Null)
+        };
+        (self.emit_review)(snap);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1448,6 +1693,8 @@ impl Executor {
             error: None,
             usage: None,
             tool_calls: None,
+            elapsed_ms: None,
+            resumable: None,
             orchestration: None,
         };
         let initial_json = serde_json::to_value(&initial_task).unwrap_or(Value::Null);
@@ -1485,53 +1732,7 @@ impl Executor {
                 )
                 .await;
             if let Err(err) = outcome {
-                let cancelled = running_bg.cancel.is_cancelled();
-                let next_state = if cancelled { "cancelled" } else { "failed" };
-                {
-                    let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
-                    t.state = next_state.to_string();
-                    t.error = Some(err.clone());
-                }
-                let maybe_rev_id = running_bg
-                    .review_id
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(rev_id) = maybe_rev_id {
-                    let method = if cancelled {
-                        "reviews.cancel"
-                    } else {
-                        "reviews.fail"
-                    };
-                    match exec
-                        .core
-                        .call(method, json!({ "reviewId": rev_id, "error": err }))
-                        .await
-                    {
-                        Ok(auth) => {
-                            let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(s) = auth.get("state").and_then(Value::as_str) {
-                                t.state = s.to_string();
-                            }
-                            if let Some(rid) = auth.get("reportId").and_then(Value::as_str) {
-                                t.report_id = Some(rid.to_string());
-                            }
-                        }
-                        Err(_) => {
-                            let mut t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
-                            t.error = Some(collate_error(
-                                "STORAGE_ERROR",
-                                "storage.saveFailedAfterFinish",
-                                &[],
-                            ));
-                        }
-                    }
-                }
-                let snap = {
-                    let t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
-                    serde_json::to_value(&*t).unwrap_or(Value::Null)
-                };
-                (exec.emit_review)(snap);
+                exec.finalize_failed_review(&running_bg, err).await;
             }
             exec.running
                 .lock()
@@ -1542,6 +1743,120 @@ impl Executor {
         });
 
         initial_json
+    }
+
+    /// 从进程内断点继续执行失败或已停止的审查任务：原样衔接未完成轮次，不丢弃先前上下文与工具结果。
+    pub async fn resume(self: &Arc<Self>, params: Value) -> Result<Value, AppError> {
+        if self.cancelling_all.load(Ordering::SeqCst) {
+            return Err(collate_error("CANCELLED", "executor.closingCancelled", &[]));
+        }
+        let task_id = params
+            .get("taskId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?
+            .to_string();
+
+        let already_running = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&task_id);
+        if already_running {
+            return Err(collate_error("STATE_CHANGED", "reviews.stateChanged", &[]));
+        }
+
+        let cp = self
+            .remove_checkpoint(&task_id)
+            .ok_or_else(|| collate_error("STATE_CHANGED", "reviews.resumeUnavailable", &[]))?;
+
+        let resumed_val = match self
+            .core
+            .call("reviews.resume", json!({ "reviewId": cp.task_id }))
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                // 非状态冲突类错误（如临时 IPC 错误）放回断点，避免误丢上下文。
+                if err.code != "STATE_CHANGED" && err.code != "NOT_FOUND" {
+                    self.save_checkpoint(cp);
+                }
+                return Err(err);
+            }
+        };
+        let resumed_version = resumed_val
+            .get("version")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+
+        let snapshot_ids = if cp.snapshots.is_empty() {
+            None
+        } else {
+            Some(cp.snapshots.iter().map(|s| s.id.clone()).collect())
+        };
+        let initial_task = TaskSnapshot {
+            task_id: cp.task_id.clone(),
+            workspace_id: cp.workspace_id.clone(),
+            state: "running".to_string(),
+            batch_id: cp.batch_id.clone(),
+            profile_id: Some(cp.profile_id.clone()),
+            model: Some(cp.model.clone()),
+            snapshot_ids,
+            report_id: None,
+            review_id: Some(cp.task_id.clone()),
+            preview: Some(String::new()),
+            progress: Some(desktop_t("executor.resumingReview")),
+            error: None,
+            usage: if cp.usage_total.is_empty() {
+                None
+            } else {
+                Some(cp.usage_total.clone())
+            },
+            tool_calls: if cp.total_calls > 0 {
+                Some(cp.total_calls)
+            } else {
+                None
+            },
+            elapsed_ms: Some(cp.elapsed_ms),
+            resumable: None,
+            orchestration: cp.orchestration_state.clone(),
+        };
+        let initial_json = serde_json::to_value(&initial_task).unwrap_or(Value::Null);
+
+        let running_entry = Arc::new(RunningReview {
+            task: Arc::new(Mutex::new(initial_task)),
+            cancel: CancellationToken::new(),
+            done_flag: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(Notify::new()),
+            review_id: Arc::new(Mutex::new(Some(cp.task_id.clone()))),
+        });
+
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cp.task_id.clone(), Arc::clone(&running_entry));
+        (self.emit_review)(initial_json.clone());
+
+        let exec = Arc::clone(self);
+        let running_bg = Arc::clone(&running_entry);
+        let task_id_bg = cp.task_id.clone();
+        tokio::spawn(async move {
+            let outcome = exec
+                .run_resumed_review(cp, resumed_version, Arc::clone(&running_bg))
+                .await;
+            if let Err(err) = outcome {
+                exec.finalize_failed_review(&running_bg, err).await;
+            }
+            exec.running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&task_id_bg);
+            running_bg.done_flag.store(true, Ordering::SeqCst);
+            running_bg.done_notify.notify_waiters();
+        });
+
+        Ok(initial_json)
     }
 
     pub fn start(self: &Arc<Self>, params: Value) -> Result<Value, AppError> {
@@ -2116,6 +2431,7 @@ impl Executor {
         let total_excluded_files: usize = codebase_manifest.iter().map(|m| m.excluded_count).sum();
         let effective_max_tool_calls = compute_effective_tool_budget(profile.config.max_tool_calls);
         let tools_enabled = effective_max_tool_calls != Some(0);
+        let subagent_enabled = tools_enabled && profile.config.effective_max_concurrency() > 0;
 
         let first_turn_json = if is_codebase {
             json!({
@@ -2138,12 +2454,12 @@ impl Executor {
             .to_string()
         };
 
-        let mut messages = vec![
+        let messages = vec![
             ChatMessage::system(review_system_prompt(
                 review_mode,
                 &requirement,
                 ai_locale,
-                tools_enabled,
+                subagent_enabled,
             )),
             ChatMessage::user(first_turn_json.clone()),
         ];
@@ -2175,7 +2491,9 @@ impl Executor {
         let mut lead_tools = Vec::new();
         if tools_enabled {
             lead_tools.extend(active_tools.clone());
-            lead_tools.push(build_subagent_tool(ai_locale));
+            if subagent_enabled {
+                lead_tools.push(build_subagent_tool(ai_locale));
+            }
         }
 
         let review_target = if is_codebase {
@@ -2204,9 +2522,248 @@ impl Executor {
             })
         };
 
-        let calls = Arc::new(AtomicUsize::new(0));
-        let usage_total = Arc::new(Mutex::new(Map::<String, Value>::new()));
-        let seen_tool_calls = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let limitations = coverage.limitations.clone();
+        self.run_review_loop(
+            ReviewLoopInput {
+                task_id,
+                workspace_id,
+                batch_id,
+                repositories,
+                snapshots,
+                profile,
+                key,
+                created_review_id,
+                expected_version: created_version,
+                run_id,
+                review_mode,
+                ai_locale,
+                custom_skill,
+                requirement,
+                first_turn_json,
+                coverage,
+                review_target,
+                repo_names,
+                repo_sources,
+                total_scope_files,
+                total_excluded_files,
+                active_tools,
+                lead_tools,
+                effective_max_tool_calls,
+                tools_enabled,
+                diff_cache: shared_diff_cache,
+                context_cache: HashMap::new(),
+                messages,
+                seen_tool_calls: HashSet::new(),
+                fetched_diffs: HashSet::new(),
+                read_files: HashMap::new(),
+                limitations,
+                usage_total: Map::new(),
+                total_calls: 0,
+                prior_elapsed_ms: 0,
+                segment_started_at: review_started_at,
+                orchestration: None,
+                pending_batch: None,
+                flags: ReviewLoopFlags::default(),
+            },
+            running,
+        )
+        .await
+    }
+
+    async fn run_resumed_review(
+        &self,
+        cp: ReviewCheckpoint,
+        resumed_version: u64,
+        running: Arc<RunningReview>,
+    ) -> Result<(), AppError> {
+        let segment_started_at = Instant::now();
+        let cancel = running.cancel.clone();
+
+        let profile = match self.load_profile(&cp.profile_id, Some(&cp.model)).await {
+            Ok(p) => p,
+            Err(err) => {
+                let elapsed_ms = cp.elapsed_ms;
+                self.save_checkpoint(cp);
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                t.elapsed_ms = Some(elapsed_ms);
+                t.resumable = Some(true);
+                return Err(err);
+            }
+        };
+        let key = match self.credentials.resolve_key(&profile.id, None).await {
+            Ok(k) => k,
+            Err(err) => {
+                let elapsed_ms = cp.elapsed_ms;
+                self.save_checkpoint(cp);
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                t.elapsed_ms = Some(elapsed_ms);
+                t.resumable = Some(true);
+                return Err(err);
+            }
+        };
+        if cancel.is_cancelled() {
+            let elapsed_ms = cp.elapsed_ms;
+            self.save_checkpoint(cp);
+            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+            t.elapsed_ms = Some(elapsed_ms);
+            t.resumable = Some(true);
+            return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+        }
+        let run_val = match self
+            .core
+            .call(
+                "runs.create",
+                json!({
+                    "kind": "review",
+                    "ownerId": cp.task_id,
+                    "profileId": profile.id,
+                    "profileSnapshot": profile,
+                    "inputHash": sha256_hex(&serde_json::to_string(&cp.messages).unwrap_or_default()),
+                }),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let elapsed_ms = cp.elapsed_ms;
+                self.save_checkpoint(cp);
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                t.elapsed_ms = Some(elapsed_ms);
+                t.resumable = Some(true);
+                return Err(err);
+            }
+        };
+        let Some(run_id) = run_val
+            .get("runId")
+            .and_then(Value::as_str)
+            .map(String::from)
+        else {
+            let elapsed_ms = cp.elapsed_ms;
+            self.save_checkpoint(cp);
+            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+            t.elapsed_ms = Some(elapsed_ms);
+            t.resumable = Some(true);
+            return Err(collate_error(
+                "INTERNAL_ERROR",
+                "generic.operationFailed",
+                &[],
+            ));
+        };
+
+        let task_id = cp.task_id.clone();
+        // 恢复时结合最新服务商/模型并发配置刷新工具集；若历史消息里已出现过 spawn_subagent，
+        // 保留工具定义以兼容严格校验历史 tool_calls 的接口，并由协调器按当前并发=0 软拒派发。
+        let mut lead_tools = Vec::new();
+        if cp.tools_enabled {
+            lead_tools.extend(cp.active_tools.clone());
+            let had_prior_subagent_call = cp.messages.iter().any(|m| {
+                m.tool_calls
+                    .as_ref()
+                    .is_some_and(|tcs| tcs.iter().any(|tc| tc.function.name == "spawn_subagent"))
+            });
+            if profile.config.effective_max_concurrency() > 0 || had_prior_subagent_call {
+                lead_tools.push(build_subagent_tool(cp.ai_locale));
+            }
+        }
+        self.run_review_loop(
+            ReviewLoopInput {
+                task_id: task_id.clone(),
+                workspace_id: cp.workspace_id,
+                batch_id: cp.batch_id,
+                repositories: cp.repositories,
+                snapshots: cp.snapshots,
+                profile,
+                key,
+                created_review_id: task_id,
+                expected_version: resumed_version,
+                run_id,
+                review_mode: cp.review_mode,
+                ai_locale: cp.ai_locale,
+                custom_skill: cp.custom_skill,
+                requirement: cp.requirement,
+                first_turn_json: cp.first_turn_json,
+                coverage: cp.coverage,
+                review_target: cp.review_target,
+                repo_names: cp.repo_names,
+                repo_sources: cp.repo_sources,
+                total_scope_files: cp.total_scope_files,
+                total_excluded_files: cp.total_excluded_files,
+                active_tools: cp.active_tools,
+                lead_tools,
+                effective_max_tool_calls: cp.effective_max_tool_calls,
+                tools_enabled: cp.tools_enabled,
+                diff_cache: cp.diff_cache,
+                context_cache: cp.context_cache,
+                messages: cp.messages,
+                seen_tool_calls: cp.seen_tool_calls,
+                fetched_diffs: cp.fetched_diffs,
+                read_files: cp.read_files,
+                limitations: cp.limitations,
+                usage_total: cp.usage_total,
+                total_calls: cp.total_calls,
+                prior_elapsed_ms: cp.elapsed_ms,
+                segment_started_at,
+                orchestration: cp.orchestration,
+                pending_batch: cp.pending_batch,
+                flags: cp.flags,
+            },
+            running,
+        )
+        .await
+    }
+
+    async fn run_review_loop(
+        &self,
+        input: ReviewLoopInput,
+        running: Arc<RunningReview>,
+    ) -> Result<(), AppError> {
+        let cancel = running.cancel.clone();
+        let ReviewLoopInput {
+            task_id,
+            workspace_id,
+            batch_id,
+            repositories,
+            snapshots,
+            profile,
+            key,
+            created_review_id,
+            expected_version,
+            run_id,
+            review_mode,
+            ai_locale,
+            custom_skill,
+            requirement,
+            first_turn_json,
+            coverage,
+            review_target,
+            repo_names,
+            repo_sources,
+            total_scope_files,
+            total_excluded_files,
+            active_tools,
+            lead_tools,
+            effective_max_tool_calls,
+            tools_enabled,
+            diff_cache,
+            context_cache,
+            mut messages,
+            seen_tool_calls: initial_seen_tool_calls,
+            fetched_diffs: initial_fetched_diffs,
+            read_files: initial_read_files,
+            limitations: initial_limitations,
+            usage_total: initial_usage_total,
+            total_calls: initial_total_calls,
+            prior_elapsed_ms,
+            segment_started_at,
+            orchestration: initial_orchestration,
+            pending_batch: initial_pending_batch,
+            mut flags,
+        } = input;
+
+        let is_codebase = review_mode == ReviewMode::Codebase;
+        let calls = Arc::new(AtomicUsize::new(initial_total_calls));
+        let usage_total = Arc::new(Mutex::new(initial_usage_total));
+        let seen_tool_calls = Arc::new(Mutex::new(initial_seen_tool_calls));
 
         let runtime = Arc::new(ReviewRuntime {
             core: self.core.clone(),
@@ -2215,14 +2772,14 @@ impl Executor {
             review_id: created_review_id.clone(),
             review_mode,
             ai_locale,
-            repo_names,
-            repo_sources,
+            repo_names: repo_names.clone(),
+            repo_sources: repo_sources.clone(),
             calls: Arc::clone(&calls),
-            fetched_diffs: Mutex::new(HashSet::new()),
-            read_files: Mutex::new(HashMap::new()),
-            limitations: Mutex::new(coverage.limitations.clone()),
-            diff_cache: shared_diff_cache,
-            context_cache: Mutex::new(HashMap::new()),
+            fetched_diffs: Mutex::new(initial_fetched_diffs),
+            read_files: Mutex::new(initial_read_files),
+            limitations: Mutex::new(initial_limitations),
+            diff_cache: Arc::clone(&diff_cache),
+            context_cache: Mutex::new(context_cache),
         });
 
         let rt_for_coord = Arc::clone(&runtime);
@@ -2277,14 +2834,25 @@ impl Executor {
             (emit_for_prog)(snap);
         });
 
-        let coordinator = Arc::new(SubagentCoordinator::new(SubagentCoordinatorOptions {
+        let effective_max_concurrency = profile.config.effective_max_concurrency() as usize;
+        let request_gate = self.concurrency_pool.gate(
+            &profile.id,
+            &profile.config.model,
+            profile.config.provider_max_concurrency() as usize,
+            profile
+                .config
+                .model_max_concurrency_override()
+                .map(|v| v as usize),
+        );
+
+        let coord_opts = SubagentCoordinatorOptions {
             mode: review_mode,
             profile_config: profile.config.clone(),
             api_key: key.clone(),
             ai_locale,
             requirement: requirement.clone(),
-            first_turn_json,
-            readonly_tools: active_tools,
+            first_turn_json: first_turn_json.clone(),
+            readonly_tools: active_tools.clone(),
             effective_lead_budget: effective_max_tool_calls,
             cancel: cancel.clone(),
             execute_tool_call: exec_tool_fn,
@@ -2292,60 +2860,206 @@ impl Executor {
             on_tool_call_count: on_tool_count,
             on_progress,
             max_soft_rounds: None,
-        }));
+            max_concurrent_subagents: effective_max_concurrency,
+            request_gate: Some(request_gate.clone()),
+        };
+        let coordinator = Arc::new(match initial_orchestration {
+            Some(cp) => SubagentCoordinator::from_checkpoint(coord_opts, cp, prior_elapsed_ms),
+            None => SubagentCoordinator::new(coord_opts),
+        });
+
+        // 始终维护上一轮完整边界，确保失败或中途停止时断点里的 messages 与工具去重集严格一致。
+        let mut boundary_messages_len = messages.len();
+        let mut boundary_flags = flags.clone();
+        let mut boundary_seen = seen_tool_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut boundary_fetched = runtime
+            .fetched_diffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut boundary_read = runtime
+            .read_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut boundary_limitations = runtime
+            .limitations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut boundary_orch = coordinator.export_checkpoint();
+        let mut interrupted_pending_batch: Option<PendingTurnBatch> = None;
+        let mut report_saved = false;
 
         let loop_result: Result<(), AppError> = async {
-            let mut rounds: usize = 0;
-            let mut lead_calls: usize = 0;
-            let mut consecutive_invalid_rounds: usize = 0;
-            let mut consecutive_duplicate_rounds: usize = 0;
-            let mut budget_notice_rounds: usize = 0;
-            let mut wrap_up_prompted = false;
-            let mut leaked_markup_retried = false;
-            let mut loop_guard_triggered = false;
-            let mut soft_round_limit_reached = false;
-            let mut context_soft_limit_reached = false;
             let mut last_emit_ms: u64 = 0;
 
+            // 若上次在子代理批次中途因 429 熔断或手动停止而中断，先原地续跑未完成子代理并补齐该轮工具结果，
+            // 无需重复调用主代理或重跑已完成子代理。
+            if let Some(mut pb) = initial_pending_batch {
+                if cancel.is_cancelled() {
+                    interrupted_pending_batch = Some(pb);
+                    return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                }
+                match coordinator.resume_batch(pb.subagent_batch).await {
+                    Ok(sub_outcomes) => {
+                        for (j, outcome) in sub_outcomes.into_iter().enumerate() {
+                            pb.round_tool_bytes =
+                                pb.round_tool_bytes.saturating_add(outcome.content.len());
+                            pb.round_outcomes[pb.spawn_indices[j]] = outcome.content;
+                            if outcome.valid {
+                                pb.round_valid_calls += 1;
+                            } else {
+                                pb.round_invalid_calls += 1;
+                                if let Some(err) = outcome.protocol_error {
+                                    pb.last_protocol_error = Some(err);
+                                }
+                            }
+                        }
+                        for (i, tc) in pb.tool_calls.into_iter().enumerate() {
+                            messages.push(ChatMessage::tool(
+                                tc.id,
+                                std::mem::take(&mut pb.round_outcomes[i]),
+                            ));
+                        }
+                        boundary_messages_len = messages.len();
+                        boundary_flags = flags.clone();
+                        boundary_seen = seen_tool_calls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        boundary_fetched = runtime
+                            .fetched_diffs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        boundary_read = runtime
+                            .read_files
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        boundary_limitations = runtime
+                            .limitations
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        boundary_orch = coordinator.export_checkpoint();
+                        if pb.round_duplicate_calls > 0
+                            && pb.round_duplicate_calls == pb.round_valid_calls
+                            && pb.round_invalid_calls == 0
+                        {
+                            flags.consecutive_duplicate_rounds += 1;
+                            if flags.consecutive_duplicate_rounds >= 3 {
+                                flags.loop_guard_triggered = true;
+                            }
+                        } else {
+                            flags.consecutive_duplicate_rounds = 0;
+                        }
+                        if pb.round_budget_blocked_calls > 0
+                            && pb.round_valid_calls == 0
+                            && pb.round_invalid_calls == 0
+                        {
+                            flags.budget_notice_rounds += 1;
+                            if flags.budget_notice_rounds >= 2 {
+                                return Err(collate_error(
+                                    "CONTENT_LIMIT",
+                                    "executor.toolBudgetReached",
+                                    &[],
+                                ));
+                            }
+                        } else {
+                            flags.budget_notice_rounds = 0;
+                        }
+                        if pb.round_valid_calls > 0 {
+                            flags.consecutive_invalid_rounds = 0;
+                        } else if pb.round_invalid_calls > 0 {
+                            flags.consecutive_invalid_rounds += 1;
+                            if flags.consecutive_invalid_rounds >= MAX_CONSECUTIVE_INVALID_TOOL_ROUNDS
+                                && let Some(err) = pb.last_protocol_error
+                            {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Err(abort) => {
+                        pb.subagent_batch = abort.pending;
+                        interrupted_pending_batch = Some(pb);
+                        return Err(abort.error);
+                    }
+                }
+            }
+
             loop {
+                boundary_messages_len = messages.len();
+                boundary_flags = flags.clone();
+                boundary_seen = seen_tool_calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                boundary_fetched = runtime
+                    .fetched_diffs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                boundary_read = runtime
+                    .read_files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                boundary_limitations = runtime
+                    .limitations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                boundary_orch = coordinator.export_checkpoint();
+
                 if cancel.is_cancelled() {
                     return Err(collate_error("CANCELLED", "core.cancelled", &[]));
                 }
-                rounds += 1;
-                if tools_enabled && rounds >= MAX_LEAD_SOFT_ROUNDS {
-                    soft_round_limit_reached = true;
+                flags.rounds += 1;
+                if tools_enabled && flags.rounds >= MAX_LEAD_SOFT_ROUNDS {
+                    flags.soft_round_limit_reached = true;
                 }
                 {
                     let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
                     t.preview = Some(String::new());
                 }
                 let budget_allows = match effective_max_tool_calls {
-                    Some(limit) => limit > 0 && lead_calls < limit,
+                    Some(limit) => limit > 0 && flags.lead_calls < limit,
                     None => true,
                 };
-                // 上下文接近输入预算时提前收尾：再取证只会让整轮请求被硬上限拒绝。
+                // 上下文接近模型窗口或本地输入预算时提前收尾：结合首轮字节估算与上轮真实 prompt_tokens。
+                let hit_byte_soft = estimate_request_bytes(&messages, &lead_tools, &profile.config)
+                    >= context_soft_limit_bytes(&profile.config);
+                let hit_token_soft = context_soft_limit_tokens(&profile.config)
+                    .zip(flags.last_prompt_tokens)
+                    .is_some_and(|(limit, actual)| actual >= limit);
                 if tools_enabled
-                    && !context_soft_limit_reached
-                    && estimate_request_bytes(&messages, &lead_tools, &profile.config)
-                        >= context_soft_limit_bytes(&profile.config)
+                    && !flags.context_soft_limit_reached
+                    && (hit_byte_soft || hit_token_soft)
                 {
-                    context_soft_limit_reached = true;
+                    flags.context_soft_limit_reached = true;
                 }
                 let allow_tools = tools_enabled
                     && budget_allows
-                    && !leaked_markup_retried
-                    && !loop_guard_triggered
-                    && !soft_round_limit_reached
-                    && !context_soft_limit_reached;
+                    && !flags.leaked_markup_retried
+                    && !flags.loop_guard_triggered
+                    && !flags.soft_round_limit_reached
+                    && !flags.context_soft_limit_reached;
 
                 if tools_enabled
-                    && (loop_guard_triggered || soft_round_limit_reached || context_soft_limit_reached)
-                    && !wrap_up_prompted
+                    && (flags.loop_guard_triggered
+                        || flags.soft_round_limit_reached
+                        || flags.context_soft_limit_reached)
+                    && !flags.wrap_up_prompted
                 {
-                    wrap_up_prompted = true;
-                    let wrap_key = if loop_guard_triggered {
+                    flags.wrap_up_prompted = true;
+                    let wrap_key = if flags.loop_guard_triggered {
                         "reportAudit.loopGuardWrapUpPrompt"
-                    } else if soft_round_limit_reached {
+                    } else if flags.soft_round_limit_reached {
                         "reportAudit.roundLimitWrapUpPrompt"
                     } else {
                         "reportAudit.contextBudgetWrapUpPrompt"
@@ -2360,6 +3074,72 @@ impl Executor {
                 } else {
                     &[]
                 };
+                let pre_call_progress = {
+                    let t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                    t.progress.clone()
+                };
+                let retried_429 = Arc::new(AtomicBool::new(false));
+                let retried_429_cb = Arc::clone(&retried_429);
+                let retry_task = Arc::clone(&running.task);
+                let retry_emit = Arc::clone(&self.emit_review);
+                let on_retry = RetryNoticeCallback::new(move |notice| {
+                    if notice.status != 429 {
+                        return;
+                    }
+                    retried_429_cb.store(true, Ordering::SeqCst);
+                    let attempt_s = notice.attempt.to_string();
+                    let max_s = notice.max_retries.to_string();
+                    let msg = if notice.delay_ms >= 1000 {
+                        let secs_s = notice.delay_ms.div_ceil(1000).to_string();
+                        desktop_t_params(
+                            "executor.rateLimitRetrying",
+                            &[
+                                ("seconds", &secs_s),
+                                ("attempt", &attempt_s),
+                                ("max", &max_s),
+                            ],
+                        )
+                    } else {
+                        desktop_t_params(
+                            "executor.rateLimitRetryingSoon",
+                            &[("attempt", &attempt_s), ("max", &max_s)],
+                        )
+                    };
+                    let snap = {
+                        let mut t = retry_task.lock().unwrap_or_else(|e| e.into_inner());
+                        t.progress = Some(msg);
+                        serde_json::to_value(&*t).unwrap_or(Value::Null)
+                    };
+                    (retry_emit)(snap);
+                });
+                let wait_task = Arc::clone(&running.task);
+                let wait_emit = Arc::clone(&self.emit_review);
+                let wait_pre_progress = pre_call_progress.clone();
+                let on_wait = WaitNoticeCallback::new(move |notice| {
+                    let next_progress = match notice {
+                        WaitNotice::ConcurrencySlot => {
+                            Some(desktop_t("executor.waitingConcurrencySlot"))
+                        }
+                        WaitNotice::RateLimitCooldown { remaining_ms } => {
+                            if remaining_ms >= 1000 {
+                                let secs_s = remaining_ms.div_ceil(1000).to_string();
+                                Some(desktop_t_params(
+                                    "executor.waitingRateLimitCooldown",
+                                    &[("seconds", &secs_s)],
+                                ))
+                            } else {
+                                Some(desktop_t("executor.waitingRateLimitCooldownSoon"))
+                            }
+                        }
+                        WaitNotice::Resumed => wait_pre_progress.clone(),
+                    };
+                    let snap = {
+                        let mut t = wait_task.lock().unwrap_or_else(|e| e.into_inner());
+                        t.progress = next_progress;
+                        serde_json::to_value(&*t).unwrap_or(Value::Null)
+                    };
+                    (wait_emit)(snap);
+                });
                 let result = complete(
                     &profile.config,
                     &key,
@@ -2367,10 +3147,14 @@ impl Executor {
                     round_tools,
                     &cancel,
                     |text| {
+                        let restored = retried_429.swap(false, Ordering::SeqCst);
                         let now = now_ms();
-                        let should_emit = now.saturating_sub(last_emit_ms) > 80;
+                        let should_emit = restored || now.saturating_sub(last_emit_ms) > 80;
                         let snap = {
                             let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                            if restored {
+                                t.progress = pre_call_progress.clone();
+                            }
                             t.preview.get_or_insert_with(String::new).push_str(text);
                             if should_emit {
                                 Some(serde_json::to_value(&*t).unwrap_or(Value::Null))
@@ -2383,10 +3167,27 @@ impl Executor {
                             (self.emit_review)(s);
                         }
                     },
-                    CompleteOptions::default(),
+                    CompleteOptions {
+                        on_retry: Some(on_retry),
+                        request_gate: Some(request_gate.clone()),
+                        request_priority: RequestPriority::Lead,
+                        on_wait: Some(on_wait),
+                        ..CompleteOptions::default()
+                    },
                 )
                 .await?;
+                if retried_429.swap(false, Ordering::SeqCst) {
+                    let snap = {
+                        let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                        t.progress = pre_call_progress;
+                        serde_json::to_value(&*t).unwrap_or(Value::Null)
+                    };
+                    (self.emit_review)(snap);
+                }
 
+                if let Some(pt) = extract_prompt_tokens(&result.usage) {
+                    flags.last_prompt_tokens = Some(pt);
+                }
                 let next_usage = {
                     let mut u = usage_total.lock().unwrap_or_else(|e| e.into_inner());
                     *u = add_usage(&u, &result.usage);
@@ -2417,8 +3218,8 @@ impl Executor {
                         ));
                     }
                     if contains_leaked_tool_markup(markdown) {
-                        if !leaked_markup_retried {
-                            leaked_markup_retried = true;
+                        if !flags.leaked_markup_retried {
+                            flags.leaked_markup_retried = true;
                             messages.push(ChatMessage::user(ai_t(
                                 "desktop",
                                 "reportAudit.leakedMarkupRetryPrompt",
@@ -2451,14 +3252,14 @@ impl Executor {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     final_limitations.extend(coordinator.get_limitations());
-                    if loop_guard_triggered {
+                    if flags.loop_guard_triggered {
                         final_limitations.push(ai_t(
                             "desktop",
                             "reportAudit.limitationLoopGuardTriggered",
                             &[],
                             ai_locale,
                         ));
-                    } else if soft_round_limit_reached {
+                    } else if flags.soft_round_limit_reached {
                         let rounds_s = MAX_LEAD_SOFT_ROUNDS.to_string();
                         final_limitations.push(ai_t(
                             "desktop",
@@ -2466,7 +3267,7 @@ impl Executor {
                             &[("rounds", &rounds_s)],
                             ai_locale,
                         ));
-                    } else if context_soft_limit_reached {
+                    } else if flags.context_soft_limit_reached {
                         final_limitations.push(ai_t(
                             "desktop",
                             "reportAudit.limitationContextBudgetReached",
@@ -2574,7 +3375,9 @@ impl Executor {
                     }
                     metadata.insert("usage".to_string(), Value::Object(next_usage.clone()));
                     metadata.insert("toolCalls".to_string(), json!(total_calls_now));
-                    let duration_ms = (review_started_at.elapsed().as_millis() as u64).max(1);
+                    let duration_ms = prior_elapsed_ms
+                        .saturating_add(segment_started_at.elapsed().as_millis() as u64)
+                        .max(1);
                     metadata.insert("durationMs".to_string(), json!(duration_ms));
                     metadata.insert("fetchedDiffCount".to_string(), json!(fetched_count));
                     if is_codebase {
@@ -2603,13 +3406,15 @@ impl Executor {
                             "reviews.finish",
                             json!({
                                 "reviewId": created_review_id,
-                                "expectedVersion": created_version,
+                                "expectedVersion": expected_version,
                                 "rawMarkdown": final_markdown,
                                 "coverage": final_cov,
                                 "metadata": Value::Object(metadata),
                             }),
                         )
                         .await?;
+                    report_saved = true;
+                    self.remove_checkpoint(&task_id);
                     {
                         let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(s) = finished.get("state").and_then(Value::as_str) {
@@ -2619,6 +3424,8 @@ impl Executor {
                             .get("reportId")
                             .and_then(Value::as_str)
                             .map(String::from);
+                        t.elapsed_ms = Some(duration_ms);
+                        t.resumable = None;
                         t.progress = Some(desktop_t("executor.archived"));
                     }
                     let input_versions = if is_codebase {
@@ -2626,7 +3433,8 @@ impl Executor {
                     } else {
                         json!({ "snapshotIds": snapshots.iter().map(|s| &s.id).collect::<Vec<_>>() })
                     };
-                    self.core
+                    let _ = self
+                        .core
                         .call(
                             "runs.finish",
                             json!({
@@ -2637,7 +3445,7 @@ impl Executor {
                                 "output": final_markdown,
                             }),
                         )
-                        .await?;
+                        .await;
                     self.emit_task_snapshot(&running);
                     return Ok(());
                 }
@@ -2646,8 +3454,9 @@ impl Executor {
                 let mut round_invalid_calls: usize = 0;
                 let mut round_duplicate_calls: usize = 0;
                 let mut round_budget_blocked_calls: usize = 0;
-                // 单轮取证增量上限：避免一次并行读取把 80% 软水位直接顶过硬上限。
-                let round_tool_budget = (profile.config.max_input_bytes / 5).max(8 * 1024);
+                // 单轮取证增量上限：按模型有效软水位等比缩放，避免一次并行读取把小上下文模型顶穿。
+                let round_tool_budget =
+                    (context_soft_limit_bytes(&profile.config) / 4).max(8 * 1024);
                 let mut round_tool_bytes: usize = 0;
                 let mut last_protocol_error: Option<AppError> = None;
                 let mut round_outcomes: Vec<String> = vec![String::new(); tool_calls.len()];
@@ -2658,30 +3467,31 @@ impl Executor {
                     if cancel.is_cancelled() {
                         return Err(collate_error("CANCELLED", "core.cancelled", &[]));
                     }
-                    let exceeded = effective_max_tool_calls.is_some_and(|lim| lead_calls >= lim);
+                    let exceeded =
+                        effective_max_tool_calls.is_some_and(|lim| flags.lead_calls >= lim);
                     let round_budget_reached = round_tool_bytes >= round_tool_budget;
                     if tool_calls_blocked(
-                        leaked_markup_retried,
-                        loop_guard_triggered,
-                        soft_round_limit_reached,
-                        context_soft_limit_reached,
+                        flags.leaked_markup_retried,
+                        flags.loop_guard_triggered,
+                        flags.soft_round_limit_reached,
+                        flags.context_soft_limit_reached,
                         exceeded,
                     ) || round_budget_reached
                     {
                         round_budget_blocked_calls += 1;
                         let blocked_key = if round_budget_reached
-                            && !(leaked_markup_retried
-                                || loop_guard_triggered
-                                || soft_round_limit_reached
-                                || context_soft_limit_reached
+                            && !(flags.leaked_markup_retried
+                                || flags.loop_guard_triggered
+                                || flags.soft_round_limit_reached
+                                || flags.context_soft_limit_reached
                                 || exceeded)
                         {
                             "reportAudit.roundContextNotice"
                         } else {
                             blocked_tool_notice_key(
-                                loop_guard_triggered,
-                                soft_round_limit_reached,
-                                context_soft_limit_reached,
+                                flags.loop_guard_triggered,
+                                flags.soft_round_limit_reached,
+                                flags.context_soft_limit_reached,
                             )
                         };
                         round_outcomes[i] = json!({
@@ -2690,7 +3500,7 @@ impl Executor {
                         .to_string();
                         continue;
                     }
-                    lead_calls += 1;
+                    flags.lead_calls += 1;
                     let total_now = calls.fetch_add(1, Ordering::SeqCst) + 1;
                     {
                         let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
@@ -2737,18 +3547,36 @@ impl Executor {
                 }
 
                 if !spawn_calls.is_empty() {
-                    let sub_outcomes = coordinator.spawn_batch(&spawn_calls).await?;
-                    for (j, outcome) in sub_outcomes.into_iter().enumerate() {
-                        round_tool_bytes =
-                            round_tool_bytes.saturating_add(outcome.content.len());
-                        round_outcomes[spawn_indices[j]] = outcome.content;
-                        if outcome.valid {
-                            round_valid_calls += 1;
-                        } else {
-                            round_invalid_calls += 1;
-                            if let Some(err) = outcome.protocol_error {
-                                last_protocol_error = Some(err);
+                    match coordinator.spawn_batch(&spawn_calls).await {
+                        Ok(sub_outcomes) => {
+                            for (j, outcome) in sub_outcomes.into_iter().enumerate() {
+                                round_tool_bytes =
+                                    round_tool_bytes.saturating_add(outcome.content.len());
+                                round_outcomes[spawn_indices[j]] = outcome.content;
+                                if outcome.valid {
+                                    round_valid_calls += 1;
+                                } else {
+                                    round_invalid_calls += 1;
+                                    if let Some(err) = outcome.protocol_error {
+                                        last_protocol_error = Some(err);
+                                    }
+                                }
                             }
+                        }
+                        Err(abort) => {
+                            interrupted_pending_batch = Some(PendingTurnBatch {
+                                tool_calls,
+                                round_outcomes,
+                                spawn_indices,
+                                round_valid_calls,
+                                round_invalid_calls,
+                                round_duplicate_calls,
+                                round_budget_blocked_calls,
+                                round_tool_bytes,
+                                last_protocol_error,
+                                subagent_batch: abort.pending,
+                            });
+                            return Err(abort.error);
                         }
                     }
                 }
@@ -2761,19 +3589,19 @@ impl Executor {
                     && round_duplicate_calls == round_valid_calls
                     && round_invalid_calls == 0
                 {
-                    consecutive_duplicate_rounds += 1;
-                    if consecutive_duplicate_rounds >= 3 {
-                        loop_guard_triggered = true;
+                    flags.consecutive_duplicate_rounds += 1;
+                    if flags.consecutive_duplicate_rounds >= 3 {
+                        flags.loop_guard_triggered = true;
                     }
                 } else {
-                    consecutive_duplicate_rounds = 0;
+                    flags.consecutive_duplicate_rounds = 0;
                 }
                 if round_budget_blocked_calls > 0
                     && round_valid_calls == 0
                     && round_invalid_calls == 0
                 {
-                    budget_notice_rounds += 1;
-                    if budget_notice_rounds >= 2 {
+                    flags.budget_notice_rounds += 1;
+                    if flags.budget_notice_rounds >= 2 {
                         return Err(collate_error(
                             "CONTENT_LIMIT",
                             "executor.toolBudgetReached",
@@ -2781,13 +3609,13 @@ impl Executor {
                         ));
                     }
                 } else {
-                    budget_notice_rounds = 0;
+                    flags.budget_notice_rounds = 0;
                 }
                 if round_valid_calls > 0 {
-                    consecutive_invalid_rounds = 0;
+                    flags.consecutive_invalid_rounds = 0;
                 } else if round_invalid_calls > 0 {
-                    consecutive_invalid_rounds += 1;
-                    if consecutive_invalid_rounds >= MAX_CONSECUTIVE_INVALID_TOOL_ROUNDS
+                    flags.consecutive_invalid_rounds += 1;
+                    if flags.consecutive_invalid_rounds >= MAX_CONSECUTIVE_INVALID_TOOL_ROUNDS
                         && let Some(err) = last_protocol_error
                     {
                         return Err(err);
@@ -2798,10 +3626,118 @@ impl Executor {
         .await;
 
         if let Err(err) = loop_result {
+            let total_elapsed_ms = prior_elapsed_ms
+                .saturating_add(segment_started_at.elapsed().as_millis() as u64)
+                .max(1);
             let final_usage = usage_total
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            let final_calls = calls.load(Ordering::SeqCst);
+
+            if !report_saved {
+                let context_cache_clone = runtime
+                    .context_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let (
+                    saved_seen,
+                    saved_fetched,
+                    saved_read,
+                    saved_limitations,
+                    saved_orch,
+                    saved_flags,
+                ) = if interrupted_pending_batch.is_some() {
+                    // 子代理批次中途熔断/停止：保留本轮主代理 assistant(tool_calls) 消息与已完成子代理状态，
+                    // 下次「继续」直接从 pending_batch 原地续跑。
+                    (
+                        seen_tool_calls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                        runtime
+                            .fetched_diffs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                        runtime
+                            .read_files
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                        runtime
+                            .limitations
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                        coordinator.export_checkpoint(),
+                        flags,
+                    )
+                } else {
+                    messages.truncate(boundary_messages_len);
+                    (
+                        boundary_seen,
+                        boundary_fetched,
+                        boundary_read,
+                        boundary_limitations,
+                        boundary_orch,
+                        boundary_flags,
+                    )
+                };
+                let orch_state = saved_orch.to_state(total_elapsed_ms);
+                self.save_checkpoint(ReviewCheckpoint {
+                    saved_at: Instant::now(),
+                    task_id: task_id.clone(),
+                    workspace_id,
+                    batch_id,
+                    profile_id: profile.id.clone(),
+                    model: profile.config.model.clone(),
+                    repositories: repositories.clone(),
+                    snapshots: snapshots.clone(),
+                    review_mode,
+                    ai_locale,
+                    custom_skill,
+                    requirement,
+                    first_turn_json,
+                    coverage,
+                    review_target,
+                    repo_names,
+                    repo_sources,
+                    total_scope_files,
+                    total_excluded_files,
+                    active_tools,
+                    effective_max_tool_calls,
+                    tools_enabled,
+                    diff_cache,
+                    context_cache: context_cache_clone,
+                    messages,
+                    seen_tool_calls: saved_seen,
+                    fetched_diffs: saved_fetched,
+                    read_files: saved_read,
+                    limitations: saved_limitations,
+                    usage_total: final_usage.clone(),
+                    total_calls: final_calls,
+                    elapsed_ms: total_elapsed_ms,
+                    orchestration: Some(saved_orch),
+                    orchestration_state: orch_state.clone(),
+                    pending_batch: interrupted_pending_batch,
+                    flags: saved_flags,
+                });
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                t.elapsed_ms = Some(total_elapsed_ms);
+                t.resumable = Some(true);
+                if !final_usage.is_empty() {
+                    t.usage = Some(final_usage.clone());
+                }
+                if final_calls > 0 {
+                    t.tool_calls = Some(final_calls);
+                }
+                if let Some(orch) = orch_state {
+                    t.orchestration = Some(orch);
+                }
+            }
+
             let input_versions = if is_codebase {
                 json!({ "targets": repositories })
             } else {
@@ -4960,5 +5896,551 @@ mod tests {
         assert_eq!(rep_retry["batchReports"].as_array().unwrap().len(), 2);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_continues_after_mid_review_429_preserving_messages_and_batch() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let saved_prof = creds
+            .save(json!({
+                "name": "Resume429",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "model-ok",
+                    "models": ["model-ok", "model-429"],
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_prof["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let re_c = Arc::clone(&review_events);
+        let executor = Arc::new(Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(move |ev| {
+                re_c.lock().unwrap().push(ev);
+            }),
+            Arc::new(|_| {}),
+        ));
+
+        let allow_turn2 = Arc::new(AtomicBool::new(false));
+        let allow_c = Arc::clone(&allow_turn2);
+        let resumed_messages = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rm_c = Arc::clone(&resumed_messages);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let allow_inner = Arc::clone(&allow_c);
+                let rm_inner = Arc::clone(&rm_c);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body_idx = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let req_json: Value = serde_json::from_str(&req[body_idx..]).unwrap();
+                    let model = req_json["model"].as_str().unwrap_or("unknown").to_string();
+                    let msgs = req_json["messages"].as_array().cloned().unwrap_or_default();
+                    let has_tool_result = msgs.iter().any(|m| m["role"] == "tool");
+
+                    let resp = if model == "model-ok" {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "# OK Report\n\nLooks good." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 30 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    } else if !has_tool_result {
+                        // Turn 1: model-429 读取冻结快照中的第一份 Diff
+                        let first_user = msgs[1]["content"].as_str().unwrap();
+                        let parsed: Value = serde_json::from_str(first_user).unwrap();
+                        let snap_id = parsed["snapshots"][0]["snapshotId"].as_str().unwrap();
+                        let path_key = parsed["snapshots"][0]["files"][0]["pathKey"]
+                            .as_str()
+                            .unwrap();
+                        let args =
+                            json!({ "snapshotId": snap_id, "pathKey": path_key }).to_string();
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_diff_1",
+                                        "type": "function",
+                                        "function": { "name": "read_diff", "arguments": args }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "total_tokens": 50 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    } else if !allow_inner.load(Ordering::SeqCst) {
+                        // Turn 2：模拟触发限流（Retry-After: 0 让 3 次快速失败）
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"error\":{\"message\":\"rate429\"}}"
+                            .to_string()
+                    } else {
+                        *rm_inner.lock().unwrap() = msgs;
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "# Resumed Report from model-429\n\nRecovered cleanly." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 70 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let started = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "targets": [
+                    { "profileId": profile_id, "model": "model-ok" },
+                    { "profileId": profile_id, "model": "model-429" }
+                ]
+            }))
+            .unwrap();
+        let arr = started.as_array().unwrap();
+        let batch_id = arr[0]["batchId"].as_str().unwrap().to_string();
+        let ok_tid = arr[0]["taskId"].as_str().unwrap().to_string();
+        let tid_429 = arr[1]["taskId"].as_str().unwrap().to_string();
+
+        for _ in 0..300 {
+            let (ok_done, rate_failed) = {
+                let evs = review_events.lock().unwrap();
+                (
+                    evs.iter()
+                        .any(|e| e["taskId"] == ok_tid && e["state"] == "completed"),
+                    evs.iter()
+                        .any(|e| e["taskId"] == tid_429 && e["state"] == "failed"),
+                )
+            };
+            if ok_done && rate_failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let failed_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == tid_429 && e["state"] == "failed")
+            .cloned()
+            .expect("model-429 should fail on turn 2");
+        assert_eq!(failed_ev["error"]["code"], json!("RATE_LIMITED"));
+        assert_eq!(failed_ev["resumable"], json!(true));
+        assert_eq!(failed_ev["toolCalls"], json!(1));
+        assert!(failed_ev["elapsedMs"].as_u64().unwrap_or(0) >= 1);
+
+        // 轮询 reviews.tasks 也应保留内存断点标记与累计用量
+        let listed = executor.tasks(&ws_id).await.unwrap();
+        let listed_429 = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["taskId"] == tid_429)
+            .expect("failed task should appear in tasks list");
+        assert_eq!(listed_429["resumable"], json!(true));
+        assert_eq!(listed_429["model"], json!("model-429"));
+
+        // 解除 429 并点击「继续」：原样重放 Turn 2，不丢弃 Turn 1 工具结果
+        allow_turn2.store(true, Ordering::SeqCst);
+        let resumed = executor.resume(json!({ "taskId": tid_429 })).await.unwrap();
+        assert_eq!(resumed["taskId"], json!(tid_429));
+        assert_eq!(resumed["state"], json!("running"));
+        assert_eq!(resumed["batchId"], json!(batch_id));
+
+        for _ in 0..300 {
+            let done = review_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["taskId"] == tid_429 && e["state"] == "completed");
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let done_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == tid_429 && e["state"] == "completed")
+            .cloned()
+            .expect("resumed model-429 should complete");
+        let rep_id = done_ev["reportId"].as_str().unwrap();
+        let rep = core
+            .call("reports.get", json!({ "reportId": rep_id }))
+            .await
+            .unwrap();
+
+        // 校验续跑发出的 messages 停在完整 tool 结果边界，未额外伪造 user 消息
+        let sent_msgs = resumed_messages.lock().unwrap().clone();
+        assert_eq!(sent_msgs.len(), 4);
+        assert_eq!(sent_msgs[0]["role"], json!("system"));
+        assert_eq!(sent_msgs[1]["role"], json!("user"));
+        assert_eq!(sent_msgs[2]["role"], json!("assistant"));
+        assert_eq!(sent_msgs[3]["role"], json!("tool"));
+
+        // 校验报告元数据：同批次、累计 usage（50+70=120）、保留 Turn 1 的 fetchedDiffCount
+        assert_eq!(rep["metadata"]["batchId"], json!(batch_id));
+        assert_eq!(rep["metadata"]["fetchedDiffCount"], json!(1));
+        assert_eq!(rep["metadata"]["toolCalls"], json!(1));
+        assert_eq!(rep["metadata"]["usage"]["total_tokens"], json!(120));
+        assert_eq!(rep["batchReports"].as_array().unwrap().len(), 2);
+
+        // 已完成的任务不可再次 resume
+        let second_resume = executor.resume(json!({ "taskId": tid_429 })).await;
+        assert!(second_resume.is_err());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_continues_after_manual_cancel_preserving_clean_turn_boundary() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let saved_prof = creds
+            .save(json!({
+                "name": "ManualStop",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "model-stop",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_prof["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let re_c = Arc::clone(&review_events);
+        let executor = Arc::new(Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(move |ev| {
+                re_c.lock().unwrap().push(ev);
+            }),
+            Arc::new(|_| {}),
+        ));
+
+        let turn2_reached = Arc::new(Notify::new());
+        let t2_notify = Arc::clone(&turn2_reached);
+        let stall_turn2 = Arc::new(AtomicBool::new(true));
+        let stall_c = Arc::clone(&stall_turn2);
+        let resumed_msgs = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rm_c = Arc::clone(&resumed_msgs);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let t2_n = Arc::clone(&t2_notify);
+                let stall_i = Arc::clone(&stall_c);
+                let rm_i = Arc::clone(&rm_c);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body_idx = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let req_json: Value = serde_json::from_str(&req[body_idx..]).unwrap();
+                    let msgs = req_json["messages"].as_array().cloned().unwrap_or_default();
+                    let has_tool_result = msgs.iter().any(|m| m["role"] == "tool");
+                    if !has_tool_result {
+                        let first_user = msgs[1]["content"].as_str().unwrap();
+                        let parsed: Value = serde_json::from_str(first_user).unwrap();
+                        let snap_id = parsed["snapshots"][0]["snapshotId"].as_str().unwrap();
+                        let path_key = parsed["snapshots"][0]["files"][0]["pathKey"]
+                            .as_str()
+                            .unwrap();
+                        let args =
+                            json!({ "snapshotId": snap_id, "pathKey": path_key }).to_string();
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_stop_1",
+                                        "type": "function",
+                                        "function": { "name": "read_diff", "arguments": args }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "total_tokens": 45 }
+                        })
+                        .to_string();
+                        let _ = sock.write_all(sse_response(&[&payload]).as_bytes()).await;
+                    } else if stall_i.load(Ordering::SeqCst) {
+                        t2_n.notify_waiters();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else {
+                        *rm_i.lock().unwrap() = msgs;
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "# Resumed After Stop\n\nAll checked." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 55 }
+                        })
+                        .to_string();
+                        let _ = sock.write_all(sse_response(&[&payload]).as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let started = executor
+            .start(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "profileId": profile_id,
+                "model": "model-stop"
+            }))
+            .unwrap();
+        let tid = started["taskId"].as_str().unwrap().to_string();
+
+        // 等待 Turn 1 工具执行完、进入 Turn 2 请求后手动停止
+        tokio::time::timeout(Duration::from_secs(5), turn2_reached.notified())
+            .await
+            .expect("should reach turn 2 before cancel");
+        executor.cancel(&tid).await;
+
+        let cancelled_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == tid && e["state"] == "cancelled")
+            .cloned()
+            .expect("task should emit cancelled state");
+        assert_eq!(cancelled_ev["resumable"], json!(true));
+        assert_eq!(cancelled_ev["toolCalls"], json!(1));
+
+        // 放开 Turn 2 并点击继续
+        stall_turn2.store(false, Ordering::SeqCst);
+        let resumed = executor.resume(json!({ "taskId": tid })).await.unwrap();
+        assert_eq!(resumed["state"], json!("running"));
+
+        for _ in 0..300 {
+            let done = review_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["taskId"] == tid && e["state"] == "completed");
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let done_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == tid && e["state"] == "completed")
+            .cloned()
+            .expect("resumed stopped task should complete");
+        let rep = core
+            .call(
+                "reports.get",
+                json!({ "reportId": done_ev["reportId"].as_str().unwrap() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed_msgs.lock().unwrap().len(), 4);
+        assert_eq!(rep["metadata"]["fetchedDiffCount"], json!(1));
+        assert_eq!(rep["metadata"]["usage"]["total_tokens"], json!(100));
+
+        server.abort();
+    }
+
+    #[test]
+    fn save_checkpoint_refreshes_timestamp_and_never_evicts_restored_entry() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let executor = Executor::new(
+            core,
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        let make_cp = |id: &str, saved_at: Instant| ReviewCheckpoint {
+            saved_at,
+            task_id: id.to_string(),
+            workspace_id: "ws-1".to_string(),
+            batch_id: None,
+            profile_id: "prof-1".to_string(),
+            model: "test-model".to_string(),
+            repositories: Vec::new(),
+            snapshots: Vec::new(),
+            review_mode: ReviewMode::Staged,
+            ai_locale: Locale::ZhCn,
+            custom_skill: None,
+            requirement: String::new(),
+            first_turn_json: String::new(),
+            coverage: Coverage {
+                complete: true,
+                provided: Vec::new(),
+                omitted: Vec::new(),
+                limitations: Vec::new(),
+            },
+            review_target: Value::Null,
+            repo_names: HashMap::new(),
+            repo_sources: HashMap::new(),
+            total_scope_files: 0,
+            total_excluded_files: 0,
+            active_tools: Vec::new(),
+            effective_max_tool_calls: None,
+            tools_enabled: true,
+            diff_cache: Arc::new(Mutex::new(HashMap::new())),
+            context_cache: HashMap::new(),
+            messages: Vec::new(),
+            seen_tool_calls: HashSet::new(),
+            fetched_diffs: HashSet::new(),
+            read_files: HashMap::new(),
+            limitations: Vec::new(),
+            usage_total: Map::new(),
+            total_calls: 0,
+            elapsed_ms: 10,
+            orchestration: None,
+            orchestration_state: None,
+            pending_batch: None,
+            flags: ReviewLoopFlags::default(),
+        };
+
+        // 预先填满 MAX_RESUMABLE_CHECKPOINTS 个断点，其中 oldest-victim 最旧
+        let base = Instant::now();
+        {
+            let mut guard = executor.checkpoints.lock().unwrap();
+            for i in 0..MAX_RESUMABLE_CHECKPOINTS {
+                let id = format!("cp-{i}");
+                let ts = base
+                    .checked_sub(Duration::from_secs((MAX_RESUMABLE_CHECKPOINTS - i) as u64))
+                    .unwrap_or(base);
+                guard.insert(id.clone(), make_cp(&id, ts));
+            }
+        }
+
+        // 模拟续跑失败后把一个带有很旧 saved_at 的断点原样放回
+        let stale_ts = base.checked_sub(Duration::from_secs(3600)).unwrap_or(base);
+        executor.save_checkpoint(make_cp("restored-task", stale_ts));
+
+        let guard = executor.checkpoints.lock().unwrap();
+        assert_eq!(guard.len(), MAX_RESUMABLE_CHECKPOINTS);
+        assert!(
+            guard.contains_key("restored-task"),
+            "restored checkpoint must not be evicted by itself"
+        );
+        assert!(
+            !guard.contains_key("cp-0"),
+            "the genuinely oldest existing checkpoint should be evicted"
+        );
+        assert!(guard["restored-task"].saved_at >= base);
     }
 }

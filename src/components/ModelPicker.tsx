@@ -3,7 +3,15 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, Cpu, Files, Search, Settings2 } from 'lucide-react';
 import type { ModelSelection, Profile } from '../../shared/types';
-import { formatContextTokens, isProfileReady, lookupModelSpec, profileModels } from '../../shared/models';
+import {
+  formatContextTokens,
+  isProfileReady,
+  isThinkingActiveMode,
+  modelContextTokens,
+  profileModels,
+  resolveEffectiveModelConfig,
+  thinkingEffortShortKey,
+} from '../../shared/models';
 import {
   animatePopoverEnter,
   animatePopoverExit,
@@ -695,8 +703,14 @@ export function ModelPicker({
                       const selected = multiOn
                         ? selectedKeySet.has(choiceKey)
                         : choiceKey === activeChoiceKey;
-                      const spec = lookupModelSpec(model);
-                      const ctxLabel = formatContextTokens(spec?.contextTokens);
+                      const ctxLabel = formatContextTokens(modelContextTokens(group.profile.config, model));
+                      const eff = resolveEffectiveModelConfig(group.profile.config, model);
+                      const showThinking =
+                        isThinkingActiveMode(eff.thinking) ||
+                        (eff.thinking === 'default' && eff.supportsThinking);
+                      const thinkingLabel = t(
+                        thinkingEffortShortKey(eff.thinking) ?? 'settings:providers.thinkingTag',
+                      );
                       return (
                         <button
                           type="button"
@@ -717,11 +731,7 @@ export function ModelPicker({
                           )}
                           <span className="mp-model-id mono">{model}</span>
                           {ctxLabel && <span className="model-cap-tag">{ctxLabel}</span>}
-                          {spec?.supportsThinking && (
-                            <span className="model-cap-tag accent">
-                              {t('settings:providers.thinkingTag')}
-                            </span>
-                          )}
+                          {showThinking && <span className="model-cap-tag accent">{thinkingLabel}</span>}
                           {!multiOn && <Check size={14} className="xcheck" />}
                         </button>
                       );

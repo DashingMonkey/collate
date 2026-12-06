@@ -19,6 +19,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -28,11 +29,13 @@ import { formatAppError, resolveAiLocale } from '../../shared/i18n';
 import type {
   AiLanguagePreference,
   LocalePreference,
+  ModelSettings,
   Profile,
   ProfileAuthMode,
   ProfileConfig,
   RemoteModelInfo,
   Rule,
+  ThinkingMode,
 } from '../../shared/types';
 import {
   DEFAULT_RULE_INFER_LIMIT,
@@ -40,24 +43,36 @@ import {
   extractMessageRulePrompt,
 } from '../../shared/rules';
 import {
+  CONTEXT_TOKEN_PRESETS,
   DEFAULT_EXCLUSIONS,
+  DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MAX_INPUT_BYTES,
   DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_MAX_TOOL_CALLS,
   DEFAULT_TIMEOUT_SECONDS,
-  MAX_INPUT_BYTES_CEILING,
+  MAX_CONTEXT_TOKENS_CEILING,
+  MAX_MAX_CONCURRENCY,
   MAX_OUTPUT_TOKENS_CEILING,
+  MIN_CONTEXT_TOKENS,
+  MIN_MAX_CONCURRENCY,
+  MIN_OUTPUT_TOKENS,
+  OUTPUT_TOKEN_PRESETS,
   PROVIDER_PRESETS,
   buildPresetConfig,
+  deriveProviderInputBytes,
   findPreset,
   formatBytes,
   formatContextTokens,
   isProfileReady,
   lookupModelSpec,
+  normalizeMaxConcurrency,
   presetDisplayName,
+  thinkingEffortShortKey,
   previewChatEndpoint,
   profileModels,
-  recommendedBudgetForModel,
+  resolveEffectiveModelConfig,
+  sanitizeModelSettings,
+  type EffectiveValueSource,
   type ProviderPreset,
 } from '../../shared/models';
 import { i18n } from '../i18n';
@@ -66,6 +81,7 @@ import { MOTION_EASE, REDUCED_FADE_MS, applyStretchClip, prefersReducedMotion, s
 import { call, useApp } from '../state';
 import { ACCENT_THEMES, fullPath } from '../workbench';
 import { InfoTip } from './InfoTip';
+import { confirmDialog } from './ConfirmDialog';
 import { Segmented } from './Segmented';
 import { SkillsSettings } from './SkillsSettings';
 import { Select } from './Select';
@@ -83,7 +99,7 @@ export function Modal({
 }: {
   title: string;
   close: () => void;
-  beforeClose?: () => boolean;
+  beforeClose?: () => boolean | Promise<boolean>;
   initialFocusSelector?: string;
   children: React.ReactNode;
   wide?: boolean;
@@ -92,11 +108,31 @@ export function Modal({
   const { t } = useTranslation('common');
   const titleId = useId();
   const ref = useRef<HTMLDialogElement>(null);
+  const confirmingRef = useRef(false);
   const { requestClose } = useModalDialog(ref, {
     initialFocusSelector,
     contentSelector: '.modal-tabs, .settings-body, .rule-body',
   });
-  const handleClose = () => requestClose(close, beforeClose);
+  const handleClose = () => {
+    if (!beforeClose) {
+      requestClose(close);
+      return;
+    }
+    if (confirmingRef.current) return;
+    const verdict = beforeClose();
+    if (typeof verdict === 'boolean') {
+      if (verdict) requestClose(close);
+      return;
+    }
+    confirmingRef.current = true;
+    void verdict
+      .then((ok) => {
+        if (ok) requestClose(close);
+      })
+      .finally(() => {
+        confirmingRef.current = false;
+      });
+  };
   return (
     <dialog
       ref={ref}
@@ -131,6 +167,7 @@ const defaultConfig: ProfileConfig = {
   maxInputBytes: DEFAULT_MAX_INPUT_BYTES,
   maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
   maxToolCalls: DEFAULT_MAX_TOOL_CALLS,
+  maxConcurrency: DEFAULT_MAX_CONCURRENCY,
   timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
   exclusions: [...DEFAULT_EXCLUSIONS],
   thinking: 'default',
@@ -176,6 +213,57 @@ function NumberField({
       min={min}
       max={max}
       value={text}
+      onChange={(event) => setText(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') event.currentTarget.blur();
+      }}
+    />
+  );
+}
+
+/** 可留空的数字输入：清空失焦即清除覆盖值并回退自动识别；输入有效值则按范围钳制提交。 */
+function OptionalNumberField({
+  value,
+  min,
+  max,
+  step,
+  placeholder,
+  onCommit,
+}: {
+  value?: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  placeholder?: string;
+  onCommit: (value: number | undefined) => void;
+}) {
+  const [text, setText] = useState(value != null ? String(value) : '');
+  useEffect(() => setText(value != null ? String(value) : ''), [value]);
+  function commit() {
+    const trimmed = text.trim();
+    if (trimmed === '') {
+      if (value != null) onCommit(undefined);
+      return;
+    }
+    const next = Number(trimmed);
+    if (!Number.isFinite(next) || next <= 0) {
+      setText(value != null ? String(value) : '');
+      return;
+    }
+    const clamped = Math.max(min ?? -Infinity, Math.min(max ?? Infinity, Math.round(next)));
+    setText(String(clamped));
+    if (clamped !== value) onCommit(clamped);
+  }
+  return (
+    <input
+      className="mono"
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={text}
+      placeholder={placeholder}
       onChange={(event) => setText(event.target.value)}
       onBlur={commit}
       onKeyDown={(event) => {
@@ -285,6 +373,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
   const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>([]);
   const [remoteFilter, setRemoteFilter] = useState('');
   const [manualModel, setManualModel] = useState('');
+  const [expandedModel, setExpandedModel] = useState<string | null>(null);
   const [exclusionText, setExclusionText] = useState(() => globalExclusions.join('\n'));
 
   useEffect(() => {
@@ -336,6 +425,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
     setRemoteModels([]);
     setRemoteFilter('');
     setManualModel('');
+    setExpandedModel(null);
   }
 
   function applyPreset(preset: ProviderPreset) {
@@ -348,6 +438,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
     setRemoteModels([]);
     setRemoteFilter('');
     setManualModel('');
+    setExpandedModel(null);
   }
 
   const update = (patch: Partial<ProfileConfig>) => setConfig((c) => ({ ...c, ...patch }));
@@ -379,32 +470,83 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
     }
   }
 
-  function applyRecommendedBudgetFor(modelId: string, remoteCtx?: number) {
-    const rec = recommendedBudgetForModel(modelId, remoteCtx);
-    setConfig((c) => ({
-      ...c,
-      model: modelId,
-      maxInputBytes: Math.max(c.maxInputBytes, rec.maxInputBytes),
-      maxOutputTokens: Math.max(c.maxOutputTokens, rec.maxOutputTokens),
-    }));
+  function setDefaultModel(modelId: string) {
+    setConfig((c) => ({ ...c, model: modelId }));
+  }
+
+  function updateModelSetting(modelId: string, patch: Partial<ModelSettings>) {
+    setConfig((c) => {
+      const prevMap = c.modelSettings ?? {};
+      const nextEntry: ModelSettings = { ...prevMap[modelId], ...patch };
+      if (nextEntry.contextTokens == null) {
+        delete nextEntry.contextTokens;
+        delete nextEntry.contextSource;
+      }
+      if (nextEntry.maxOutputTokens == null) {
+        delete nextEntry.maxOutputTokens;
+      }
+      if (nextEntry.thinking == null) {
+        delete nextEntry.thinking;
+      }
+      if (nextEntry.toolsEnabled == null) {
+        delete nextEntry.toolsEnabled;
+      }
+      if (nextEntry.maxConcurrency == null) {
+        delete nextEntry.maxConcurrency;
+      }
+      const nextMap: Record<string, ModelSettings> = { ...prevMap };
+      if (Object.keys(nextEntry).length > 0) {
+        nextMap[modelId] = nextEntry;
+      } else {
+        delete nextMap[modelId];
+      }
+      return {
+        ...c,
+        modelSettings: Object.keys(nextMap).length > 0 ? nextMap : undefined,
+      };
+    });
+  }
+
+  function resetModelSetting(modelId: string) {
+    const remoteCtx = remoteCtxMap.get(modelId);
+    const builtin = lookupModelSpec(modelId);
+    setConfig((c) => {
+      const nextMap: Record<string, ModelSettings> = { ...(c.modelSettings ?? {}) };
+      if (remoteCtx && remoteCtx > 0 && (!builtin || builtin.contextTokens !== remoteCtx)) {
+        nextMap[modelId] = { contextTokens: remoteCtx, contextSource: 'remote' };
+      } else {
+        delete nextMap[modelId];
+      }
+      return {
+        ...c,
+        modelSettings: Object.keys(nextMap).length > 0 ? nextMap : undefined,
+      };
+    });
   }
 
   function addModel(modelId: string, remoteCtx?: number) {
     const id = modelId.trim();
     if (!id) return;
-    const rec = recommendedBudgetForModel(id, remoteCtx);
+    const builtin = lookupModelSpec(id);
     setConfig((c) => {
       const currentList = profileModels(c);
       const nextList = currentList.includes(id) ? currentList : [...currentList, id];
       const nextDefault = c.model || id;
-      const shouldRaiseInput = c.maxInputBytes < rec.maxInputBytes;
-      const shouldRaiseOutput = c.maxOutputTokens < rec.maxOutputTokens;
+      let nextModelSettings = c.modelSettings;
+      if (remoteCtx && remoteCtx > 0 && (!builtin || builtin.contextTokens !== remoteCtx)) {
+        const existing = c.modelSettings?.[id];
+        if (!existing?.contextTokens) {
+          nextModelSettings = {
+            ...(c.modelSettings ?? {}),
+            [id]: { ...existing, contextTokens: remoteCtx, contextSource: 'remote' },
+          };
+        }
+      }
       return {
         ...c,
         model: nextDefault,
         models: nextList,
-        ...(shouldRaiseInput ? { maxInputBytes: rec.maxInputBytes } : {}),
-        ...(shouldRaiseOutput ? { maxOutputTokens: rec.maxOutputTokens } : {}),
+        modelSettings: nextModelSettings,
       };
     });
   }
@@ -413,8 +555,16 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
     setConfig((c) => {
       const nextList = profileModels(c).filter((m) => m !== modelId);
       const nextDefault = c.model === modelId ? (nextList[0] ?? '') : c.model;
-      return { ...c, model: nextDefault, models: nextList };
+      const nextMap = c.modelSettings ? { ...c.modelSettings } : undefined;
+      if (nextMap) delete nextMap[modelId];
+      return {
+        ...c,
+        model: nextDefault,
+        models: nextList,
+        modelSettings: nextMap && Object.keys(nextMap).length > 0 ? nextMap : undefined,
+      };
     });
+    setExpandedModel((prev) => (prev === modelId ? null : prev));
   }
 
   async function run(action: () => Promise<void>) {
@@ -443,13 +593,33 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
         throw new Error(t('settings:providers.envVarInvalidSave'));
       }
       const normalizedModels = models.includes(primaryModel) ? models : [primaryModel, ...models];
+      const cleanedModelSettings = sanitizeModelSettings(config.modelSettings, normalizedModels);
+      const effectivePrimary = resolveEffectiveModelConfig(
+        { ...config, modelSettings: cleanedModelSettings },
+        primaryModel,
+      );
+      const safeInputBytes = deriveProviderInputBytes({
+        model: primaryModel,
+        models: normalizedModels,
+        modelSettings: cleanedModelSettings,
+        maxInputBytes: config.maxInputBytes,
+      });
       const payloadConfig: ProfileConfig = {
         ...config,
         authMode: effectiveMode,
         model: primaryModel,
         models: normalizedModels,
+        maxInputBytes: safeInputBytes,
+        maxOutputTokens: effectivePrimary.outputClamped
+          ? config.maxOutputTokens > 0
+            ? config.maxOutputTokens
+            : DEFAULT_MAX_OUTPUT_TOKENS
+          : effectivePrimary.maxOutputTokens,
+        maxConcurrency: normalizeMaxConcurrency(config.maxConcurrency, DEFAULT_MAX_CONCURRENCY),
         exclusions: [...store.exclusions],
       };
+      if (cleanedModelSettings) payloadConfig.modelSettings = cleanedModelSettings;
+      else delete payloadConfig.modelSettings;
       if (effectiveMode === 'env') payloadConfig.envVar = trimmedEnvVar;
       else delete payloadConfig.envVar;
       const apiKeyPayload =
@@ -548,6 +718,36 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
         }),
       );
       setRemoteModels(items);
+      if (items.length > 0) {
+        const fetchedCtx = new Map(
+          items
+            .filter((m): m is RemoteModelInfo & { contextTokens: number } =>
+              Boolean(m.contextTokens && m.contextTokens > 0),
+            )
+            .map((m) => [m.id, m.contextTokens]),
+        );
+        if (fetchedCtx.size > 0) {
+          setConfig((c) => {
+            const currentModels = profileModels(c);
+            let changed = false;
+            const nextMap: Record<string, ModelSettings> = { ...(c.modelSettings ?? {}) };
+            for (const id of currentModels) {
+              const remoteCtx = fetchedCtx.get(id);
+              if (!remoteCtx) continue;
+              const existing = nextMap[id];
+              if (existing?.contextSource === 'custom' && existing.contextTokens) continue;
+              const builtin = lookupModelSpec(id);
+              if (!builtin || builtin.contextTokens !== remoteCtx) {
+                if (existing?.contextTokens !== remoteCtx || existing?.contextSource !== 'remote') {
+                  nextMap[id] = { ...existing, contextTokens: remoteCtx, contextSource: 'remote' };
+                  changed = true;
+                }
+              }
+            }
+            return changed ? { ...c, modelSettings: nextMap } : c;
+          });
+        }
+      }
       if (items.length === 0) {
         useApp.getState().notify('info', t('settings:providers.remoteModelsEmpty'));
       } else {
@@ -583,8 +783,18 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
     });
   }
 
-  const currentModelRec = recommendedBudgetForModel(config.model, remoteCtxMap.get(config.model));
-  const lowBudgetLegacy = config.maxInputBytes < 1_000_000;
+  function sourceBadgeMeta(source: EffectiveValueSource): { label: string; cls: string } {
+    switch (source) {
+      case 'custom':
+        return { label: t('settings:providers.sourceCustom'), cls: 'accent' };
+      case 'remote':
+        return { label: t('settings:providers.sourceRemote'), cls: 'remote' };
+      case 'builtin':
+        return { label: t('settings:providers.sourceBuiltin'), cls: '' };
+      default:
+        return { label: t('settings:providers.sourceFallback'), cls: '' };
+    }
+  }
 
   return (
     <Modal
@@ -903,45 +1113,359 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                     <div className="models-empty">{t('settings:providers.modelsEmpty')}</div>
                   )}
                   {enabledModels.map((modelId) => {
-                    const spec = lookupModelSpec(modelId);
-                    const ctxTokens = remoteCtxMap.get(modelId) ?? spec?.contextTokens;
-                    const ctxLabel = formatContextTokens(ctxTokens);
+                    const eff = resolveEffectiveModelConfig(config, modelId);
+                    const ctxLabel = formatContextTokens(eff.contextTokens);
+                    const outLabel = formatContextTokens(eff.maxOutputTokens);
+                    const ctxSource = sourceBadgeMeta(eff.contextSource);
+                    const outSource = sourceBadgeMeta(eff.outputSource);
                     const isDefault = config.model === modelId;
+                    const isExpanded = expandedModel === modelId;
+                    const raw = eff.rawOverride;
+                    const providerToolsState =
+                      config.maxToolCalls > 0
+                        ? t('settings:providers.toolsEnabledOptionShort')
+                        : t('settings:providers.toolsDisabledShort');
+                    const providerConcurrency = normalizeMaxConcurrency(
+                      config.maxConcurrency,
+                      DEFAULT_MAX_CONCURRENCY,
+                    );
+                    const providerConcurrencyState =
+                      providerConcurrency === 0
+                        ? t('settings:providers.concurrencyDisabledShort')
+                        : t('settings:providers.concurrencyShort', { count: providerConcurrency });
                     return (
-                      <div key={modelId} className={`model-row ${isDefault ? 'is-default' : ''}`}>
-                        <button
-                          type="button"
-                          className="model-pick"
-                          title={
-                            isDefault
-                              ? t('settings:providers.currentDefaultModel')
-                              : t('settings:providers.setDefaultModel')
-                          }
-                          onClick={() => applyRecommendedBudgetFor(modelId, remoteCtxMap.get(modelId))}
-                        >
-                          <span className={`model-radio ${isDefault ? 'on' : ''}`}>
-                            {isDefault && <Check size={10} />}
-                          </span>
-                          <span className="model-id mono">{modelId}</span>
-                          {ctxLabel && <span className="model-cap-tag">{ctxLabel}</span>}
-                          {spec?.supportsThinking && (
-                            <span className="model-cap-tag accent">
-                              {t('settings:providers.thinkingTag')}
+                      <div
+                        key={modelId}
+                        className={`model-card ${isDefault ? 'is-default' : ''} ${isExpanded ? 'is-expanded' : ''}`}
+                      >
+                        <div className="model-row">
+                          <button
+                            type="button"
+                            className="model-pick"
+                            title={
+                              isDefault
+                                ? t('settings:providers.currentDefaultModel')
+                                : t('settings:providers.setDefaultModel')
+                            }
+                            onClick={() => setDefaultModel(modelId)}
+                          >
+                            <span className={`model-radio ${isDefault ? 'on' : ''}`}>
+                              {isDefault && <Check size={10} />}
                             </span>
-                          )}
-                          {isDefault && (
-                            <span className="model-default-tag">{t('common:actions.default')}</span>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn xs"
-                          title={t('settings:providers.removeModelTitle')}
-                          aria-label={t('settings:providers.removeModelAria', { model: modelId })}
-                          onClick={() => removeModel(modelId)}
-                        >
-                          <X size={12} />
-                        </button>
+                            <span className="model-id mono">{modelId}</span>
+                            {ctxLabel && (
+                              <span
+                                className={`model-cap-tag ${ctxSource.cls}`.trim()}
+                                title={ctxSource.label}
+                              >
+                                {ctxLabel}
+                              </span>
+                            )}
+                            {outLabel && (
+                              <span
+                                className={`model-cap-tag ${eff.outputClamped ? 'warn' : ''}`.trim()}
+                                title={
+                                  eff.outputClamped
+                                    ? t('settings:providers.outputClampedTip', {
+                                        output: eff.maxOutputTokens.toLocaleString(),
+                                        context: eff.contextTokens.toLocaleString(),
+                                      })
+                                    : outSource.label
+                                }
+                              >
+                                {t('settings:providers.modelOutputShort', { output: outLabel })}
+                              </span>
+                            )}
+                            {(() => {
+                              const effortShortKey = thinkingEffortShortKey(eff.thinking);
+                              if (effortShortKey) {
+                                return <span className="model-cap-tag accent">{t(effortShortKey)}</span>;
+                              }
+                              if (eff.thinking === 'enabled') {
+                                return (
+                                  <span className="model-cap-tag accent">
+                                    {t('settings:providers.thinkingOnShort')}
+                                  </span>
+                                );
+                              }
+                              if (eff.thinking === 'disabled') {
+                                return (
+                                  <span className="model-cap-tag">
+                                    {t('settings:providers.thinkingOffShort')}
+                                  </span>
+                                );
+                              }
+                              if (eff.supportsThinking) {
+                                return (
+                                  <span className="model-cap-tag accent">
+                                    {t('settings:providers.thinkingTag')}
+                                  </span>
+                                );
+                              }
+                              return null;
+                            })()}
+                            {!eff.toolsEnabled && (
+                              <span className="model-cap-tag warn">
+                                {t('settings:providers.toolsDisabledBadge')}
+                              </span>
+                            )}
+                            {eff.toolsEnabled && eff.maxConcurrency === 0 && (
+                              <span className="model-cap-tag warn">
+                                {t('settings:providers.concurrencyDisabledShort')}
+                              </span>
+                            )}
+                            {eff.toolsEnabled && eff.concurrencyOverridden && eff.maxConcurrency > 0 && (
+                              <span className="model-cap-tag">
+                                {t('settings:providers.concurrencyShort', { count: eff.maxConcurrency })}
+                              </span>
+                            )}
+                            {isDefault && (
+                              <span className="model-default-tag">{t('common:actions.default')}</span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className={`model-params-btn ${isExpanded ? 'active' : eff.hasCustomOverride ? 'customized' : ''}`}
+                            title={t('settings:providers.modelParamsTitle')}
+                            aria-label={t('settings:providers.modelParamsAria', { model: modelId })}
+                            aria-expanded={isExpanded}
+                            onClick={() => setExpandedModel(isExpanded ? null : modelId)}
+                          >
+                            <SlidersHorizontal size={12} />
+                            <span>
+                              {isExpanded
+                                ? t('settings:providers.modelParamsCollapse')
+                                : t('settings:providers.modelParamsBtn')}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn xs"
+                            title={t('settings:providers.removeModelTitle')}
+                            aria-label={t('settings:providers.removeModelAria', { model: modelId })}
+                            onClick={() => removeModel(modelId)}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="model-params-panel">
+                            <div className="field-pair">
+                              <div className="model-param-field">
+                                <div className="model-param-head">
+                                  <span>{t('settings:providers.modelContextLabel')}</span>
+                                  <span className={`model-cap-tag ${ctxSource.cls}`.trim()}>
+                                    {ctxSource.label}
+                                  </span>
+                                </div>
+                                <OptionalNumberField
+                                  min={MIN_CONTEXT_TOKENS}
+                                  max={MAX_CONTEXT_TOKENS_CEILING}
+                                  step={1024}
+                                  value={raw?.contextTokens}
+                                  placeholder={t('settings:providers.modelAutoPlaceholder', {
+                                    value: eff.contextTokens.toLocaleString(),
+                                  })}
+                                  onCommit={(v) =>
+                                    updateModelSetting(modelId, {
+                                      contextTokens: v,
+                                      contextSource: v != null ? 'custom' : undefined,
+                                    })
+                                  }
+                                />
+                                <div className="model-preset-chips">
+                                  {CONTEXT_TOKEN_PRESETS.map((preset) => (
+                                    <button
+                                      key={preset.label}
+                                      type="button"
+                                      className={`model-preset-chip ${
+                                        raw?.contextTokens === preset.value && eff.contextSource === 'custom'
+                                          ? 'active'
+                                          : ''
+                                      }`}
+                                      onClick={() =>
+                                        updateModelSetting(modelId, {
+                                          contextTokens: preset.value,
+                                          contextSource: 'custom',
+                                        })
+                                      }
+                                    >
+                                      {preset.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="model-param-field">
+                                <div className="model-param-head">
+                                  <span>{t('settings:providers.modelOutputLabel')}</span>
+                                  {eff.outputClamped ? (
+                                    <span
+                                      className="model-cap-tag warn"
+                                      title={t('settings:providers.outputClampedTip', {
+                                        output: eff.maxOutputTokens.toLocaleString(),
+                                        context: eff.contextTokens.toLocaleString(),
+                                      })}
+                                    >
+                                      {t('settings:providers.outputClampedBadge', { output: outLabel })}
+                                    </span>
+                                  ) : (
+                                    <span className={`model-cap-tag ${outSource.cls}`.trim()}>
+                                      {outSource.label}
+                                    </span>
+                                  )}
+                                </div>
+                                <OptionalNumberField
+                                  min={MIN_OUTPUT_TOKENS}
+                                  max={MAX_OUTPUT_TOKENS_CEILING}
+                                  step={1024}
+                                  value={raw?.maxOutputTokens}
+                                  placeholder={t('settings:providers.modelAutoPlaceholder', {
+                                    value: eff.maxOutputTokens.toLocaleString(),
+                                  })}
+                                  onCommit={(v) => updateModelSetting(modelId, { maxOutputTokens: v })}
+                                />
+                                <div className="model-preset-chips">
+                                  {OUTPUT_TOKEN_PRESETS.map((preset) => (
+                                    <button
+                                      key={preset.label}
+                                      type="button"
+                                      className={`model-preset-chip ${
+                                        raw?.maxOutputTokens === preset.value ? 'active' : ''
+                                      }`}
+                                      onClick={() =>
+                                        updateModelSetting(modelId, { maxOutputTokens: preset.value })
+                                      }
+                                    >
+                                      {preset.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="field-pair">
+                              <label>
+                                {t('settings:providers.thinkingLabel')}
+                                <Select
+                                  variant="block"
+                                  value={eff.thinking}
+                                  onChange={(v) => {
+                                    const next = v as ThinkingMode;
+                                    updateModelSetting(modelId, {
+                                      thinking:
+                                        next === 'default' && config.thinking === 'default'
+                                          ? undefined
+                                          : next,
+                                    });
+                                  }}
+                                  options={[
+                                    { value: 'default', label: t('settings:providers.thinkingDefault') },
+                                    { value: 'disabled', label: t('settings:providers.thinkingDisabled') },
+                                    { value: 'enabled', label: t('settings:providers.thinkingEnabled') },
+                                    { value: 'low', label: t('settings:providers.thinkingLow') },
+                                    { value: 'medium', label: t('settings:providers.thinkingMedium') },
+                                    { value: 'high', label: t('settings:providers.thinkingHigh') },
+                                    { value: 'xhigh', label: t('settings:providers.thinkingXHigh') },
+                                    { value: 'max', label: t('settings:providers.thinkingMax') },
+                                  ]}
+                                />
+                              </label>
+                              <label>
+                                {t('settings:providers.maxToolCallsLabel')}
+                                <Select
+                                  variant="block"
+                                  value={
+                                    typeof raw?.toolsEnabled !== 'boolean'
+                                      ? 'inherit'
+                                      : raw.toolsEnabled
+                                        ? 'enabled'
+                                        : 'disabled'
+                                  }
+                                  onChange={(v) =>
+                                    updateModelSetting(modelId, {
+                                      toolsEnabled: v === 'inherit' ? undefined : v === 'enabled',
+                                    })
+                                  }
+                                  options={[
+                                    {
+                                      value: 'inherit',
+                                      label: t('settings:providers.toolsFollowProvider', {
+                                        state: providerToolsState,
+                                      }),
+                                    },
+                                    {
+                                      value: 'enabled',
+                                      label: t('settings:providers.toolsEnabledOptionShort'),
+                                    },
+                                    {
+                                      value: 'disabled',
+                                      label: t('settings:providers.toolsDisabledOptionShort'),
+                                    },
+                                  ]}
+                                />
+                              </label>
+                            </div>
+
+                            <div className="model-param-field">
+                              <div className="model-param-head">
+                                <span className="secret-field-label">
+                                  {t('settings:providers.concurrencyLabel')}
+                                  <InfoTip text={t('settings:providers.concurrencyTip')} />
+                                </span>
+                              </div>
+                              <Select
+                                variant="block"
+                                value={
+                                  typeof raw?.maxConcurrency === 'number'
+                                    ? String(normalizeMaxConcurrency(raw.maxConcurrency, providerConcurrency))
+                                    : 'inherit'
+                                }
+                                onChange={(v) =>
+                                  updateModelSetting(modelId, {
+                                    maxConcurrency:
+                                      v === 'inherit' ? undefined : normalizeMaxConcurrency(Number(v)),
+                                  })
+                                }
+                                options={[
+                                  {
+                                    value: 'inherit',
+                                    label: t('settings:providers.concurrencyFollowProvider', {
+                                      state: providerConcurrencyState,
+                                    }),
+                                  },
+                                  ...Array.from(
+                                    { length: MAX_MAX_CONCURRENCY - MIN_MAX_CONCURRENCY + 1 },
+                                    (_, idx) => {
+                                      const n = MIN_MAX_CONCURRENCY + idx;
+                                      const label =
+                                        n === 0
+                                          ? t('settings:providers.concurrencyDisabledOptionShort')
+                                          : n === 1
+                                            ? t('settings:providers.concurrencySerialOption')
+                                            : String(n);
+                                      return { value: String(n), label };
+                                    },
+                                  ),
+                                ]}
+                              />
+                            </div>
+
+                            {eff.hasCustomOverride && (
+                              <div className="model-params-foot">
+                                <button
+                                  type="button"
+                                  className="btn small ghost"
+                                  onClick={() => resetModelSetting(modelId)}
+                                >
+                                  <RotateCcw size={11} />
+                                  {t('settings:providers.resetModelDefault')}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -1044,85 +1568,38 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                 )}
               </section>
 
-              {lowBudgetLegacy && (
-                <div className="budget-upgrade-banner">
-                  <span>
-                    {t('settings:providers.lowBudgetWarning', {
-                      current: formatBytes(config.maxInputBytes),
-                    })}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn small primary"
-                    onClick={() =>
-                      update({
-                        maxInputBytes: currentModelRec.maxInputBytes,
-                        maxOutputTokens: Math.max(config.maxOutputTokens, currentModelRec.maxOutputTokens),
-                      })
-                    }
-                  >
-                    <Sparkles size={11} />
-                    {t('settings:providers.upgradeBudget', {
-                      recommended: formatBytes(currentModelRec.maxInputBytes),
-                    })}
-                  </button>
-                </div>
-              )}
-
               <details className="budget-settings">
                 <summary>
                   <span>{t('settings:providers.advancedTitle')}</span>
                   <span className="budget-summary-meta">
-                    {t('settings:providers.advancedSummary', {
-                      input: formatBytes(config.maxInputBytes),
-                      output: Math.round(config.maxOutputTokens / 1024),
-                      tools:
-                        config.maxToolCalls > 0
-                          ? t('settings:providers.toolsEnabledShort')
-                          : t('settings:providers.toolsDisabledShort'),
-                    })}
+                    {(() => {
+                      const effConc = normalizeMaxConcurrency(config.maxConcurrency, DEFAULT_MAX_CONCURRENCY);
+                      return t('settings:providers.advancedSummary', {
+                        timeout: config.timeoutSeconds,
+                        concurrency:
+                          effConc === 0
+                            ? t('settings:providers.concurrencyDisabledShort')
+                            : t('settings:providers.concurrencyShort', { count: effConc }),
+                        tools:
+                          config.maxToolCalls > 0
+                            ? t('settings:providers.toolsEnabledShort')
+                            : t('settings:providers.toolsDisabledShort'),
+                      });
+                    })()}
                   </span>
-                  <InfoTip text={t('settings:providers.advancedInfoTip')} />
                 </summary>
                 <div className="field-pair">
                   <label>
-                    {t('settings:providers.maxInputBytesLabel')}
-                    <div className="budget-inline">
-                      <NumberField
-                        min={4096}
-                        max={MAX_INPUT_BYTES_CEILING}
-                        value={config.maxInputBytes}
-                        onCommit={(v) => update({ maxInputBytes: v })}
-                      />
-                      <button
-                        type="button"
-                        className="btn small ghost"
-                        onClick={() => update({ maxInputBytes: 2_000_000 })}
-                      >
-                        2M
-                      </button>
-                      <button
-                        type="button"
-                        className="btn small ghost"
-                        onClick={() => update({ maxInputBytes: MAX_INPUT_BYTES_CEILING })}
-                      >
-                        4M
-                      </button>
-                    </div>
-                  </label>
-                  <label>
-                    {t('settings:providers.maxOutputTokensLabel')}
+                    {t('settings:providers.timeoutSecondsLabel')}
                     <NumberField
-                      min={256}
-                      max={MAX_OUTPUT_TOKENS_CEILING}
-                      value={config.maxOutputTokens}
-                      onCommit={(v) => update({ maxOutputTokens: v })}
+                      min={10}
+                      max={1800}
+                      value={config.timeoutSeconds}
+                      onCommit={(v) => update({ timeoutSeconds: v })}
                     />
                   </label>
-                </div>
-                <div className="field-pair">
                   <label>
-                    {t('settings:providers.maxToolCallsLabel')}
+                    {t('settings:providers.defaultToolsLabel')}
                     <Select
                       variant="block"
                       value={config.maxToolCalls > 0 ? 'enabled' : 'disabled'}
@@ -1142,48 +1619,38 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                       ]}
                     />
                   </label>
-                  <label>
-                    {t('settings:providers.timeoutSecondsLabel')}
-                    <NumberField
-                      min={10}
-                      max={1800}
-                      value={config.timeoutSeconds}
-                      onCommit={(v) => update({ timeoutSeconds: v })}
-                    />
-                  </label>
                 </div>
-                <div className="field-pair">
-                  <label>
-                    {t('settings:providers.thinkingLabel')}
-                    <Select
-                      variant="block"
-                      value={config.thinking}
-                      onChange={(v) => update({ thinking: v as ProfileConfig['thinking'] })}
-                      options={[
-                        { value: 'default', label: t('settings:providers.thinkingDefault') },
-                        { value: 'enabled', label: t('settings:providers.thinkingEnabled') },
-                        { value: 'disabled', label: t('settings:providers.thinkingDisabled') },
-                      ]}
-                    />
-                  </label>
-                  <div className="budget-reset-cell">
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() =>
-                        update({
-                          maxInputBytes: currentModelRec.maxInputBytes,
-                          maxOutputTokens: currentModelRec.maxOutputTokens,
-                          maxToolCalls: DEFAULT_MAX_TOOL_CALLS,
-                          timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
-                          thinking: 'default',
-                        })
-                      }
-                    >
-                      <RotateCcw size={12} />
-                      {t('settings:providers.resetRecommended')}
-                    </button>
+                <div className="model-param-field">
+                  <div className="model-param-head">
+                    <span className="secret-field-label">
+                      {t('settings:providers.defaultConcurrencyLabel')}
+                      <InfoTip text={t('settings:providers.concurrencyTip')} />
+                    </span>
                   </div>
+                  <Select
+                    variant="block"
+                    value={String(normalizeMaxConcurrency(config.maxConcurrency, DEFAULT_MAX_CONCURRENCY))}
+                    onChange={(v) =>
+                      update({
+                        maxConcurrency: normalizeMaxConcurrency(Number(v), DEFAULT_MAX_CONCURRENCY),
+                      })
+                    }
+                    options={Array.from(
+                      { length: MAX_MAX_CONCURRENCY - MIN_MAX_CONCURRENCY + 1 },
+                      (_, idx) => {
+                        const n = MIN_MAX_CONCURRENCY + idx;
+                        const label =
+                          n === 0
+                            ? t('settings:providers.concurrencyDisabledOption')
+                            : n === 1
+                              ? t('settings:providers.concurrencySerialOption')
+                              : n === DEFAULT_MAX_CONCURRENCY
+                                ? t('settings:providers.concurrencyDefaultOption', { count: n })
+                                : String(n);
+                        return { value: String(n), label };
+                      },
+                    )}
+                  />
                 </div>
               </details>
 
@@ -1208,30 +1675,32 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                     aria-label={t('settings:providers.removeProviderTitle')}
                     disabled={busy}
                     onClick={() => {
-                      if (
-                        !confirm(
-                          t('settings:providers.removeProviderConfirm', {
-                            name: name || selectedProfile?.name || '',
-                          }),
-                        )
-                      )
-                        return;
-                      void run(async () => {
-                        await call(window.collate.profiles.disable({ id: selected }));
-                        const nextProfiles = await call(window.collate.profiles.list({}));
-                        const nextPid = profileId === selected ? (nextProfiles[0]?.id ?? '') : profileId;
-                        const nextModel =
-                          profileId === selected ? (nextProfiles[0]?.config.model ?? '') : selectedModel;
-                        useApp.setState({
-                          profiles: nextProfiles,
-                          profileId: nextPid,
-                          selectedModel: nextModel,
+                      void confirmDialog({
+                        title: t('settings:providers.removeProviderTitle'),
+                        message: t('settings:providers.removeProviderConfirm', {
+                          name: name || selectedProfile?.name || '',
+                        }),
+                        confirmLabel: t('common:actions.remove'),
+                        tone: 'danger',
+                      }).then((ok) => {
+                        if (!ok) return;
+                        void run(async () => {
+                          await call(window.collate.profiles.disable({ id: selected }));
+                          const nextProfiles = await call(window.collate.profiles.list({}));
+                          const nextPid = profileId === selected ? (nextProfiles[0]?.id ?? '') : profileId;
+                          const nextModel =
+                            profileId === selected ? (nextProfiles[0]?.config.model ?? '') : selectedModel;
+                          useApp.setState({
+                            profiles: nextProfiles,
+                            profileId: nextPid,
+                            selectedModel: nextModel,
+                          });
+                          await useApp
+                            .getState()
+                            .persistShell({ profileId: nextPid, selectedModel: nextModel });
+                          pick(nextProfiles[0]);
+                          useApp.getState().notify('success', t('settings:providers.providerRemoved'));
                         });
-                        await useApp
-                          .getState()
-                          .persistShell({ profileId: nextPid, selectedModel: nextModel });
-                        pick(nextProfiles[0]);
-                        useApp.getState().notify('success', t('settings:providers.providerRemoved'));
                       });
                     }}
                   >
@@ -1642,7 +2111,23 @@ export function RuleEditor({ repoId, name, close }: { repoId: string; name: stri
 
   const working = busy || inferring;
 
-  const confirmDiscard = () => !dirty || confirm(t('settings:ruleEditor.discardConfirm'));
+  const confirmDiscard = async () =>
+    !dirty ||
+    confirmDialog({
+      title: t('common:confirm.discardTitle'),
+      message: t('settings:ruleEditor.discardConfirm'),
+      confirmLabel: t('common:actions.discard'),
+      tone: 'warning',
+    });
+
+  const confirmSwitchScope = async () =>
+    !dirty ||
+    confirmDialog({
+      title: t('common:confirm.discardTitle'),
+      message: t('settings:ruleEditor.discardSwitchConfirm'),
+      confirmLabel: t('common:actions.discard'),
+      tone: 'warning',
+    });
 
   return (
     <Modal
@@ -1660,7 +2145,9 @@ export function RuleEditor({ repoId, name, close }: { repoId: string; name: stri
               disabled={working}
               onClick={() => {
                 if (!global) return;
-                if (!dirty || confirm(t('settings:ruleEditor.discardSwitchConfirm'))) setGlobal(false);
+                void confirmSwitchScope().then((ok) => {
+                  if (ok) setGlobal(false);
+                });
               }}
             >
               {t('settings:ruleEditor.projectRule')}
@@ -1670,7 +2157,9 @@ export function RuleEditor({ repoId, name, close }: { repoId: string; name: stri
               disabled={working}
               onClick={() => {
                 if (global) return;
-                if (!dirty || confirm(t('settings:ruleEditor.discardSwitchConfirm'))) setGlobal(true);
+                void confirmSwitchScope().then((ok) => {
+                  if (ok) setGlobal(true);
+                });
               }}
             >
               {t('settings:ruleEditor.globalDefault')}
@@ -1745,7 +2234,9 @@ export function RuleEditor({ repoId, name, close }: { repoId: string; name: stri
           <ModalCancelButton
             disabled={working}
             fallbackClose={() => {
-              if (confirmDiscard()) close();
+              void confirmDiscard().then((ok) => {
+                if (ok) close();
+              });
             }}
             label={t('common:actions.cancel')}
           />

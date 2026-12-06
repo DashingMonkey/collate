@@ -41,6 +41,7 @@ export const IPC_METHODS = [
   'snapshot.diff',
   'reviews.start',
   'reviews.startBatch',
+  'reviews.resume',
   'reviews.skip',
   'reviews.tasks',
   'reviews.cancel',

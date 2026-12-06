@@ -110,6 +110,7 @@ export interface ParamsMap {
     targets: { profileId: string; model?: string }[];
     skillId?: string;
   };
+  'reviews.resume': { taskId: string };
   'reviews.skip': WorkspaceParams & { repositories: RepoParams[] };
   'reviews.tasks': WorkspaceParams;
   'reviews.cancel': { taskId: string };
@@ -261,6 +262,7 @@ export interface Outputs {
   'snapshot.diff': Diff;
   'reviews.start': Task;
   'reviews.startBatch': Task[];
+  'reviews.resume': Task;
   'reviews.skip': { id: string; kind: string };
   'reviews.tasks': Task[];
   'reviews.cancel': null;

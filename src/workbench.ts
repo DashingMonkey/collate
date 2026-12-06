@@ -735,7 +735,10 @@ export function nextSessionFailures(
   workspaceId: string,
   task: Task,
 ): Record<string, Task> {
-  if (task.state === 'failed' && task.error?.message) {
+  if (
+    (task.state === 'failed' && task.error?.message) ||
+    (task.state === 'cancelled' && task.resumable === true)
+  ) {
     return { ...current, [workspaceId]: task };
   }
   if (!(workspaceId in current)) return current;
@@ -744,14 +747,15 @@ export function nextSessionFailures(
   return next;
 }
 
-/** 当前工作空间无报告时，仅当存在本会话内失败的审查任务才展示失败卡片。 */
+/** 当前工作空间无报告时，仅当存在本会话内失败或可继续的已停止审查任务才展示诊断/继续卡片。 */
 export function activeSessionFailure(
   sessionFailure: Task | null | undefined,
   hasReport: boolean,
 ): Task | null {
   if (hasReport || !sessionFailure) return null;
-  if (sessionFailure.state !== 'failed' || !sessionFailure.error?.message) return null;
-  return sessionFailure;
+  if (sessionFailure.state === 'failed' && sessionFailure.error?.message) return sessionFailure;
+  if (sessionFailure.state === 'cancelled' && sessionFailure.resumable === true) return sessionFailure;
+  return null;
 }
 
 export interface SelectedReportRef {
@@ -904,6 +908,14 @@ export function mergeTaskPreservingBatchMeta(
   incoming: Task,
   batchId: string,
 ): Task {
+  const isActiveOrDone = incoming.state === 'completed' || ACTIVE_REVIEW_STATES.includes(incoming.state);
+  const resumable = isActiveOrDone
+    ? undefined
+    : incoming.resumable !== undefined
+      ? incoming.resumable
+      : incoming.state === 'failed' || incoming.state === 'cancelled'
+        ? previous?.resumable
+        : undefined;
   return {
     ...previous,
     ...incoming,
@@ -915,6 +927,9 @@ export function mergeTaskPreservingBatchMeta(
     error: incoming.error ?? (incoming.state === 'failed' ? previous?.error : undefined),
     orchestration: incoming.orchestration ?? previous?.orchestration,
     usage: incoming.usage ?? previous?.usage,
+    toolCalls: incoming.toolCalls ?? previous?.toolCalls,
+    elapsedMs: incoming.elapsedMs ?? previous?.elapsedMs,
+    resumable,
   };
 }
 
@@ -966,6 +981,8 @@ export function syncBatchTrackerTasks(
       prev.orchestration === merged.orchestration &&
       prev.usage === merged.usage &&
       prev.toolCalls === merged.toolCalls &&
+      prev.elapsedMs === merged.elapsedMs &&
+      prev.resumable === merged.resumable &&
       prev.snapshotIds === merged.snapshotIds
     ) {
       continue;
@@ -1021,6 +1038,135 @@ export function batchReusableSnapshotIds(
     return fallbackReportSnapshots.map((s) => s.id);
   }
   return undefined;
+}
+
+/** 登记某一路失败/已停止任务的同任务断点续跑：原位保持 taskId 与卡片顺序并重新进入待观察队列。 */
+export function registerBatchResume(batch: SessionBatchTracker, resumed: Task): SessionBatchTracker {
+  const tid = resumed.taskId;
+  const prev = batch.tasksById[tid];
+  const nextOrder = batch.taskOrder.includes(tid) ? batch.taskOrder : [...batch.taskOrder, tid];
+  const nextPending = batch.pendingTaskIds.includes(tid)
+    ? batch.pendingTaskIds
+    : [...batch.pendingTaskIds, tid];
+  const nextCompletedByTask = { ...batch.completedByTask };
+  delete nextCompletedByTask[tid];
+  const nextSuperseded = batch.supersededTaskIds.filter((id) => id !== tid);
+  const merged: Task = {
+    ...mergeTaskPreservingBatchMeta(prev, resumed, batch.batchId),
+    state: resumed.state,
+    error: undefined,
+    reportId: null,
+    resumable: undefined,
+  };
+  return {
+    ...batch,
+    taskOrder: nextOrder,
+    pendingTaskIds: nextPending,
+    tasksById: {
+      ...batch.tasksById,
+      [tid]: merged,
+    },
+    completedByTask: nextCompletedByTask,
+    supersededTaskIds: nextSuperseded,
+  };
+}
+
+export type BatchToolbarTab =
+  | {
+      kind: 'report';
+      key: string;
+      model: string;
+      reportId: string;
+      taskId?: string;
+      state: 'completed';
+    }
+  | {
+      kind: 'task';
+      key: string;
+      model: string;
+      task: Task;
+      state: 'running' | 'failed' | 'cancelled';
+    };
+
+/**
+ * 统一构造顶部工具栏同批次模型切换标签：
+ * - 当前会话有批次跟踪器时，按原顺序合并已完成报告与失败/已停止/续跑中的模型；
+ * - 历史会话（无跟踪器）回退使用报告持久化字段 `batchReports`；
+ * - 仅在可见模型数 > 1 时展示。
+ */
+export function resolveBatchToolbarTabs(params: {
+  tracker?: SessionBatchTracker | null;
+  liveTasks?: readonly Task[];
+  reportBatchReports?: readonly { id: string; model: string }[] | null;
+}): BatchToolbarTab[] {
+  const { tracker, liveTasks, reportBatchReports } = params;
+  if (tracker) {
+    const visible = resolveBatchVisibleTasks(tracker, liveTasks);
+    const items: BatchToolbarTab[] = [];
+    const seenReportIds = new Set<string>();
+    for (const item of visible) {
+      if (item.state === 'completed' && item.reportId) {
+        seenReportIds.add(item.reportId);
+        items.push({
+          kind: 'report',
+          key: item.taskId,
+          model: item.model || item.taskId,
+          reportId: item.reportId,
+          taskId: item.taskId,
+          state: 'completed',
+        });
+      } else if (ACTIVE_REVIEW_STATES.includes(item.state)) {
+        items.push({
+          kind: 'task',
+          key: item.taskId,
+          model: item.model || item.taskId,
+          task: item,
+          state: 'running',
+        });
+      } else if (item.state === 'failed') {
+        items.push({
+          kind: 'task',
+          key: item.taskId,
+          model: item.model || item.taskId,
+          task: item,
+          state: 'failed',
+        });
+      } else if (item.state === 'cancelled') {
+        items.push({
+          kind: 'task',
+          key: item.taskId,
+          model: item.model || item.taskId,
+          task: item,
+          state: 'cancelled',
+        });
+      }
+    }
+    if (reportBatchReports) {
+      for (const sibling of reportBatchReports) {
+        if (!seenReportIds.has(sibling.id)) {
+          seenReportIds.add(sibling.id);
+          items.push({
+            kind: 'report',
+            key: sibling.id,
+            model: sibling.model,
+            reportId: sibling.id,
+            state: 'completed',
+          });
+        }
+      }
+    }
+    return items.length > 1 ? items : [];
+  }
+  if (reportBatchReports && reportBatchReports.length > 1) {
+    return reportBatchReports.map((sibling) => ({
+      kind: 'report' as const,
+      key: sibling.id,
+      model: sibling.model,
+      reportId: sibling.id,
+      state: 'completed' as const,
+    }));
+  }
+  return [];
 }
 
 /** 登记某一路失败/已停止任务的重试新任务：原位替换卡片顺序、隐藏旧任务并加入待观察列表。 */
@@ -1162,7 +1308,8 @@ export function settleSessionBatchTask(params: {
 
   const incompleteTasks = batchIncompleteTasks(nextBatch);
   const hasFailed = incompleteTasks.some((t) => t.state === 'failed');
-  const retainBatch = incompleteTasks.length > 0 && (liveReportIds.length > 0 || hasFailed);
+  const hasResumable = incompleteTasks.some((t) => t.resumable === true);
+  const retainBatch = incompleteTasks.length > 0 && (liveReportIds.length > 0 || hasFailed || hasResumable);
 
   return {
     kind: 'settled',

@@ -256,7 +256,7 @@ impl Service {
             | "profiles.secretMap"
             | "profiles.credential" => self.profiles(method, &p),
             "reviews.create" | "reviews.finish" | "reviews.fail" | "reviews.cancel"
-            | "reviews.inspect" | "reviews.listTasks" | "reviews.skip" => {
+            | "reviews.resume" | "reviews.inspect" | "reviews.listTasks" | "reviews.skip" => {
                 self.review_method(method, &p)
             }
             "reports.list"
@@ -1257,6 +1257,7 @@ pub const METHODS: &[&str] = &[
     "reviews.finish",
     "reviews.fail",
     "reviews.cancel",
+    "reviews.resume",
     "reviews.inspect",
     "reviews.listTasks",
     "reviews.skip",

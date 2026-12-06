@@ -3,6 +3,8 @@
   "actions": {
     "close": "Close",
     "cancel": "Cancel",
+    "confirm": "Confirm",
+    "discard": "Discard",
     "save": "Save",
     "delete": "Delete",
     "remove": "Remove",
@@ -10,7 +12,9 @@
     "edit": "Edit",
     "copy": "Copy",
     "done": "Done",
+    "continue": "Continue",
     "retry": "Retry",
+    "restartReview": "Restart Review",
     "back": "Back",
     "clear": "Clear",
     "undo": "Undo",
@@ -108,7 +112,9 @@
     "summaryTotal": "Total {{total}} tokens",
     "consumedPrefix": "Used",
     "consumedBeforeAbort": "Used {{total}} tokens before abort",
-    "consumedBeforeAbortSplit": " (Input {{input}} / Output {{output}})"
+    "consumedBeforeAbortSplit": " (Input {{input}} / Output {{output}})",
+    "ranBeforeAbort": "Ran {{duration}} before abort",
+    "ranBeforeStop": "Ran {{duration}} before stop"
   },
   "fatal": {
     "title": "Workbench temporarily unavailable",
@@ -119,5 +125,9 @@
     "regionLabel": "Notifications",
     "close": "Dismiss notification",
     "repeated": "Repeated {{count}} times"
+  },
+  "confirm": {
+    "title": "Confirm Action",
+    "discardTitle": "Discard Unsaved Changes"
   }
 }

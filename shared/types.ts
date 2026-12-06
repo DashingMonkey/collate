@@ -26,10 +26,21 @@ export type AccentTheme = 'copper' | 'cyan' | 'cobalt';
 export type Phase = 'staging' | 'review' | 'commit';
 export type ProfileAuthMode = 'stored' | 'env' | 'none';
 export type ProfileKeyStatus = 'ok' | 'none' | 'missing' | 'corrupt' | 'legacy';
+export type ThinkingMode = 'default' | 'enabled' | 'disabled' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ModelContextSource = 'remote' | 'custom';
+export interface ModelSettings {
+  contextTokens?: number;
+  contextSource?: ModelContextSource;
+  maxOutputTokens?: number;
+  thinking?: ThinkingMode;
+  toolsEnabled?: boolean;
+  maxConcurrency?: number;
+}
 export interface ProfileConfig {
   baseUrl: string;
   model: string;
   models?: string[];
+  modelSettings?: Record<string, ModelSettings>;
   presetId?: string;
   provider: 'deepseek' | 'glm' | 'compatible';
   authMode?: ProfileAuthMode;
@@ -37,9 +48,10 @@ export interface ProfileConfig {
   maxOutputTokens: number;
   maxInputBytes: number;
   maxToolCalls: number;
+  maxConcurrency?: number;
   timeoutSeconds: number;
   exclusions: string[];
-  thinking: 'default' | 'enabled' | 'disabled';
+  thinking: ThinkingMode;
 }
 export interface RemoteModelInfo {
   id: string;
@@ -180,6 +192,8 @@ export interface Task {
   snapshotIds?: string[];
   usage?: Record<string, unknown>;
   toolCalls?: number;
+  elapsedMs?: number;
+  resumable?: boolean;
   orchestration?: ReviewOrchestrationState;
 }
 export type SkillSource = 'folder' | 'zip' | 'git' | 'builtin' | 'custom';

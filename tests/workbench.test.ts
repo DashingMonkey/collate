@@ -52,6 +52,7 @@ import {
   positionContextMenu,
   pruneDeletedBatchReports,
   pushFailDetailText,
+  registerBatchResume,
   registerBatchRetry,
   reportDurationMs,
   reportFileStats,
@@ -67,6 +68,7 @@ import {
   resolveAccent,
   resolveActiveReportId,
   resolveAnchoredLineRange,
+  resolveBatchToolbarTabs,
   resolveBatchVisibleTasks,
   resolveCompletionSwitch,
   resolveHistoryExpandedRepos,
@@ -106,10 +108,15 @@ import {
 import {
   PROVIDER_PRESETS,
   buildPresetConfig,
+  deriveProviderInputBytes,
+  formatContextTokens,
   lookupModelSpec,
+  modelContextTokens,
   previewChatEndpoint,
   profileModels,
   recommendedBudgetForModel,
+  resolveEffectiveModelConfig,
+  sanitizeModelSettings,
 } from '../shared/models';
 import { graphRows } from '../src/graph';
 
@@ -607,6 +614,188 @@ describe('model presets and automatic context budgets', () => {
     expect(lookupModelSpec('deepseek-r1:32b')?.supportsThinking).toBe(true);
     expect(lookupModelSpec('glm-4.7-flash')?.supportsThinking).toBe(false);
   });
+
+  it('resolves per-model overrides cleanly without cross-model pollution', () => {
+    const baseCfg = {
+      model: 'google/gemini-4-neon',
+      models: [
+        'google/gemini-4-neon',
+        'deepseek/deepseek-chat',
+        'meta-llama/llama-3.3-70b-instruct',
+        'custom-local',
+      ],
+      maxOutputTokens: 32_768,
+      maxInputBytes: 200_000,
+      maxToolCalls: 48,
+      thinking: 'default' as const,
+      modelSettings: {
+        'meta-llama/llama-3.3-70b-instruct': {
+          contextTokens: 65_536,
+          contextSource: 'remote' as const,
+          toolsEnabled: false,
+        },
+        'custom-local': {
+          contextTokens: 32_768,
+          contextSource: 'custom' as const,
+          maxOutputTokens: 16_384,
+          thinking: 'enabled' as const,
+        },
+      },
+    };
+
+    // 1. 内置 128K/8K 模型不受同服务商 32K 输出模型污染
+    const ds = resolveEffectiveModelConfig(baseCfg, 'deepseek/deepseek-chat');
+    expect(ds.contextTokens).toBe(128_000);
+    expect(ds.contextSource).toBe('builtin');
+    expect(ds.maxOutputTokens).toBe(8_192);
+    expect(ds.outputSource).toBe('builtin');
+    expect(ds.toolsEnabled).toBe(true);
+    expect(ds.hasCustomOverride).toBe(false);
+
+    // 2. 远端持久化上下文 + 模型级禁用工具
+    const llama = resolveEffectiveModelConfig(baseCfg, 'meta-llama/llama-3.3-70b-instruct');
+    expect(llama.contextTokens).toBe(65_536);
+    expect(llama.contextSource).toBe('remote');
+    expect(llama.toolsEnabled).toBe(false);
+    expect(llama.hasCustomOverride).toBe(true);
+    expect(modelContextTokens(baseCfg, 'meta-llama/llama-3.3-70b-instruct')).toBe(65_536);
+
+    // 3. 纯远端上下文未改其他项时不算自定义覆盖
+    const remoteOnly = resolveEffectiveModelConfig(
+      {
+        ...baseCfg,
+        modelSettings: {
+          'meta-llama/llama-3.3-70b-instruct': {
+            contextTokens: 65_536,
+            contextSource: 'remote',
+          },
+        },
+      },
+      'meta-llama/llama-3.3-70b-instruct',
+    );
+    expect(remoteOnly.contextSource).toBe('remote');
+    expect(remoteOnly.hasCustomOverride).toBe(false);
+
+    // 4. 用户自定义模型覆盖
+    const custom = resolveEffectiveModelConfig(baseCfg, 'custom-local');
+    expect(custom.contextTokens).toBe(32_768);
+    expect(custom.contextSource).toBe('custom');
+    expect(custom.maxOutputTokens).toBe(16_384);
+    expect(custom.thinking).toBe('enabled');
+    expect(custom.hasCustomOverride).toBe(true);
+
+    // 5. sanitizeModelSettings 剔除已移除模型与空对象，并保留思考强度档位（含 xhigh / max）
+    const sanitized = sanitizeModelSettings(
+      {
+        'custom-local': { contextTokens: 32_768, contextSource: 'custom', thinking: 'xhigh' },
+        'removed-model': { contextTokens: 64_000 },
+        'deepseek/deepseek-chat': {},
+      },
+      baseCfg.models,
+    );
+    expect(sanitized).toEqual({
+      'custom-local': { contextTokens: 32_768, contextSource: 'custom', thinking: 'xhigh' },
+    });
+    expect(
+      resolveEffectiveModelConfig(
+        {
+          ...baseCfg,
+          modelSettings: { 'custom-local': { thinking: 'max' } },
+        },
+        'custom-local',
+      ).thinking,
+    ).toBe('max');
+
+    // 5b. maxConcurrency 继承、0（禁用子代理）覆盖、边界钳制与清理保留
+    const inheritedConc = resolveEffectiveModelConfig({ ...baseCfg, maxConcurrency: 2 }, 'custom-local');
+    expect(inheritedConc.maxConcurrency).toBe(2);
+    expect(inheritedConc.concurrencyOverridden).toBe(false);
+
+    const zeroOverride = resolveEffectiveModelConfig(
+      {
+        ...baseCfg,
+        maxConcurrency: 4,
+        modelSettings: { 'custom-local': { maxConcurrency: 0 } },
+      },
+      'custom-local',
+    );
+    expect(zeroOverride.maxConcurrency).toBe(0);
+    expect(zeroOverride.concurrencyOverridden).toBe(true);
+    expect(zeroOverride.hasCustomOverride).toBe(true);
+
+    const sanitizedConc = sanitizeModelSettings(
+      {
+        'custom-local': { maxConcurrency: 0 },
+        'deepseek/deepseek-chat': { maxConcurrency: 12 },
+      },
+      baseCfg.models,
+    );
+    expect(sanitizedConc).toEqual({
+      'custom-local': { maxConcurrency: 0 },
+      'deepseek/deepseek-chat': { maxConcurrency: 8 },
+    });
+
+    // 5c. 已知上下文下输出上限 >= 上下文时，前端与后端同步自适应钳制，未知上下文不误钳制
+    const clampedPreset = resolveEffectiveModelConfig(
+      {
+        ...baseCfg,
+        modelSettings: {
+          'custom-local': { contextTokens: 128_000, contextSource: 'custom', maxOutputTokens: 131_072 },
+        },
+      },
+      'custom-local',
+    );
+    expect(clampedPreset.maxOutputTokens).toBe(64_000);
+    expect(clampedPreset.outputClamped).toBe(true);
+
+    const clampedSmallLocal = resolveEffectiveModelConfig(
+      {
+        ...baseCfg,
+        maxOutputTokens: 16_384,
+        modelSettings: {
+          'custom-local': { contextTokens: 8_192, contextSource: 'custom' },
+        },
+      },
+      'custom-local',
+    );
+    expect(clampedSmallLocal.maxOutputTokens).toBe(4_096);
+    expect(clampedSmallLocal.outputClamped).toBe(true);
+
+    const unclampedFallbackCtx = resolveEffectiveModelConfig(
+      {
+        ...baseCfg,
+        modelSettings: {
+          'custom-local': { maxOutputTokens: 131_072 },
+        },
+      },
+      'custom-local',
+    );
+    expect(unclampedFallbackCtx.contextSource).toBe('fallback');
+    expect(unclampedFallbackCtx.maxOutputTokens).toBe(131_072);
+    expect(unclampedFallbackCtx.outputClamped).toBe(false);
+
+    // 6. 自动升级旧版低字节护栏并正确格式化十进制与二进制 K 档位
+    expect(deriveProviderInputBytes(baseCfg)).toBe(4_000_000);
+    expect(
+      deriveProviderInputBytes({
+        model: 'deepseek/deepseek-chat',
+        models: ['deepseek/deepseek-chat'],
+        maxInputBytes: 200_000,
+      }),
+    ).toBe(2_000_000);
+    expect(formatContextTokens(256)).toBe('256');
+    expect(formatContextTokens(4_096)).toBe('4K');
+    expect(formatContextTokens(8_192)).toBe('8K');
+    expect(formatContextTokens(16_384)).toBe('16K');
+    expect(formatContextTokens(32_768)).toBe('32K');
+    expect(formatContextTokens(65_536)).toBe('64K');
+    expect(formatContextTokens(128_000)).toBe('128K');
+    expect(formatContextTokens(131_072)).toBe('128K');
+    expect(formatContextTokens(256_000)).toBe('256K');
+    expect(formatContextTokens(262_144)).toBe('256K');
+    expect(formatContextTokens(512_000)).toBe('512K');
+    expect(formatContextTokens(1_000_000)).toBe('1M');
+  });
 });
 
 describe('color theme and accent resolution default to light and copper while preserving saved values', () => {
@@ -677,6 +866,10 @@ describe('session review failure state stays scoped to the current session', () 
     expect(activeSessionFailure(failedTask, false)).toBe(failedTask);
     expect(activeSessionFailure(failedTask, true)).toBeNull();
     expect(activeSessionFailure({ ...failedTask, state: 'cancelled' }, false)).toBeNull();
+    const resumableStop: Task = { ...failedTask, state: 'cancelled', error: null, resumable: true };
+    expect(activeSessionFailure(resumableStop, false)).toBe(resumableStop);
+    expect(activeSessionFailure(resumableStop, true)).toBeNull();
+    expect(nextSessionFailures({}, 'ws-a', resumableStop)['ws-a']).toBe(resumableStop);
   });
 
   it('tracks failures per workspace and clears them when a new review starts or finishes', () => {
@@ -2310,5 +2503,138 @@ describe('multi-model independent review selection and batch task helpers', () =
     expect(c2.completedCount).toBe(0);
     expect(c2.hasFailed).toBe(false);
     expect(c2.retainBatch).toBe(false);
+  });
+
+  it('builds unified top toolbar tabs for mixed completed/failed/stopped/resuming models and supports in-place resume', () => {
+    const tA: Task = {
+      taskId: 't-a',
+      workspaceId: 'ws-1',
+      batchId: 'batch-u',
+      profileId: 'p-1',
+      model: 'claude-sonnet-4',
+      state: 'running',
+      snapshotIds: ['snap-1'],
+    };
+    const tB: Task = {
+      taskId: 't-b',
+      workspaceId: 'ws-1',
+      batchId: 'batch-u',
+      profileId: 'p-2',
+      model: 'gemini-2.5-pro',
+      state: 'running',
+      snapshotIds: ['snap-1'],
+    };
+
+    let tracker = createSessionBatchTracker('batch-u', 'ws-1', [tA, tB]);
+    const stepA = settleSessionBatchTask({
+      batch: tracker,
+      item: { ...tA, state: 'completed', reportId: 'rep-a' },
+      workspaceTasks: [{ ...tA, state: 'completed', reportId: 'rep-a' }, tB],
+      focusedTaskId: 't-a',
+    });
+    expect(stepA.kind).toBe('running');
+    tracker = stepA.nextBatch;
+
+    const failedB: Task = {
+      ...tB,
+      state: 'failed',
+      resumable: true,
+      elapsedMs: 612_000,
+      toolCalls: 24,
+      error: { code: 'RATE_LIMITED', message: 'HTTP 429', retry: 'retryable' },
+    };
+    const settled = settleSessionBatchTask({
+      batch: tracker,
+      item: failedB,
+      workspaceTasks: [{ ...tA, state: 'completed', reportId: 'rep-a' }, failedB],
+      focusedTaskId: 't-a',
+    });
+    expect(settled.kind).toBe('settled');
+    if (settled.kind !== 'settled') throw new Error('expected settled');
+    expect(settled.retainBatch).toBe(true);
+
+    // 1 成功 + 1 报错：顶栏依然保留 2 个模型 Tab，不再退回独立横幅
+    const tabsAfterFail = resolveBatchToolbarTabs({
+      tracker: settled.nextBatch,
+      liveTasks: [{ ...tA, state: 'completed', reportId: 'rep-a' }, failedB],
+    });
+    expect(tabsAfterFail.map((tab) => [tab.kind, tab.model, tab.state])).toEqual([
+      ['report', 'claude-sonnet-4', 'completed'],
+      ['task', 'gemini-2.5-pro', 'failed'],
+    ]);
+
+    // 原位续跑 t-b：顺序不变、清除错误、进入 running
+    const resumed = registerBatchResume(settled.nextBatch, {
+      ...tB,
+      state: 'running',
+      elapsedMs: 612_000,
+    });
+    expect(resumed.taskOrder).toEqual(['t-a', 't-b']);
+    expect(resumed.pendingTaskIds).toEqual(['t-b']);
+    expect(resumed.tasksById['t-b'].error).toBeUndefined();
+    expect(resumed.tasksById['t-b'].elapsedMs).toBe(612_000);
+
+    const tabsWhileResuming = resolveBatchToolbarTabs({ tracker: resumed });
+    expect(tabsWhileResuming.map((tab) => [tab.kind, tab.model, tab.state])).toEqual([
+      ['report', 'claude-sonnet-4', 'completed'],
+      ['task', 'gemini-2.5-pro', 'running'],
+    ]);
+
+    // 续跑完成产出 rep-b -> 顶栏两份均为 report，retainBatch 收敛为 false
+    const finalSettle = settleSessionBatchTask({
+      batch: resumed,
+      item: { ...tB, state: 'completed', reportId: 'rep-b' },
+      workspaceTasks: [{ ...tB, state: 'completed', reportId: 'rep-b' }],
+      focusedTaskId: 't-b',
+    });
+    expect(finalSettle.kind).toBe('settled');
+    if (finalSettle.kind !== 'settled') throw new Error('expected settled');
+    expect(finalSettle.retainBatch).toBe(false);
+    expect(finalSettle.completedCount).toBe(2);
+
+    // 历史会话无 tracker 时回退使用 report.batchReports
+    const historyTabs = resolveBatchToolbarTabs({
+      tracker: null,
+      reportBatchReports: [
+        { id: 'rep-a', model: 'claude-sonnet-4' },
+        { id: 'rep-b', model: 'gemini-2.5-pro' },
+      ],
+    });
+    expect(historyTabs.map((tab) => [tab.kind, tab.model, tab.state])).toEqual([
+      ['report', 'claude-sonnet-4', 'completed'],
+      ['report', 'gemini-2.5-pro', 'completed'],
+    ]);
+
+    // 全部手动停止但带有断点（resumable: true）-> 保留批次视图以便继续
+    let stopTracker = createSessionBatchTracker('batch-stop', 'ws-1', [
+      { ...tA, batchId: 'batch-stop' },
+      { ...tB, batchId: 'batch-stop' },
+    ]);
+    const s1 = settleSessionBatchTask({
+      batch: stopTracker,
+      item: { ...tA, batchId: 'batch-stop', state: 'cancelled', resumable: true },
+      workspaceTasks: [
+        { ...tA, batchId: 'batch-stop', state: 'cancelled', resumable: true },
+        { ...tB, batchId: 'batch-stop', state: 'running' },
+      ],
+      focusedTaskId: 't-a',
+    });
+    stopTracker = s1.nextBatch;
+    const s2 = settleSessionBatchTask({
+      batch: stopTracker,
+      item: { ...tB, batchId: 'batch-stop', state: 'cancelled', resumable: true },
+      workspaceTasks: [
+        { ...tA, batchId: 'batch-stop', state: 'cancelled', resumable: true },
+        { ...tB, batchId: 'batch-stop', state: 'cancelled', resumable: true },
+      ],
+      focusedTaskId: 't-a',
+    });
+    expect(s2.kind).toBe('settled');
+    if (s2.kind !== 'settled') throw new Error('expected settled');
+    expect(s2.retainBatch).toBe(true);
+    expect(resolveBatchToolbarTabs({ tracker: s2.nextBatch }).map((tab) => tab.state)).toEqual([
+      'cancelled',
+      'cancelled',
+    ]);
   });
 });

@@ -1,14 +1,90 @@
 import type { TFunction } from 'i18next';
-import type { Profile, ProfileConfig } from './types';
+import type { ModelSettings, Profile, ProfileConfig, ThinkingMode } from './types';
 
 export const DEFAULT_EXCLUSIONS = ['.env*', '*.pem', '*.key', 'id_rsa', 'id_ed25519'];
 
 export const MAX_INPUT_BYTES_CEILING = 4_000_000;
 export const DEFAULT_MAX_INPUT_BYTES = 2_000_000;
+export const MAX_CONTEXT_TOKENS_CEILING = 10_000_000;
+export const MIN_CONTEXT_TOKENS = 4_096;
+export const DEFAULT_CONTEXT_TOKENS = 128_000;
 export const MAX_OUTPUT_TOKENS_CEILING = 131_072;
+export const MIN_OUTPUT_TOKENS = 256;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
 export const DEFAULT_MAX_TOOL_CALLS = 48;
+export const MIN_MAX_CONCURRENCY = 0;
+export const MAX_MAX_CONCURRENCY = 8;
+export const DEFAULT_MAX_CONCURRENCY = 4;
 export const DEFAULT_TIMEOUT_SECONDS = 240;
+
+export function normalizeMaxConcurrency(value: unknown, fallback = DEFAULT_MAX_CONCURRENCY): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(MIN_MAX_CONCURRENCY, Math.min(MAX_MAX_CONCURRENCY, Math.round(value)));
+}
+
+export const CONTEXT_TOKEN_PRESETS = [
+  { label: '128K', value: 128_000 },
+  { label: '256K', value: 256_000 },
+  { label: '512K', value: 512_000 },
+  { label: '1M', value: 1_000_000 },
+] as const;
+
+export const OUTPUT_TOKEN_PRESETS = [
+  { label: '16K', value: 16_384 },
+  { label: '32K', value: 32_768 },
+  { label: '64K', value: 65_536 },
+  { label: '128K', value: 131_072 },
+] as const;
+
+export const THINKING_MODES: readonly ThinkingMode[] = [
+  'default',
+  'enabled',
+  'disabled',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+export function isThinkingMode(value: unknown): value is ThinkingMode {
+  return typeof value === 'string' && (THINKING_MODES as readonly string[]).includes(value);
+}
+
+export function isThinkingActiveMode(mode: ThinkingMode): boolean {
+  return (
+    mode === 'enabled' ||
+    mode === 'low' ||
+    mode === 'medium' ||
+    mode === 'high' ||
+    mode === 'xhigh' ||
+    mode === 'max'
+  );
+}
+
+export type ThinkingEffortShortKey =
+  | 'settings:providers.thinkingLowShort'
+  | 'settings:providers.thinkingMediumShort'
+  | 'settings:providers.thinkingHighShort'
+  | 'settings:providers.thinkingXHighShort'
+  | 'settings:providers.thinkingMaxShort';
+
+export function thinkingEffortShortKey(mode: ThinkingMode): ThinkingEffortShortKey | null {
+  switch (mode) {
+    case 'low':
+      return 'settings:providers.thinkingLowShort';
+    case 'medium':
+      return 'settings:providers.thinkingMediumShort';
+    case 'high':
+      return 'settings:providers.thinkingHighShort';
+    case 'xhigh':
+      return 'settings:providers.thinkingXHighShort';
+    case 'max':
+      return 'settings:providers.thinkingMaxShort';
+    default:
+      return null;
+  }
+}
 
 export interface ModelSpec {
   id: string;
@@ -491,11 +567,199 @@ export function recommendedBudgetForModel(modelId: string, overrideContextTokens
 
 export function formatContextTokens(tokens?: number): string {
   if (!tokens || tokens <= 0) return '';
+  if (tokens < 1_000) {
+    return `${tokens}`;
+  }
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
     return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
   }
+  if (tokens % 1000 !== 0 && tokens % 1024 === 0 && tokens <= 262_144) {
+    return `${tokens / 1024}K`;
+  }
   return `${Math.round(tokens / 1000)}K`;
+}
+
+export type EffectiveValueSource = 'custom' | 'remote' | 'builtin' | 'fallback';
+
+export interface EffectiveModelConfig {
+  modelId: string;
+  contextTokens: number;
+  contextSource: EffectiveValueSource;
+  maxOutputTokens: number;
+  outputSource: EffectiveValueSource;
+  outputClamped: boolean;
+  thinking: ThinkingMode;
+  thinkingOverridden: boolean;
+  toolsEnabled: boolean;
+  toolsOverridden: boolean;
+  maxConcurrency: number;
+  concurrencyOverridden: boolean;
+  supportsThinking: boolean | null;
+  hasCustomOverride: boolean;
+  rawOverride?: ModelSettings;
+}
+
+/**
+ * 获取模型用于展示的已知上下文窗口（优先持久化的模型覆盖/远端元数据，再回退内置规格表）。
+ * 未知模型返回 `undefined`（展示层隐藏空标签，运行层再回退安全默认值）。
+ */
+export function modelContextTokens(
+  config: Pick<ProfileConfig, 'modelSettings'>,
+  modelId: string,
+): number | undefined {
+  const saved = config.modelSettings?.[modelId]?.contextTokens;
+  if (typeof saved === 'number' && saved > 0) return saved;
+  return lookupModelSpec(modelId)?.contextTokens;
+}
+
+/** 按「模型级覆盖 → 远端持久化元数据 → 内置模型规格 → 服务商/安全默认」解析单个模型的生效参数。 */
+export function resolveEffectiveModelConfig(
+  config: Pick<
+    ProfileConfig,
+    'modelSettings' | 'maxOutputTokens' | 'maxToolCalls' | 'maxConcurrency' | 'thinking'
+  >,
+  modelId: string,
+): EffectiveModelConfig {
+  const raw = config.modelSettings?.[modelId];
+  const spec = lookupModelSpec(modelId);
+
+  let contextTokens = DEFAULT_CONTEXT_TOKENS;
+  let contextSource: EffectiveValueSource = 'fallback';
+  if (typeof raw?.contextTokens === 'number' && raw.contextTokens > 0) {
+    contextTokens = raw.contextTokens;
+    contextSource = raw.contextSource === 'remote' ? 'remote' : 'custom';
+  } else if (spec?.contextTokens) {
+    contextTokens = spec.contextTokens;
+    contextSource = 'builtin';
+  }
+
+  let maxOutputTokens = config.maxOutputTokens > 0 ? config.maxOutputTokens : DEFAULT_MAX_OUTPUT_TOKENS;
+  let outputSource: EffectiveValueSource = 'fallback';
+  if (typeof raw?.maxOutputTokens === 'number' && raw.maxOutputTokens > 0) {
+    maxOutputTokens = raw.maxOutputTokens;
+    outputSource = 'custom';
+  } else if (spec?.maxOutputTokens) {
+    maxOutputTokens = spec.maxOutputTokens;
+    outputSource = 'builtin';
+  }
+
+  // 与后端 ProfileConfig::apply_model_settings 保持一致：已知上下文窗口时，输出上限须小于上下文。
+  let outputClamped = false;
+  if (contextSource !== 'fallback' && maxOutputTokens >= contextTokens) {
+    maxOutputTokens = Math.max(Math.floor(contextTokens / 2), MIN_OUTPUT_TOKENS);
+    outputClamped = true;
+  }
+
+  const thinking: ThinkingMode = raw?.thinking ?? config.thinking ?? 'default';
+  const thinkingOverridden = Boolean(raw?.thinking && raw.thinking !== 'default');
+
+  const providerToolsEnabled = (config.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS) > 0;
+  const toolsEnabled = typeof raw?.toolsEnabled === 'boolean' ? raw.toolsEnabled : providerToolsEnabled;
+  const toolsOverridden = typeof raw?.toolsEnabled === 'boolean';
+
+  const providerConcurrency = normalizeMaxConcurrency(config.maxConcurrency, DEFAULT_MAX_CONCURRENCY);
+  const concurrencyOverridden =
+    typeof raw?.maxConcurrency === 'number' && Number.isFinite(raw.maxConcurrency);
+  const maxConcurrency = concurrencyOverridden
+    ? normalizeMaxConcurrency(raw.maxConcurrency, providerConcurrency)
+    : providerConcurrency;
+
+  const hasCustomOverride =
+    contextSource === 'custom' ||
+    outputSource === 'custom' ||
+    Boolean(raw?.thinking) ||
+    toolsOverridden ||
+    concurrencyOverridden;
+
+  return {
+    modelId,
+    contextTokens,
+    contextSource,
+    maxOutputTokens,
+    outputSource,
+    outputClamped,
+    thinking,
+    thinkingOverridden,
+    toolsEnabled,
+    toolsOverridden,
+    maxConcurrency,
+    concurrencyOverridden,
+    supportsThinking: spec ? Boolean(spec.supportsThinking) : null,
+    hasCustomOverride,
+    rawOverride: raw,
+  };
+}
+
+/** 清理已移除模型的孤立条目以及空对象，保持落盘 JSON 紧凑。 */
+export function sanitizeModelSettings(
+  modelSettings: Record<string, ModelSettings> | undefined,
+  allowedModels: readonly string[],
+): Record<string, ModelSettings> | undefined {
+  if (!modelSettings) return undefined;
+  const allowed = new Set(allowedModels);
+  const next: Record<string, ModelSettings> = {};
+  for (const [id, entry] of Object.entries(modelSettings)) {
+    if (!allowed.has(id) || !entry) continue;
+    const cleaned: ModelSettings = {};
+    if (
+      typeof entry.contextTokens === 'number' &&
+      Number.isFinite(entry.contextTokens) &&
+      entry.contextTokens > 0
+    ) {
+      cleaned.contextTokens = Math.max(
+        MIN_CONTEXT_TOKENS,
+        Math.min(MAX_CONTEXT_TOKENS_CEILING, Math.round(entry.contextTokens)),
+      );
+      if (entry.contextSource === 'remote' || entry.contextSource === 'custom') {
+        cleaned.contextSource = entry.contextSource;
+      }
+    }
+    if (
+      typeof entry.maxOutputTokens === 'number' &&
+      Number.isFinite(entry.maxOutputTokens) &&
+      entry.maxOutputTokens > 0
+    ) {
+      cleaned.maxOutputTokens = Math.max(
+        MIN_OUTPUT_TOKENS,
+        Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.round(entry.maxOutputTokens)),
+      );
+    }
+    if (isThinkingMode(entry.thinking)) {
+      cleaned.thinking = entry.thinking;
+    }
+    if (typeof entry.toolsEnabled === 'boolean') {
+      cleaned.toolsEnabled = entry.toolsEnabled;
+    }
+    if (
+      typeof entry.maxConcurrency === 'number' &&
+      Number.isFinite(entry.maxConcurrency) &&
+      entry.maxConcurrency >= 0
+    ) {
+      cleaned.maxConcurrency = normalizeMaxConcurrency(entry.maxConcurrency);
+    }
+    if (Object.keys(cleaned).length > 0) {
+      next[id] = cleaned;
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+/**
+ * 为服务商级 `maxInputBytes` 兜底计算合理的本地 HTTP 请求体护栏（保证不为 0，
+ * 并自动升级旧版偏小配置，防止大上下文模型被旧的 200KB 硬上限误拦截）。
+ */
+export function deriveProviderInputBytes(
+  config: Pick<ProfileConfig, 'model' | 'models' | 'modelSettings' | 'maxInputBytes'>,
+): number {
+  const models = profileModels(config);
+  const maxCtx = models.reduce((acc, id) => {
+    const ctx = modelContextTokens(config, id) ?? 0;
+    return Math.max(acc, ctx);
+  }, 0);
+  const recommended = maxCtx >= 500_000 ? MAX_INPUT_BYTES_CEILING : DEFAULT_MAX_INPUT_BYTES;
+  const current = Number.isFinite(config.maxInputBytes) ? Math.round(config.maxInputBytes) : 0;
+  return Math.min(MAX_INPUT_BYTES_CEILING, Math.max(recommended, current));
 }
 
 export function formatBytes(bytes: number): string {
@@ -580,6 +844,7 @@ export function buildPresetConfig(
     maxInputBytes: budget.maxInputBytes,
     maxOutputTokens: budget.maxOutputTokens,
     maxToolCalls: DEFAULT_MAX_TOOL_CALLS,
+    maxConcurrency: DEFAULT_MAX_CONCURRENCY,
     timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
     exclusions: [...exclusions],
     thinking: 'default',

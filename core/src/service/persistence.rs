@@ -624,11 +624,13 @@ impl Service {
                 let name = string(p, "name")?;
                 let config = &p["config"];
                 // Defense in depth: persist only the supported non-secret configuration fields.
-                for k in config.as_object().ok_or_else(|| invalid("config"))?.keys() {
+                let config_obj = config.as_object().ok_or_else(|| invalid("config"))?;
+                for k in config_obj.keys() {
                     if ![
                         "baseUrl",
                         "model",
                         "models",
+                        "modelSettings",
                         "presetId",
                         "provider",
                         "authMode",
@@ -636,6 +638,7 @@ impl Service {
                         "maxOutputTokens",
                         "maxInputBytes",
                         "maxToolCalls",
+                        "maxConcurrency",
                         "timeoutSeconds",
                         "exclusions",
                         "thinking",
@@ -647,6 +650,83 @@ impl Service {
                             format!("不允许的配置字段 {k}"),
                         )
                         .with_params([("field", k.as_str())]));
+                    }
+                }
+                let is_valid_thinking = |val: &Value| {
+                    matches!(
+                        val.as_str(),
+                        Some(
+                            "default"
+                                | "enabled"
+                                | "disabled"
+                                | "low"
+                                | "medium"
+                                | "high"
+                                | "xhigh"
+                                | "max"
+                        )
+                    )
+                };
+                if let Some(thinking) = config_obj.get("thinking")
+                    && !thinking.is_null()
+                    && !is_valid_thinking(thinking)
+                {
+                    return Err(invalid("thinking"));
+                }
+                if let Some(max_concurrency) = config_obj.get("maxConcurrency")
+                    && !max_concurrency.is_null()
+                    && max_concurrency.as_u64().filter(|&n| n <= 8).is_none()
+                {
+                    return Err(invalid("maxConcurrency"));
+                }
+                if let Some(model_settings) = config_obj.get("modelSettings")
+                    && !model_settings.is_null()
+                {
+                    let map = model_settings
+                        .as_object()
+                        .ok_or_else(|| invalid("modelSettings"))?;
+                    for (model_id, entry) in map {
+                        if model_id.trim().is_empty() || model_id.len() > 200 {
+                            return Err(invalid("modelSettings"));
+                        }
+                        let entry_obj =
+                            entry.as_object().ok_or_else(|| invalid("modelSettings"))?;
+                        for (field, val) in entry_obj {
+                            match field.as_str() {
+                                "contextTokens" | "maxOutputTokens" => {
+                                    if val.as_u64().filter(|&n| n > 0).is_none() {
+                                        return Err(invalid("modelSettings"));
+                                    }
+                                }
+                                "contextSource" => {
+                                    if !matches!(val.as_str(), Some("remote" | "custom")) {
+                                        return Err(invalid("modelSettings"));
+                                    }
+                                }
+                                "thinking" => {
+                                    if !is_valid_thinking(val) {
+                                        return Err(invalid("modelSettings"));
+                                    }
+                                }
+                                "toolsEnabled" => {
+                                    if !val.is_boolean() {
+                                        return Err(invalid("modelSettings"));
+                                    }
+                                }
+                                "maxConcurrency" => {
+                                    if val.as_u64().filter(|&n| n <= 8).is_none() {
+                                        return Err(invalid("modelSettings"));
+                                    }
+                                }
+                                other => {
+                                    return Err(invalid_i18n(
+                                        "profiles.disallowedConfigField",
+                                        format!("不允许的配置字段 modelSettings.{other}"),
+                                    )
+                                    .with_params([("field", other)]));
+                                }
+                            }
+                        }
                     }
                 }
                 let t = now();

@@ -31,6 +31,7 @@ import {
   type SkillDependencyCheck,
 } from '../../shared/types';
 import { i18n } from '../i18n';
+import { confirmDialog } from './ConfirmDialog';
 import {
   MOTION_EASE,
   REDUCED_FADE_MS,
@@ -1004,11 +1005,18 @@ export function SkillsSettings() {
             onEdit={() => void openEditSkill(skill)}
             onPull={skill.source === 'git' ? () => void pullExisting(skill) : undefined}
             onRemove={() => {
-              if (confirm(t('settings:skills.removeConfirm', { name: skill.name })))
+              void confirmDialog({
+                title: t('common:actions.remove'),
+                message: t('settings:skills.removeConfirm', { name: skill.name }),
+                confirmLabel: t('common:actions.remove'),
+                tone: 'danger',
+              }).then((ok) => {
+                if (!ok) return;
                 void run(async () => {
                   await useApp.getState().removeSkill(skill.id);
                   useApp.getState().notify('success', t('settings:skills.removedToast'));
                 });
+              });
             }}
           />
         ))}

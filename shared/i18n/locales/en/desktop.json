@@ -62,6 +62,9 @@
     "analyzingCommit": "Analyzing commit changes",
     "exploringCodebase": "Exploring repository codebase",
     "analyzingSnapshot": "Analyzing frozen snapshot",
+    "resumingReview": "Continuing review",
+    "rateLimitRetrying": "Rate limited (429), retrying in {{seconds}}s ({{attempt}}/{{max}})…",
+    "rateLimitRetryingSoon": "Rate limited (429), retrying shortly ({{attempt}}/{{max}})…",
     "savingReport": "Saving report and evidence",
     "archived": "Archived",
     "readingDiff": "Reading diff · {{path}} (call #{{count}})",
@@ -97,7 +100,14 @@
     "subagentLeadDelegating": "Subagents investigating in parallel…",
     "subagentLeadVerifying": "Reviewing subagent evidence and synthesizing report",
     "subagentRunningProgress": "Subagents investigating · {{done}}/{{total}} done",
-    "subagentLaneDone": "Finished · {{files}} files read"
+    "subagentLaneDone": "Finished · {{files}} files read",
+    "subagentLaneQueued": "Queued for concurrency slot…",
+    "subagentLanePaused": "Paused, waiting to continue",
+    "subagentLaneResuming": "Resuming investigation…",
+    "subagentLaneSkipped": "Subagents disabled, skipped",
+    "waitingConcurrencySlot": "Waiting for provider concurrency slot…",
+    "waitingRateLimitCooldown": "Rate-limit cooldown, waiting ~{{seconds}}s…",
+    "waitingRateLimitCooldownSoon": "Rate-limit cooldown ending shortly…"
   },
   "reportAudit": {
     "heading": "Verification Scope Recorded by App",
@@ -120,6 +130,7 @@
     "omittedTruncated": "Single file exceeds text read limit",
     "duplicateToolCallNotice": "An identical tool call has already been executed. Continue inspecting other files or produce the final review report based on existing evidence.",
     "subagentLimitNotice": "Subagent dispatch limit ({{limit}}) reached for this review. Proceed using collected evidence or direct read-only tools to verify and produce the final report.",
+    "subagentDisabledNotice": "Subagent dispatch is disabled for this model (max concurrency = 0). Inspect directly with read-only tools and output the final report.",
     "loopGuardNotice": "Duplicate-call loop guard triggered and tools are now disabled. Summarize the evidence collected so far and output the complete review report immediately.",
     "loopGuardWrapUpPrompt": "Repeated identical read-only tool calls were detected across consecutive rounds, so tools have been disabled automatically. Do not attempt further tool calls or emit any raw tool-call/DSML/XML markup; immediately output the final result based on the evidence collected above.",
     "roundLimitNotice": "Safety round limit reached and tools are now disabled. Summarize the evidence collected so far and output the complete review report immediately.",
