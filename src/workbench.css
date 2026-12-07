@@ -275,6 +275,8 @@
   cursor: col-resize;
   z-index: 30;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .resizer::after {
   content: '';
@@ -783,7 +785,6 @@
   background: var(--accentbg);
   border-color: var(--accent-border);
   color: var(--accent);
-  font-weight: 600;
 }
 .repo-tab .rt-dot {
   width: 6px;
@@ -990,6 +991,8 @@
   position: relative;
   z-index: 12;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
   outline: none;
 }
 .history-pane-sash::after {
@@ -1795,6 +1798,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   position: relative;
   overscroll-behavior: contain;
 }
@@ -2579,12 +2583,75 @@
 }
 .report-meta {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: 8px;
   padding-bottom: 18px;
   border-bottom: 1px solid var(--line);
   margin-bottom: 22px;
+}
+.report-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 22px;
+}
+.model-meta-pill {
+  border: 1px solid var(--line-mid);
+  cursor: default;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+.model-meta-pill:hover,
+.model-meta-pill.open,
+.model-meta-pill:focus-visible {
+  background: var(--pop);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.model-meta-pop {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 1000;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 8px 11px;
+  border: 1px solid var(--border-float);
+  border-radius: var(--r-md);
+  background: var(--pop);
+  color: var(--ink);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  animation: fade-in 0.12s ease both;
+}
+.model-meta-pop-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+}
+.model-meta-pop-label {
+  color: var(--muted);
+  flex: none;
+}
+.model-meta-pop-val {
+  color: var(--ink);
+  font-weight: 500;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-meta-pop-val.accent {
+  color: var(--accent);
 }
 
 /* ---------- Token 用量胶囊与明细浮层 ---------- */
@@ -2890,6 +2957,7 @@
   width: 100%;
   height: 100%;
   user-select: none;
+  -webkit-user-select: none;
 }
 .diagram-stage {
   width: 100%;
@@ -3495,11 +3563,15 @@
 
 /* ---------- 浮动非模态 Diff 抽屉 ---------- */
 .diff-layer {
+  --diff-avail: calc(100% - 48px - var(--left-w, 332px) - 16px);
   position: absolute;
   inset: 0;
   z-index: 35;
   pointer-events: none;
   overflow: hidden;
+}
+.shell.hidden .diff-layer {
+  --diff-avail: calc(100% - 64px);
 }
 .diff-backdrop {
   position: absolute;
@@ -3518,7 +3590,11 @@
   position: absolute;
   top: 8px;
   bottom: 8px;
-  width: min(var(--diff-width), calc(100% - 48px - var(--left-w, 332px) - 16px));
+  width: clamp(
+    min(420px, var(--diff-avail)),
+    calc(var(--diff-avail) * var(--diff-ratio, 1)),
+    var(--diff-avail)
+  );
   min-width: 0;
   pointer-events: auto;
   background: var(--bg);
@@ -3528,13 +3604,15 @@
   overflow: hidden;
   animation: drawer-in 0.18s cubic-bezier(0.32, 0.72, 0, 1) both;
 }
+.diff-float.is-resizing .preview {
+  pointer-events: none;
+}
 .from-left .diff-float {
   left: calc(48px + var(--left-w, 332px) + 8px);
   --drawer-shift: -22px;
 }
 .shell.hidden .from-left .diff-float {
   left: 56px;
-  width: min(var(--diff-width), calc(100% - 64px));
 }
 .from-right .diff-float {
   right: 8px;
@@ -3709,6 +3787,8 @@
   cursor: col-resize;
   z-index: 25;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .diff-resizer::after {
   content: '';

@@ -254,7 +254,12 @@ export function Preview({
   open?: (target: PreviewTarget) => void;
 }) {
   const { t } = useTranslation(['workbench', 'common']);
-  const [data, setData] = useState<Diff | Content | ReportData | null>(null),
+  const [loaded, setLoaded] = useState<{
+      key: string;
+      title: string;
+      data: Diff | Content | ReportData;
+    } | null>(null),
+    [loading, setLoading] = useState(false),
     [error, setError] = useState(''),
     [inline, setInline] = useState(false),
     [collapseUnchanged, setCollapseUnchanged] = useState(true),
@@ -279,15 +284,19 @@ export function Preview({
   );
   const prevContentKeyRef = useRef<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const data = loaded?.data ?? null;
+  const isDataCurrent = loaded?.key === contentKey;
+  const activeLanguageTitle = loaded?.title ?? target.title;
   useEffect(() => {
     const current = targetRef.current;
     const isTargetChanged = prevContentKeyRef.current !== contentKey;
     prevContentKeyRef.current = contentKey;
     let active = true;
-    // 仅在切换目标文件时清空编辑器与光标状态；同一文件因仓库 fingerprint 变动触发静默刷新，保留滚动与选区。
+    // 切换目标文件时保留已有编辑器内容直到新内容就绪，避免卸载重装 Monaco 造成抽屉闪白抖动；
+    // 同一文件因仓库 fingerprint 变动触发静默刷新，保留滚动与选区。
     if (isTargetChanged) {
-      setData(null);
       setError('');
+      setLoading(true);
       changeIndexRef.current = -1;
       setChangeIndex(-1);
       setChangeTotal(null);
@@ -331,30 +340,46 @@ export function Preview({
       .then((result) => {
         if (!active) return;
         setError('');
-        setData((prev) => {
+        setLoading(false);
+        setLoaded((prev) => {
           if (
             !isTargetChanged &&
             prev &&
-            'before' in prev &&
+            prev.key === contentKey &&
+            'before' in prev.data &&
             'before' in result &&
-            prev.path === result.path &&
-            prev.oldPath === result.oldPath &&
-            prev.before.kind === result.before.kind &&
-            prev.after.kind === result.after.kind &&
-            prev.before.text === result.before.text &&
-            prev.after.text === result.after.text &&
-            prev.before.binary === result.before.binary &&
-            prev.after.binary === result.after.binary &&
-            prev.before.truncated === result.before.truncated &&
-            prev.after.truncated === result.after.truncated
+            prev.data.path === result.path &&
+            prev.data.oldPath === result.oldPath &&
+            prev.data.before.kind === result.before.kind &&
+            prev.data.after.kind === result.after.kind &&
+            prev.data.before.text === result.before.text &&
+            prev.data.after.text === result.after.text &&
+            prev.data.before.binary === result.before.binary &&
+            prev.data.after.binary === result.after.binary &&
+            prev.data.before.truncated === result.before.truncated &&
+            prev.data.after.truncated === result.after.truncated
           ) {
             return prev;
           }
-          return result;
+          return { key: contentKey, title: current.title, data: result };
         });
+        if (
+          isTargetChanged &&
+          !(current.kind === 'reportFile' || current.kind === 'snapshot' ? current.line : undefined)
+        ) {
+          window.requestAnimationFrame(() => {
+            if (!active) return;
+            diffRef.current?.getOriginalEditor().setScrollTop(0);
+            diffRef.current?.getModifiedEditor().setScrollTop(0);
+            editorRef.current?.setScrollTop(0);
+          });
+        }
       })
       .catch((e) => {
-        if (active) setError(formatAppError(e, i18n.t));
+        if (active) {
+          setLoading(false);
+          setError(formatAppError(e, i18n.t));
+        }
       });
     return () => {
       active = false;
@@ -434,7 +459,7 @@ export function Preview({
   const jumpNonce = target.kind === 'reportFile' || target.kind === 'snapshot' ? target.jumpNonce : undefined;
 
   const resolvedJump = useMemo<ResolvedLineRange | null>(() => {
-    if (!jumpLine || !data || 'rawMarkdown' in data) return null;
+    if (!isDataCurrent || !jumpLine || !data || 'rawMarkdown' in data) return null;
     if (target.kind === 'reportFile' && !('before' in data) && !data.binary && data.kind !== 'absent') {
       return resolveAnchoredLineRange(data.text ?? '', jumpLine, jumpEndLine, jumpAnchors);
     }
@@ -442,7 +467,7 @@ export function Preview({
       return resolveAnchoredLineRange(data.after.text ?? '', jumpLine, jumpEndLine);
     }
     return null;
-  }, [data, isTextDiff, target.kind, jumpLine, jumpEndLine, jumpAnchors]);
+  }, [isDataCurrent, data, isTextDiff, target.kind, jumpLine, jumpEndLine, jumpAnchors]);
 
   // 统一处理单文件编辑器与 Diff 编辑器的首次跳转、同文件二次跳转和行范围装饰高亮。
   useEffect(() => {
@@ -505,6 +530,7 @@ export function Preview({
                   : t('workbench:preview.pillReadonly')}
         </span>
         <strong title={target.title}>{target.title}</strong>
+        {loading && data && <span className="mini-spinner" aria-hidden="true" />}
         {resolvedJump && (
           <span className="pill mono">
             {resolvedJump.endLine > resolvedJump.startLine
@@ -638,7 +664,7 @@ export function Preview({
                 );
               }}
               theme={editorTheme}
-              language={language(target.title)}
+              language={language(activeLanguageTitle)}
               original={data.before.text ?? ''}
               modified={data.after.text ?? ''}
               options={{
@@ -696,7 +722,7 @@ export function Preview({
               );
             }}
             theme={editorTheme}
-            language={language(target.title)}
+            language={language(activeLanguageTitle)}
             value={data.text ?? ''}
             options={{
               readOnly: true,

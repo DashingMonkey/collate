@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   applyFloatingIndicator,
   applyStretchClip,
+  beginResizeDrag,
   computeFlipOriginDelta,
   computeFloatingMenuLayout,
   computeInsetClip,
@@ -259,5 +260,36 @@ describe('motion helpers', () => {
     const leftChild = { offsetLeft: 10, offsetWidth: 80 } as unknown as HTMLElement;
     scrollChildIntoViewX(container, leftChild, { padding: 8, smooth: false });
     expect(container.scrollLeft).toBe(2);
+  });
+
+  it('beginResizeDrag 锁定全局防选字与边界光标，并支持重复 end() 幂等与引用计数清理', () => {
+    const dataset: Record<string, string | undefined> = {};
+    const removeAllRanges = vi.fn();
+    vi.stubGlobal('document', { documentElement: { dataset } });
+    vi.stubGlobal('window', {
+      getSelection: () => ({ isCollapsed: false, removeAllRanges }),
+    });
+    try {
+      const lock1 = beginResizeDrag('col');
+      expect(dataset.resizing).toBe('col');
+      expect(removeAllRanges).toHaveBeenCalledTimes(1);
+
+      lock1.setCursor('col-w');
+      expect(dataset.resizing).toBe('col-w');
+
+      const lock2 = beginResizeDrag('row');
+      expect(dataset.resizing).toBe('row');
+
+      // 先释放 lock1（以及重复调用 end），因 lock2 仍在活动中不应提前清除标记
+      lock1.end();
+      lock1.end();
+      lock1.setCursor('col-e');
+      expect(dataset.resizing).toBe('row');
+
+      lock2.end();
+      expect(dataset.resizing).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

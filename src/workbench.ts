@@ -16,8 +16,9 @@ import type {
   RepositoryTree,
   Snapshot,
   Task,
+  ThinkingMode,
 } from '../shared/types';
-import { profileModels } from '../shared/models';
+import { isThinkingMode, profileModels } from '../shared/models';
 
 export type { AccentTheme, ColorTheme };
 
@@ -573,6 +574,12 @@ export function reportSkillName(report: { metadata?: Record<string, unknown> }, 
   const raw = report.metadata?.skillName;
   if (typeof raw === 'string' && raw.trim()) return raw.trim();
   return t ? t('workbench:workbench.defaultBuiltinSkill') : '默认审查（内置）';
+}
+
+/** 读取本次审查实际生效的思考模式与强度（历史未记录该字段的报告返回 null）。 */
+export function reportThinkingMode(report: { metadata?: Record<string, unknown> }): ThinkingMode | null {
+  const raw = report.metadata?.thinking;
+  return isThinkingMode(raw) ? raw : null;
 }
 
 /** 读取本次审查实际派发的子代理数量（无多代理协同则返回 0）。 */
@@ -1833,4 +1840,87 @@ export function shouldAutoLoadHistoryPage(params: {
 }): boolean {
   const { hasCursor, loading, loadedCount, hasError, autoLimit = HISTORY_AUTO_LOAD_LIMIT } = params;
   return hasCursor && !loading && !hasError && loadedCount < autoLimit;
+}
+
+export const DIFF_DRAWER_MIN_WIDTH = 420;
+export const DIFF_DRAWER_FULL_SNAP_PX = 8;
+
+/**
+ * 将 Diff 抽屉的期望像素宽度转换为相对当前可用工作台宽度的安全占比（参考 VS Code SplitView / react-resizable-panels）：
+ * - 取消 960px / 1600px 写死上限，窗口放大时按当前占比同步变宽；
+ * - 接近满宽时吸附为 1（自动填满可用区），同时返回是否触达最小/最大边界供光标反馈使用。
+ */
+export function clampDiffDrawerRatio(params: {
+  desiredPx: number;
+  availablePx: number;
+  minPx?: number;
+  snapPx?: number;
+}): { ratio: number; widthPx: number; boundary: 'none' | 'min' | 'max' } {
+  const { desiredPx, availablePx, minPx = DIFF_DRAWER_MIN_WIDTH, snapPx = DIFF_DRAWER_FULL_SNAP_PX } = params;
+  if (!Number.isFinite(availablePx) || availablePx <= 0) {
+    return { ratio: 1, widthPx: 0, boundary: 'max' };
+  }
+  const safeMin = Math.min(minPx, availablePx);
+  if (!Number.isFinite(desiredPx)) {
+    return { ratio: 1, widthPx: availablePx, boundary: 'max' };
+  }
+  if (desiredPx <= safeMin) {
+    const ratio = safeMin / availablePx;
+    return {
+      ratio: Number(ratio.toFixed(4)),
+      widthPx: safeMin,
+      boundary: safeMin >= availablePx ? 'max' : 'min',
+    };
+  }
+  if (desiredPx >= availablePx - snapPx) {
+    return { ratio: 1, widthPx: availablePx, boundary: 'max' };
+  }
+  return {
+    ratio: Number((desiredPx / availablePx).toFixed(4)),
+    widthPx: desiredPx,
+    boundary: 'none',
+  };
+}
+
+/** 键盘左右方向键微调 Diff 抽屉比例：自动按抽屉滑出方向（左侧/右侧）统一“往外推更宽、往里收更窄”的直觉。 */
+export function stepDiffDrawerRatio(params: {
+  ratio: number;
+  availablePx: number;
+  origin: 'left' | 'right';
+  key: 'ArrowLeft' | 'ArrowRight';
+  stepPx?: number;
+  minPx?: number;
+}): number {
+  const { ratio, availablePx, origin, key, stepPx = 32, minPx = DIFF_DRAWER_MIN_WIDTH } = params;
+  if (!Number.isFinite(availablePx) || availablePx <= 0) return 1;
+  const dir = (key === 'ArrowRight' ? 1 : -1) * (origin === 'left' ? 1 : -1);
+  const currentPx = Math.max(Math.min(minPx, availablePx), Math.min(availablePx, ratio * availablePx));
+  return clampDiffDrawerRatio({
+    desiredPx: currentPx + dir * stepPx,
+    availablePx,
+    minPx,
+    snapPx: 0,
+  }).ratio;
+}
+
+/** 维护同批次报告的 LRU 保活 ID 列表：仅保留仍属于当前批次的已访问报告，上限外淘汰最久未看的项。 */
+export function touchReportKeepAlive(
+  current: readonly string[],
+  activeId: string | null,
+  allowedIds: ReadonlySet<string> | null,
+  maxCount = 6,
+): string[] {
+  const filtered = allowedIds ? current.filter((id) => allowedIds.has(id)) : [];
+  if (!activeId || (allowedIds && !allowedIds.has(activeId))) {
+    if (filtered.length === current.length && filtered.every((id, idx) => id === current[idx])) {
+      return current as string[];
+    }
+    return filtered;
+  }
+  const withoutActive = filtered.filter((id) => id !== activeId);
+  const next = [...withoutActive, activeId].slice(-Math.max(1, maxCount));
+  if (next.length === current.length && next.every((id, idx) => id === current[idx])) {
+    return current as string[];
+  }
+  return next;
 }

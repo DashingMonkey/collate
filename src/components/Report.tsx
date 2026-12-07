@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -64,9 +65,16 @@ import {
   reportSkillName,
   reportSubagentCount,
   reportTargetMeta,
+  reportThinkingMode,
   reportTitle,
 } from '../workbench';
-import type { PreviewTarget, Report as ReportData, ReportOrchestrationMeta } from '../../shared/types';
+import { isThinkingActiveMode, thinkingModeLabelKey } from '../../shared/models';
+import type {
+  PreviewTarget,
+  Report as ReportData,
+  ReportOrchestrationMeta,
+  ThinkingMode,
+} from '../../shared/types';
 import { TokenUsagePill } from './TokenUsagePill';
 
 let rendering = Promise.resolve();
@@ -167,10 +175,13 @@ function DiagramViewport({
     [fullscreen, baseBox, viewport.w],
   );
 
-  // 仅当净化后的 SVG 文本变化时写入 DOM，并重置相机到居中适配态。
+  const appliedSvgRef = useRef<string | null>(null);
+  // 仅当净化后的 SVG 文本变化时写入 DOM，并重置相机到居中适配态（React Activity 切回显隐时保留缩放与平移状态）。
   useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    if (appliedSvgRef.current === preparedSvg && svgElRef.current?.isConnected) return;
+    appliedSvgRef.current = preparedSvg;
     host.innerHTML = preparedSvg;
     svgElRef.current = host.querySelector('svg');
     const resetCam = centeredCamera(baseBox);
@@ -277,6 +288,7 @@ function DiagramViewport({
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
+    event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = { pointerId: event.pointerId, lastX: event.clientX, lastY: event.clientY };
     setDragging(true);
@@ -602,17 +614,28 @@ const Diagram = memo(function Diagram({ source }: { source: string }) {
   const selectedModel = useApp((s) => s.selectedModel);
   const setError = useApp((s) => s.setError);
   const notify = useApp((s) => s.notify);
-  const [repairedSource, setRepairedSource] = useState<string | null>(
-    () => diagramRepairCache.get(source) ?? null,
-  );
+  const [repairedState, setRepairedState] = useState<{ source: string; repaired: string | null }>(() => ({
+    source,
+    repaired: diagramRepairCache.get(source) ?? null,
+  }));
   const [repairing, setRepairing] = useState(false);
   const [syntaxErrorDetail, setSyntaxErrorDetail] = useState('');
   const repairSeqRef = useRef(0);
+  const repairedSource =
+    repairedState.source === source ? repairedState.repaired : (diagramRepairCache.get(source) ?? null);
   const activeSource = repairedSource ?? source;
   const sanitizedActive = useMemo(() => sanitizeMermaidSource(activeSource), [activeSource]);
   const cacheKey = `${theme}:${accent}:${activeSource}`;
-  const [svg, setSvg] = useState(() => diagramSvgCache.get(cacheKey) ?? '');
-  const [errorReason, setErrorReason] = useState<'unsafe' | 'too_large' | 'empty' | 'syntax' | null>(null);
+  const cachedSvg = diagramSvgCache.get(cacheKey) ?? '';
+  const [renderedSvg, setRenderedSvg] = useState<{ key: string; svg: string } | null>(() =>
+    cachedSvg ? { key: cacheKey, svg: cachedSvg } : null,
+  );
+  const svg = cachedSvg || (renderedSvg?.key === cacheKey ? renderedSvg.svg : '');
+  const [errorState, setErrorState] = useState<{
+    key: string;
+    reason: 'unsafe' | 'too_large' | 'empty' | 'syntax';
+  } | null>(null);
+  const errorReason = errorState?.key === cacheKey ? errorState.reason : null;
   const [fullscreen, setFullscreen] = useState(false);
   const diagramRef = useRef<HTMLDivElement>(null);
   const [sourceRect, setSourceRect] = useState<{
@@ -625,7 +648,7 @@ const Diagram = memo(function Diagram({ source }: { source: string }) {
   } | null>(null);
   useEffect(() => {
     repairSeqRef.current += 1;
-    setRepairedSource(diagramRepairCache.get(source) ?? null);
+    setRepairedState({ source, repaired: diagramRepairCache.get(source) ?? null });
     setRepairing(false);
     return () => {
       repairSeqRef.current += 1;
@@ -635,30 +658,31 @@ const Diagram = memo(function Diagram({ source }: { source: string }) {
     let alive = true;
     const cached = diagramSvgCache.get(cacheKey);
     if (cached) {
-      setSvg(cached);
-      setErrorReason(null);
+      setRenderedSvg((prev) =>
+        prev?.key === cacheKey && prev.svg === cached ? prev : { key: cacheKey, svg: cached },
+      );
+      setErrorState(null);
       setSyntaxErrorDetail('');
       return;
     }
-    setSvg('');
-    setErrorReason(null);
+    setErrorState(null);
     setSyntaxErrorDetail('');
     setFullscreen(false);
     if (!sanitizedActive.ok) {
-      setErrorReason(sanitizedActive.reason);
+      setErrorState({ key: cacheKey, reason: sanitizedActive.reason });
       return;
     }
     void renderMermaidToSafeSvg(sanitizedActive.source, theme, accent, () => alive)
       .then((rendered) => {
         if (!alive || !rendered) return;
         cacheDiagramSvg(cacheKey, rendered.svg);
-        setSvg(rendered.svg);
+        setRenderedSvg({ key: cacheKey, svg: rendered.svg });
       })
       .catch((err) => {
         if (alive) {
           const detail = err instanceof Error ? err.message : String(err ?? '');
           setSyntaxErrorDetail(detail.slice(0, 1200));
-          setErrorReason('syntax');
+          setErrorState({ key: cacheKey, reason: 'syntax' });
         }
       });
     return () => {
@@ -700,7 +724,7 @@ const Diagram = memo(function Diagram({ source }: { source: string }) {
       if (!probed || seq !== repairSeqRef.current) return;
       cacheDiagramSvg(`${theme}:${accent}:${probed.resolvedSource}`, probed.svg);
       cacheDiagramRepair(source, probed.resolvedSource);
-      setRepairedSource(probed.resolvedSource);
+      setRepairedState({ source, repaired: probed.resolvedSource });
     } catch (error) {
       if (seq === repairSeqRef.current) setError(error);
     } finally {
@@ -964,6 +988,142 @@ export function Markdown({
     </div>
   );
 }
+const MODEL_TIP_MARGIN = 8;
+const MODEL_TIP_OFFSET = 6;
+const MODEL_TIP_EST_WIDTH = 248;
+
+function clampModelTipCoords(anchor: DOMRect, width: number, height: number): { left: number; top: number } {
+  const left = Math.max(
+    MODEL_TIP_MARGIN,
+    Math.min(anchor.left, window.innerWidth - width - MODEL_TIP_MARGIN),
+  );
+  const fitsBelow = anchor.bottom + MODEL_TIP_OFFSET + height <= window.innerHeight - MODEL_TIP_MARGIN;
+  const top =
+    fitsBelow || anchor.top < height + MODEL_TIP_OFFSET + MODEL_TIP_MARGIN
+      ? Math.min(
+          anchor.bottom + MODEL_TIP_OFFSET,
+          Math.max(MODEL_TIP_MARGIN, window.innerHeight - height - MODEL_TIP_MARGIN),
+        )
+      : Math.max(MODEL_TIP_MARGIN, anchor.top - height - MODEL_TIP_OFFSET);
+  return { left, top };
+}
+
+/** 报告元信息中的模型标签：悬停或聚焦时展示当时生效的思考模式与强度快照（旧报告无记录时保持静默）。 */
+function ModelMetaPill({ model, thinking }: { model: string; thinking: ThinkingMode | null }) {
+  const { t } = useTranslation(['workbench', 'settings']);
+  const tipId = useId();
+  const triggerRef = useRef<HTMLSpanElement>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [coords, setCoords] = useState<{ left: number; top: number }>({
+    left: MODEL_TIP_MARGIN,
+    top: MODEL_TIP_MARGIN,
+  });
+
+  const show = useCallback((el: HTMLElement) => {
+    const bounds = el.getBoundingClientRect();
+    setCoords({
+      left: Math.max(
+        MODEL_TIP_MARGIN,
+        Math.min(bounds.left, window.innerWidth - MODEL_TIP_EST_WIDTH - MODEL_TIP_MARGIN),
+      ),
+      top: bounds.bottom + MODEL_TIP_OFFSET,
+    });
+    setOpen(true);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open || !thinking) return;
+    const node = tipRef.current;
+    const trigger = triggerRef.current;
+    if (!node || !trigger) return;
+    if (typeof node.showPopover === 'function') {
+      try {
+        if (!node.matches(':popover-open')) node.showPopover();
+      } catch {
+        /* 退化为普通 fixed 定位 */
+      }
+    }
+    const anchor = trigger.getBoundingClientRect();
+    const box = node.getBoundingClientRect();
+    if (box.width > 0 && box.height > 0) {
+      setCoords(clampModelTipCoords(anchor, box.width, box.height));
+    }
+    return () => {
+      if (typeof node.hidePopover === 'function') {
+        try {
+          if (node.matches(':popover-open')) node.hidePopover();
+        } catch {
+          /* 节点已断开或关闭 */
+        }
+      }
+    };
+  }, [open, thinking, model]);
+
+  useEffect(() => {
+    if (!open) return;
+    const hide = () => setOpen(false);
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('resize', hide);
+    return () => {
+      window.removeEventListener('scroll', hide, true);
+      window.removeEventListener('resize', hide);
+    };
+  }, [open]);
+
+  if (!thinking) {
+    return <span className="pill mono">{model}</span>;
+  }
+
+  const thinkingActive = isThinkingActiveMode(thinking);
+  const thinkingLabel = t(thinkingModeLabelKey(thinking));
+
+  return (
+    <span
+      ref={triggerRef}
+      className={`pill mono model-meta-pill${open ? ' open' : ''}`}
+      tabIndex={0}
+      aria-describedby={open ? tipId : undefined}
+      onMouseEnter={(event) => show(event.currentTarget)}
+      onMouseLeave={(event) => {
+        if (document.activeElement !== event.currentTarget) setOpen(false);
+      }}
+      onFocus={(event) => show(event.currentTarget)}
+      onBlur={() => setOpen(false)}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && open) {
+          event.preventDefault();
+          event.stopPropagation();
+          setOpen(false);
+        }
+      }}
+    >
+      {model}
+      {open &&
+        createPortal(
+          <div
+            ref={tipRef}
+            id={tipId}
+            role="tooltip"
+            popover="manual"
+            className="model-meta-pop"
+            style={coords}
+          >
+            <div className="model-meta-pop-row">
+              <span className="model-meta-pop-label">{t('workbench:report.modelTooltipModel')}</span>
+              <span className="mono model-meta-pop-val">{model}</span>
+            </div>
+            <div className="model-meta-pop-row">
+              <span className="model-meta-pop-label">{t('workbench:report.modelTooltipThinking')}</span>
+              <span className={`model-meta-pop-val${thinkingActive ? ' accent' : ''}`}>{thinkingLabel}</span>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </span>
+  );
+}
+
 export const Report = memo(function Report({
   report,
   open,
@@ -984,6 +1144,7 @@ export const Report = memo(function Report({
   const totalFiles = fileStats.total;
   const skillName = useMemo(() => reportSkillName(report, t), [report, t]);
   const model = typeof report.metadata?.model === 'string' ? report.metadata.model : '';
+  const thinking = useMemo(() => reportThinkingMode(report), [report]);
   const usage = useMemo(() => reportUsage(report), [report]);
   const toolCalls = useMemo(() => reportToolCalls(report), [report]);
   const durationMs = useMemo(() => reportDurationMs(report), [report]);
@@ -1002,6 +1163,7 @@ export const Report = memo(function Report({
     }
     return report.snapshots.map((s) => ({ key: s.id, name: s.repositoryDisplayName }));
   }, [commitMode, codebaseMode, targetMeta, report.snapshots]);
+  const hasRunMeta = Boolean(model || usage || durationMs !== null || subagentCount > 0);
   return (
     <article className="report">
       <header className="report-heading">
@@ -1009,74 +1171,80 @@ export const Report = memo(function Report({
         <time>{dateTime(report.createdAt)}</time>
       </header>
       <div className="report-meta">
-        {commitMode && targetMeta
-          ? targetMeta.items.map((item) => (
-              <span
-                className="pill accent mono"
-                key={`${item.repoId}:${item.commitOid ?? ''}`}
-                title={item.commitSubject ?? ''}
-              >
-                {item.commitOid ? `${item.repoName}@${item.commitOid.slice(0, 8)}` : item.repoName}
-              </span>
-            ))
-          : codebaseMode && targetMeta
-            ? targetMeta.items.map((item) => {
-                const sourceLabel = item.source
-                  ? t(
-                      item.source === 'head'
-                        ? 'workbench:report.sourceHead'
-                        : 'workbench:report.sourceWorking',
-                    )
-                  : '';
-                const tooltip = item.paths?.length
-                  ? sourceLabel
-                    ? t('workbench:report.repoSourceDirTooltip', {
-                        repo: item.repoName,
-                        source: sourceLabel,
-                        paths: item.paths.join(', '),
-                      })
-                    : t('workbench:report.dirTooltip', {
-                        repo: item.repoName,
-                        paths: item.paths.join(', '),
-                      })
-                  : sourceLabel
-                    ? t('workbench:report.repoSourceTooltip', {
-                        repo: item.repoName,
-                        source: sourceLabel,
-                      })
-                    : item.repoName;
-                return (
-                  <span className="pill accent" key={item.repoId} title={tooltip}>
-                    {item.paths?.length
-                      ? t('workbench:report.dirCount', { repo: item.repoName, count: item.paths.length })
-                      : item.repoName}
-                  </span>
-                );
-              })
-            : stagedRepoTargets.map((item) => (
-                <span className="pill accent" key={item.key}>
-                  {item.name}
+        <div className="report-meta-row scope">
+          {commitMode && targetMeta
+            ? targetMeta.items.map((item) => (
+                <span
+                  className="pill accent mono"
+                  key={`${item.repoId}:${item.commitOid ?? ''}`}
+                  title={item.commitSubject ?? ''}
+                >
+                  {item.commitOid ? `${item.repoName}@${item.commitOid.slice(0, 8)}` : item.repoName}
                 </span>
-              ))}
-        <span className="pill tabular">
-          {codebaseMode
-            ? t('workbench:report.readFilesRatio', { read: fileStats.read, total: fileStats.total })
-            : t('common:counts.files', { count: fileStats.total })}
-        </span>
-        {skillName && <span className="pill">{skillName}</span>}
-        {model && <span className="pill mono">{model}</span>}
-        {usage && <TokenUsagePill usage={usage} toolCalls={toolCalls} model={model || undefined} />}
-        {durationMs !== null && (
+              ))
+            : codebaseMode && targetMeta
+              ? targetMeta.items.map((item) => {
+                  const sourceLabel = item.source
+                    ? t(
+                        item.source === 'head'
+                          ? 'workbench:report.sourceHead'
+                          : 'workbench:report.sourceWorking',
+                      )
+                    : '';
+                  const tooltip = item.paths?.length
+                    ? sourceLabel
+                      ? t('workbench:report.repoSourceDirTooltip', {
+                          repo: item.repoName,
+                          source: sourceLabel,
+                          paths: item.paths.join(', '),
+                        })
+                      : t('workbench:report.dirTooltip', {
+                          repo: item.repoName,
+                          paths: item.paths.join(', '),
+                        })
+                    : sourceLabel
+                      ? t('workbench:report.repoSourceTooltip', {
+                          repo: item.repoName,
+                          source: sourceLabel,
+                        })
+                      : item.repoName;
+                  return (
+                    <span className="pill accent" key={item.repoId} title={tooltip}>
+                      {item.paths?.length
+                        ? t('workbench:report.dirCount', { repo: item.repoName, count: item.paths.length })
+                        : item.repoName}
+                    </span>
+                  );
+                })
+              : stagedRepoTargets.map((item) => (
+                  <span className="pill accent" key={item.key}>
+                    {item.name}
+                  </span>
+                ))}
           <span className="pill tabular">
-            {t('workbench:report.durationBadge', {
-              duration: formatDuration(durationMs, { subSecond: true }),
-            })}
+            {codebaseMode
+              ? t('workbench:report.readFilesRatio', { read: fileStats.read, total: fileStats.total })
+              : t('common:counts.files', { count: fileStats.total })}
           </span>
-        )}
-        {subagentCount > 0 && (
-          <span className="pill tabular">
-            {t('workbench:report.subagentBadge', { count: subagentCount })}
-          </span>
+          {skillName && <span className="pill">{skillName}</span>}
+        </div>
+        {hasRunMeta && (
+          <div className="report-meta-row run">
+            {model && <ModelMetaPill model={model} thinking={thinking} />}
+            {usage && <TokenUsagePill usage={usage} toolCalls={toolCalls} model={model || undefined} />}
+            {durationMs !== null && (
+              <span className="pill tabular">
+                {t('workbench:report.durationBadge', {
+                  duration: formatDuration(durationMs, { subSecond: true }),
+                })}
+              </span>
+            )}
+            {subagentCount > 0 && (
+              <span className="pill tabular">
+                {t('workbench:report.subagentBadge', { count: subagentCount })}
+              </span>
+            )}
+          </div>
         )}
       </div>
       <Markdown text={report.rawMarkdown} resolveFile={resolveFile} open={open} />

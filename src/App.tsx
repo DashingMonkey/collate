@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Activity, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -60,6 +60,7 @@ import {
   animatePopoverEnter,
   animatePopoverExit,
   applyFloatingIndicator,
+  beginResizeDrag,
   cancelAnimations,
   computeFloatingMenuLayout,
   easeStandard,
@@ -125,6 +126,7 @@ import {
   syncBatchTrackerTasks,
   syncDocumentAppearance,
   toggleDirectoryPrefix,
+  touchReportKeepAlive,
   workspaceStatusSignature,
   type PushFailContext,
   type ResetTarget,
@@ -1819,6 +1821,7 @@ export default function App() {
   const theme = useApp((s) => s.theme);
   const accent = useApp((s) => s.accent);
   const rawUi = useApp((s) => s.workspaceUi[s.activeId]);
+  const storeReports = useApp((s) => s.reports);
   const tasks = useApp((s) => s.tasks[s.activeId] ?? EMPTY_TASKS);
   const sessionFailure = useApp((s) => s.sessionFailures[s.activeId] ?? null);
   const skills = useApp((s) => s.skills);
@@ -1836,7 +1839,8 @@ export default function App() {
   const [preview, setPreview] = useState<PreviewTarget | null>(null),
     [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null),
     [ruleRepo, setRuleRepo] = useState<Repository | null>(null),
-    [loadedReport, setReport] = useState<ReportData | null>(null),
+    [retainedReport, setRetainedReport] = useState<ReportData | null>(null),
+    [keptReportIds, setKeptReportIds] = useState<string[]>([]),
     [maximized, setMaximized] = useState(false),
     [fullScreen, setFullScreen] = useState(false),
     [selectedReport, setSelectedReport] = useState<SelectedReportRef | null>(null),
@@ -1956,8 +1960,25 @@ export default function App() {
   const commitMode = reviewCommits.length > 0;
   const repoMode = !commitMode && reviewRepos.length > 0;
 
-  const report = loadedReport?.workspaceId === activeId ? loadedReport : null;
+  const reportId = resolveActiveReportId(selectedReport, activeId);
+  const directReport = useMemo(() => {
+    if (!reportId) return null;
+    const cached = storeReports[reportId];
+    return cached && cached.workspaceId === activeId ? cached : null;
+  }, [reportId, storeReports, activeId]);
+  if (directReport && directReport !== retainedReport) {
+    setRetainedReport(directReport);
+  } else if (!reportId && retainedReport !== null) {
+    setRetainedReport(null);
+  } else if (retainedReport && retainedReport.workspaceId !== activeId) {
+    setRetainedReport(null);
+  }
+  const report =
+    directReport ?? (reportId && retainedReport?.workspaceId === activeId ? retainedReport : null);
   const failure = activeSessionFailure(sessionFailure, Boolean(report));
+  const inflightReportGetsRef = useRef<Set<string>>(new Set());
+  const reportScrollTopRef = useRef<Map<string, number>>(new Map());
+  const activeRenderedReportIdRef = useRef<string | null>(null);
   const centerScroll = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLElement>(null);
@@ -2266,6 +2287,35 @@ export default function App() {
       reportBatchReports: report?.batchReports,
     });
   }, [isMultiBatchRunning, report, effectiveBatchTaskRef, activeSettledTracker, tasks]);
+  const batchKeepAliveAllowedIds = useMemo(() => {
+    if (!report) return null;
+    const ids = new Set<string>([report.id]);
+    for (const tab of batchToolbarTabs) {
+      if (tab.kind === 'report') ids.add(tab.reportId);
+    }
+    return ids;
+  }, [report, batchToolbarTabs]);
+  const nextKeptReportIds = useMemo(
+    () => touchReportKeepAlive(keptReportIds, report?.id ?? null, batchKeepAliveAllowedIds, 6),
+    [keptReportIds, report?.id, batchKeepAliveAllowedIds],
+  );
+  if (nextKeptReportIds !== keptReportIds) {
+    setKeptReportIds(nextKeptReportIds);
+  }
+  const keptReports = useMemo(() => {
+    if (!report) return [];
+    const list: ReportData[] = [];
+    const seen = new Set<string>();
+    for (const id of nextKeptReportIds) {
+      const candidate = id === report.id ? report : storeReports[id];
+      if (candidate && candidate.workspaceId === activeId && !seen.has(candidate.id)) {
+        seen.add(candidate.id);
+        list.push(candidate);
+      }
+    }
+    if (!seen.has(report.id)) list.push(report);
+    return list;
+  }, [report, nextKeptReportIds, storeReports, activeId]);
   const activeBatchTask = useMemo(() => {
     if (isMultiBatchRunning || report || !effectiveBatchTaskRef) return null;
     const tracker = batchTrackers[effectiveBatchTaskRef.batchId];
@@ -2289,24 +2339,43 @@ export default function App() {
     isMultiBatchRunning && focusedBatchTask?.state === 'completed' && focusedBatchTask.reportId
       ? focusedBatchTask.reportId
       : null;
-  const focusedEarlyReport = useApp((s) =>
-    focusedEarlyReportId ? (s.reports[focusedEarlyReportId] ?? null) : null,
-  );
-  useEffect(() => {
-    if (!focusedEarlyReportId || useApp.getState().reports[focusedEarlyReportId]) return;
-    let alive = true;
-    void call(window.collate.reports.get({ reportId: focusedEarlyReportId }))
+  const focusedEarlyReport = focusedEarlyReportId ? (storeReports[focusedEarlyReportId] ?? null) : null;
+  const fetchReportToCache = useCallback((targetReportId: string, notifyError: boolean) => {
+    if (!targetReportId || useApp.getState().reports[targetReportId]) return;
+    if (inflightReportGetsRef.current.has(targetReportId)) return;
+    inflightReportGetsRef.current.add(targetReportId);
+    void call(window.collate.reports.get({ reportId: targetReportId }))
       .then((r) => {
-        if (!alive) return;
         useApp.setState((s) => ({ reports: { ...s.reports, [r.id]: r } }));
       })
       .catch((error) => {
-        if (alive) useApp.getState().setError(error);
+        if (notifyError) useApp.getState().setError(error);
+      })
+      .finally(() => {
+        inflightReportGetsRef.current.delete(targetReportId);
       });
-    return () => {
-      alive = false;
-    };
-  }, [focusedEarlyReportId, reportCacheBump]);
+  }, []);
+  useEffect(() => {
+    if (focusedEarlyReportId) fetchReportToCache(focusedEarlyReportId, true);
+  }, [focusedEarlyReportId, reportCacheBump, fetchReportToCache]);
+  // 运行中多模型批次内任一模型刚完成时，后台静默预取其报告，点击该模型卡片时可 0ms 瞬切无转圈闪白。
+  useEffect(() => {
+    if (!isMultiBatchRunning) return;
+    for (const item of displayBatchTasks) {
+      if (item.state === 'completed' && item.reportId) {
+        fetchReportToCache(item.reportId, false);
+      }
+    }
+  }, [isMultiBatchRunning, displayBatchTasks, reportCacheBump, fetchReportToCache]);
+  // 查看多模型审查报告时，后台静默预取同批次其余模型的报告，首次切换模型无需等待 IPC 往返。
+  useEffect(() => {
+    if (batchToolbarTabs.length <= 1) return;
+    for (const tab of batchToolbarTabs) {
+      if (tab.kind === 'report' && tab.reportId !== reportId) {
+        fetchReportToCache(tab.reportId, false);
+      }
+    }
+  }, [batchToolbarTabs, reportId, reportCacheBump, fetchReportToCache]);
 
   const runningStartedAtMapRef = useRef<Map<string, number>>(new Map());
   const [runningTimer, setRunningTimer] = useState<{ taskId: string; startedAt: number } | null>(null);
@@ -2531,7 +2600,7 @@ export default function App() {
     setShowCommitReady(false);
     setSelectedReport(null);
     setSelectedBatchTask(null);
-    setReport(null);
+    setRetainedReport(null);
   }, [running]);
 
   const addReviewRepo = useCallback(
@@ -2590,7 +2659,7 @@ export default function App() {
     setSelectedReport(null);
     setSelectedBatchTask(null);
     setReadyCompletedReport(null);
-    setReport(null);
+    setRetainedReport(null);
   }, [running]);
 
   const clearSettledBatch = useCallback(
@@ -2630,7 +2699,7 @@ export default function App() {
     setSelectedReport(null);
     setSelectedBatchTask(null);
     setReadyCompletedReport(null);
-    setReport(null);
+    setRetainedReport(null);
     setReviewCommits([]);
     setShowCommitReady(false);
     setReviewRepos([]);
@@ -2650,7 +2719,7 @@ export default function App() {
     setSelectedReport(null);
     setSelectedBatchTask(null);
     setReadyCompletedReport(null);
-    setReport(null);
+    setRetainedReport(null);
   }, [running, commitMode, repoMode, failure, report]);
 
   const enterRepoReady = useCallback(() => {
@@ -2733,7 +2802,8 @@ export default function App() {
     setSelectedReport((selected) => (selected && dropped.has(selected.reportId) ? null : selected));
     setReadyCompletedReport((ready) => (ready && dropped.has(ready.reportId) ? null : ready));
     updateBatchTrackers((prev) => pruneDeletedBatchReports(prev, dropped));
-    setReport((loaded) => {
+    for (const id of dropped) reportScrollTopRef.current.delete(id);
+    setRetainedReport((loaded) => {
       if (!loaded) return null;
       if (dropped.has(loaded.id)) return null;
       if (loaded.batchReports?.some((ref) => dropped.has(ref.id))) {
@@ -2812,7 +2882,8 @@ export default function App() {
     const pendingReportId = activeId ? pendingSessionReportsRef.current[activeId] : undefined;
     if (pendingReportId && activeId) delete pendingSessionReportsRef.current[activeId];
     setPreview(null);
-    setReport(null);
+    setRetainedReport(null);
+    reportScrollTopRef.current.clear();
     setReadyCompletedReport(null);
     setFocusedBatchTaskId(null);
     setSelectedBatchTask(null);
@@ -3115,31 +3186,23 @@ export default function App() {
     }
   }, [tasks, activeId, handleSessionReviewSettled]);
 
-  const reportId = resolveActiveReportId(selectedReport, activeId);
+  // 在真正切到新报告的当帧绘制前同步恢复该报告上次阅读位置，避免旧报告先弹回顶部再跳变的视觉错拍。
+  useLayoutEffect(() => {
+    const nextId = report?.id ?? null;
+    activeRenderedReportIdRef.current = nextId;
+    if (!nextId) {
+      reportScrollTopRef.current.clear();
+      return;
+    }
+    const scroller = centerScroll.current;
+    if (scroller) {
+      scroller.scrollTop = reportScrollTopRef.current.get(nextId) ?? 0;
+    }
+  }, [report?.id]);
 
   useEffect(() => {
-    centerScroll.current?.scrollTo({ top: 0 });
-  }, [reportId]);
-
-  useEffect(() => {
-    let alive = true;
-    if (reportId) {
-      const saved = useApp.getState().reports[reportId];
-      if (saved) setReport(saved.workspaceId === activeId ? saved : null);
-      else
-        void call(window.collate.reports.get({ reportId }))
-          .then((r) => {
-            useApp.setState((s) => ({ reports: { ...s.reports, [r.id]: r } }));
-            if (alive) setReport(r.workspaceId === activeId ? r : null);
-          })
-          .catch((error) => {
-            if (alive) useApp.getState().setError(error);
-          });
-    } else setReport(null);
-    return () => {
-      alive = false;
-    };
-  }, [reportId, activeId, reportCacheBump]);
+    if (reportId) fetchReportToCache(reportId, true);
+  }, [reportId, activeId, reportCacheBump, fetchReportToCache]);
 
   useEffect(() => {
     if (!initialized.current) {
@@ -3992,20 +4055,27 @@ export default function App() {
   }, [ui.sidebar]);
 
   function resize(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
     const handle = event.currentTarget;
     const start = event.clientX;
     const initial = leftWidth;
     let current = initial;
     let finished = false;
+    const dragLock = beginResizeDrag('col');
     handle.classList.add('dragging');
     handle.setPointerCapture(event.pointerId);
     const onMove = (e: PointerEvent) => {
-      current = Math.max(256, Math.min(500, initial + (e.clientX - start)));
+      e.preventDefault();
+      const raw = initial + (e.clientX - start);
+      current = Math.max(256, Math.min(500, raw));
+      dragLock.setCursor(raw <= 256 ? 'col-e' : raw >= 500 ? 'col-w' : 'col');
       shellRef.current?.style.setProperty('--left-w', `${current}px`);
     };
     const onUp = () => {
       if (finished) return;
       finished = true;
+      dragLock.end();
       handle.classList.remove('dragging');
       document.removeEventListener('pointermove', onMove);
       document.removeEventListener('pointerup', onUp);
@@ -4894,7 +4964,7 @@ export default function App() {
                     {batchToolbarTabs.map((tab) => {
                       const isCurrent =
                         tab.kind === 'report'
-                          ? tab.reportId === report?.id
+                          ? tab.reportId === (reportId ?? report?.id)
                           : tab.task.taskId === activeBatchTask?.taskId;
                       const stateCls =
                         tab.state === 'failed'
@@ -5057,7 +5127,16 @@ export default function App() {
                 </div>
               </header>
 
-              <div className="report-scroll" ref={centerScroll}>
+              <div
+                className="report-scroll"
+                ref={centerScroll}
+                onScroll={(event) => {
+                  const currentId = activeRenderedReportIdRef.current;
+                  if (currentId) {
+                    reportScrollTopRef.current.set(currentId, event.currentTarget.scrollTop);
+                  }
+                }}
+              >
                 {!running &&
                   readyCompletedReport &&
                   readyCompletedReport.workspaceId === activeId &&
@@ -5722,7 +5801,11 @@ export default function App() {
                         </button>
                       </div>
                     )}
-                    <Report report={report} open={openPreview} />
+                    {keptReports.map((item) => (
+                      <Activity key={item.id} mode={item.id === report.id ? 'visible' : 'hidden'}>
+                        <Report report={item} open={openPreview} />
+                      </Activity>
+                    ))}
                   </>
                 ) : (
                   <div className="report-empty">

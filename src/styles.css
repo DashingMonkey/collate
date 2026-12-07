@@ -227,6 +227,27 @@ body {
 ::selection {
   background: color-mix(in srgb, var(--accent) 24%, transparent);
 }
+:root[data-resizing],
+:root[data-resizing] * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+:root[data-resizing='col'],
+:root[data-resizing='col'] * {
+  cursor: col-resize !important;
+}
+:root[data-resizing='col-e'],
+:root[data-resizing='col-e'] * {
+  cursor: e-resize !important;
+}
+:root[data-resizing='col-w'],
+:root[data-resizing='col-w'] * {
+  cursor: w-resize !important;
+}
+:root[data-resizing='row'],
+:root[data-resizing='row'] * {
+  cursor: row-resize !important;
+}
 button,
 input,
 textarea,
@@ -1397,7 +1418,6 @@ svg {
 }
 .modal-tabs button.active {
   color: var(--ink);
-  font-weight: 600;
 }
 .modal-tabs button.active::after {
   content: '';
@@ -1419,6 +1439,8 @@ svg {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
 }
@@ -2152,6 +2174,7 @@ svg {
   height: 26px;
   padding: 0 12px;
   font-size: var(--text-sm);
+  font-weight: 500;
   color: var(--sub);
   border-radius: 5px;
 }
@@ -2162,7 +2185,6 @@ svg {
 .segmented button.active {
   background: var(--pop);
   color: var(--ink);
-  font-weight: 600;
   box-shadow: var(--shadow-seg);
 }
 .segmented.has-thumb button.active {

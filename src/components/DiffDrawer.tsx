@@ -4,12 +4,14 @@ import type { PreviewTarget } from '../../shared/types';
 import {
   MOTION_EASE,
   REDUCED_FADE_MS,
+  beginResizeDrag,
   cancelAnimations,
   finishAnimations,
   isKeyboardModality,
   prefersReducedMotion,
   safeAnimate,
 } from '../motion';
+import { clampDiffDrawerRatio, stepDiffDrawerRatio } from '../workbench';
 import { Preview } from './Preview';
 
 export function DiffDrawer({
@@ -23,7 +25,8 @@ export function DiffDrawer({
 }) {
   const { t } = useTranslation('workbench');
   const [retained, setRetained] = useState(target);
-  const [width, setWidth] = useState(960);
+  /** 占当前可用工作台宽度的比例（默认 1 即自适应填满工作台，随主窗口缩放同步变宽，双击拖拽条可一键重置）。 */
+  const [ratio, setRatio] = useState(1);
   const layerRef = useRef<HTMLDivElement>(null);
   const backdropRef = useRef<HTMLButtonElement>(null);
   const floatRef = useRef<HTMLDivElement>(null);
@@ -32,6 +35,7 @@ export function DiffDrawer({
   const wasOpenRef = useRef(Boolean(target));
   const animsRef = useRef<Animation[]>([]);
   const genRef = useRef(0);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
 
   if (target && target !== retained) {
     setRetained(target);
@@ -44,6 +48,7 @@ export function DiffDrawer({
       previousFocusRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
     } else if (!isOpen && wasOpenRef.current) {
+      activeDragCleanupRef.current?.();
       const previous = previousFocusRef.current;
       previousFocusRef.current = null;
       const focusInsideOrBody =
@@ -145,14 +150,27 @@ export function DiffDrawer({
     else void finishAnimations(active).then(done);
   }, [isOpen, hasDisplayed, origin]);
 
-  // 仅在组件真正卸载时取消在途动画，不在上方 useLayoutEffect 的 cleanup 里取消，以保持开合中途打断的实时位置读取。
+  // 仅在组件真正卸载时取消在途动画与拖拽锁，不在上方 useLayoutEffect 的 cleanup 里取消，以保持开合中途打断的实时位置读取。
   useEffect(() => {
     return () => {
+      activeDragCleanupRef.current?.();
       genRef.current += 1;
       cancelAnimations(animsRef.current);
       animsRef.current = [];
     };
   }, []);
+
+  const measureAvailableWidth = () => {
+    const layer = layerRef.current;
+    const workbench = layer?.parentElement?.querySelector<HTMLElement>('.workbench');
+    if (workbench) {
+      const w = workbench.getBoundingClientRect().width - 16;
+      if (w > 0) return w;
+    }
+    const layerW = layer?.getBoundingClientRect().width ?? window.innerWidth;
+    const hidden = Boolean(layer?.parentElement?.classList.contains('hidden'));
+    return Math.max(240, layerW - (hidden ? 64 : 48 + 332 + 16));
+  };
 
   if (!displayed) return null;
   return (
@@ -171,7 +189,7 @@ export function DiffDrawer({
       <div
         ref={floatRef}
         className="diff-float"
-        style={{ '--diff-width': `${width}px` } as React.CSSProperties}
+        style={{ '--diff-ratio': String(ratio) } as React.CSSProperties}
       >
         <Preview target={displayed} close={close} open={open} />
         <div
@@ -179,33 +197,91 @@ export function DiffDrawer({
           role="separator"
           aria-label={t('rail.diffResizerLabel')}
           aria-orientation="vertical"
-          aria-valuenow={width}
+          aria-valuemin={20}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(ratio * 100)}
           tabIndex={0}
+          onDoubleClick={() => setRatio(1)}
           onKeyDown={(event) => {
             if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
               event.preventDefault();
-              setWidth((value) =>
-                Math.max(420, Math.min(1600, value + (event.key === 'ArrowRight' ? 20 : -20))),
+              const availablePx = measureAvailableWidth();
+              setRatio((value) =>
+                stepDiffDrawerRatio({
+                  ratio: value,
+                  availablePx,
+                  origin,
+                  key: event.key as 'ArrowLeft' | 'ArrowRight',
+                }),
               );
+            } else if (event.key === 'Home' || event.key === 'Enter') {
+              event.preventDefault();
+              setRatio(1);
             }
           }}
           onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            event.preventDefault();
             const handle = event.currentTarget;
+            const panel = floatRef.current;
+            if (!panel) return;
+            activeDragCleanupRef.current?.();
             const start = event.clientX;
-            const initial = handle.parentElement!.getBoundingClientRect().width;
+            const initial = panel.getBoundingClientRect().width;
+            const availablePx = measureAvailableWidth();
+            const dir = origin === 'left' ? 1 : -1;
+            let currentRatio = clampDiffDrawerRatio({ desiredPx: initial, availablePx }).ratio;
+            let rafId = 0;
+            let finished = false;
+            const dragLock = beginResizeDrag('col');
             handle.classList.add('dragging');
-            handle.setPointerCapture(event.pointerId);
-            const move = (e: PointerEvent) =>
-              setWidth(
-                Math.max(420, Math.min(1600, initial + (e.clientX - start) * (origin === 'left' ? 1 : -1))),
-              );
+            panel.classList.add('is-resizing');
+            if (typeof handle.setPointerCapture === 'function') {
+              handle.setPointerCapture(event.pointerId);
+            }
+            const applyRatio = () => {
+              rafId = 0;
+              panel.style.setProperty('--diff-ratio', String(currentRatio));
+            };
+            const move = (e: PointerEvent) => {
+              e.preventDefault();
+              const res = clampDiffDrawerRatio({
+                desiredPx: initial + (e.clientX - start) * dir,
+                availablePx,
+              });
+              currentRatio = res.ratio;
+              if (res.boundary === 'min') {
+                dragLock.setCursor(origin === 'left' ? 'col-e' : 'col-w');
+              } else if (res.boundary === 'max') {
+                dragLock.setCursor(origin === 'left' ? 'col-w' : 'col-e');
+              } else {
+                dragLock.setCursor('col');
+              }
+              if (!rafId) {
+                rafId = window.requestAnimationFrame(applyRatio);
+              }
+            };
             const end = () => {
+              if (finished) return;
+              finished = true;
+              if (rafId) {
+                window.cancelAnimationFrame(rafId);
+                rafId = 0;
+              }
+              panel.style.setProperty('--diff-ratio', String(currentRatio));
+              dragLock.end();
               handle.classList.remove('dragging');
+              panel.classList.remove('is-resizing');
               handle.removeEventListener('pointermove', move);
               handle.removeEventListener('pointerup', end);
               handle.removeEventListener('pointercancel', end);
               handle.removeEventListener('lostpointercapture', end);
+              if (activeDragCleanupRef.current === end) {
+                activeDragCleanupRef.current = null;
+              }
+              setRatio(currentRatio);
             };
+            activeDragCleanupRef.current = end;
             handle.addEventListener('pointermove', move);
             handle.addEventListener('pointerup', end);
             handle.addEventListener('pointercancel', end);

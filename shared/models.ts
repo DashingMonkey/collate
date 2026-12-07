@@ -86,6 +86,37 @@ export function thinkingEffortShortKey(mode: ThinkingMode): ThinkingEffortShortK
   }
 }
 
+export type ThinkingModeLabelKey =
+  | 'settings:providers.thinkingDefault'
+  | 'settings:providers.thinkingEnabled'
+  | 'settings:providers.thinkingDisabled'
+  | 'settings:providers.thinkingLow'
+  | 'settings:providers.thinkingMedium'
+  | 'settings:providers.thinkingHigh'
+  | 'settings:providers.thinkingXHigh'
+  | 'settings:providers.thinkingMax';
+
+export function thinkingModeLabelKey(mode: ThinkingMode): ThinkingModeLabelKey {
+  switch (mode) {
+    case 'enabled':
+      return 'settings:providers.thinkingEnabled';
+    case 'disabled':
+      return 'settings:providers.thinkingDisabled';
+    case 'low':
+      return 'settings:providers.thinkingLow';
+    case 'medium':
+      return 'settings:providers.thinkingMedium';
+    case 'high':
+      return 'settings:providers.thinkingHigh';
+    case 'xhigh':
+      return 'settings:providers.thinkingXHigh';
+    case 'max':
+      return 'settings:providers.thinkingMax';
+    default:
+      return 'settings:providers.thinkingDefault';
+  }
+}
+
 export interface ModelSpec {
   id: string;
   label?: string;

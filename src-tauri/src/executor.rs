@@ -3479,6 +3479,10 @@ impl Executor {
                     metadata.insert("profileId".to_string(), json!(profile.id));
                     metadata.insert("profileVersion".to_string(), json!(profile.version));
                     metadata.insert("model".to_string(), json!(profile.config.model));
+                    let thinking_mode = profile.config.thinking.trim();
+                    if !thinking_mode.is_empty() {
+                        metadata.insert("thinking".to_string(), json!(thinking_mode));
+                    }
                     if let Some(ref bid) = batch_id {
                         metadata.insert("batchId".to_string(), json!(bid));
                     }
@@ -5601,6 +5605,11 @@ mod tests {
                     "baseUrl": base_url,
                     "model": "model-alpha",
                     "models": ["model-alpha", "model-beta"],
+                    "modelSettings": {
+                        "model-beta": {
+                            "thinking": "xhigh"
+                        }
+                    },
                     "authMode": "none",
                     "maxInputBytes": 200000,
                     "maxOutputTokens": 4096,
@@ -5765,6 +5774,8 @@ mod tests {
         assert_eq!(rep_b["metadata"]["batchId"], json!(batch_id));
         assert_eq!(rep_a["metadata"]["model"], json!("model-alpha"));
         assert_eq!(rep_b["metadata"]["model"], json!("model-beta"));
+        assert_eq!(rep_a["metadata"]["thinking"], json!("default"));
+        assert_eq!(rep_b["metadata"]["thinking"], json!("xhigh"));
         // 共享 diff_cache 命中时每路依然准确统计各自的 fetchedDiffCount。
         assert_eq!(rep_a["metadata"]["fetchedDiffCount"], json!(1));
         assert_eq!(rep_b["metadata"]["fetchedDiffCount"], json!(1));

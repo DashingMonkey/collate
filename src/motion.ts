@@ -828,3 +828,46 @@ export function containsWithPortals(container: HTMLElement | null, target: Node 
   }
   return false;
 }
+
+export type ResizeDragCursor = 'col' | 'row' | 'col-e' | 'col-w';
+
+let activeResizeDragCount = 0;
+
+/**
+ * 拖拽调整尺寸期间的全局交互锁（参考 VS Code sash.ts 与 react-resizable-panels）：
+ * - 在根节点挂 `data-resizing`，通过全局样式施加 `user-select: none` / `-webkit-user-select: none` 与锁定光标；
+ * - 支持在触达边界时切换单向箭头光标（`col-e` / `col-w`），并在结束后或异常中断时安全恢复。
+ */
+export function beginResizeDrag(initialCursor: ResizeDragCursor = 'col'): {
+  setCursor: (cursor: ResizeDragCursor) => void;
+  end: () => void;
+} {
+  if (typeof document === 'undefined') {
+    return { setCursor: () => {}, end: () => {} };
+  }
+  activeResizeDragCount += 1;
+  document.documentElement.dataset.resizing = initialCursor;
+  try {
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed) sel.removeAllRanges();
+  } catch {
+    /* 忽略不支持 Selection 的环境 */
+  }
+  let ended = false;
+  return {
+    setCursor(cursor) {
+      if (ended) return;
+      if (document.documentElement.dataset.resizing !== cursor) {
+        document.documentElement.dataset.resizing = cursor;
+      }
+    },
+    end() {
+      if (ended) return;
+      ended = true;
+      activeResizeDragCount = Math.max(0, activeResizeDragCount - 1);
+      if (activeResizeDragCount === 0) {
+        delete document.documentElement.dataset.resizing;
+      }
+    },
+  };
+}

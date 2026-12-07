@@ -234,6 +234,8 @@
     "subagentBadge_one": "{{count}} 个子代理",
     "subagentBadge_other": "{{count}} 个子代理",
     "durationBadge": "耗时 {{duration}}",
+    "modelTooltipModel": "审查模型",
+    "modelTooltipThinking": "思考强度",
     "filteredFalsePositivesBadge_one": "过滤 {{count}} 误报",
     "filteredFalsePositivesBadge_other": "过滤 {{count}} 误报",
     "evidenceOrchestrationSummary": "多代理协同记录（{{specialists}} 位专家 · 确认 {{confirmed}} · 过滤 {{filtered}} 误报）",

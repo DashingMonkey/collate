@@ -234,6 +234,8 @@
     "subagentBadge_one": "{{count}} subagent",
     "subagentBadge_other": "{{count}} subagents",
     "durationBadge": "Duration {{duration}}",
+    "modelTooltipModel": "Model",
+    "modelTooltipThinking": "Thinking",
     "filteredFalsePositivesBadge_one": "{{count}} false positive filtered",
     "filteredFalsePositivesBadge_other": "{{count}} false positives filtered",
     "evidenceOrchestrationSummary": "Multi-Agent Audit Trail ({{specialists}} specialists · {{confirmed}} confirmed · {{filtered}} filtered)",

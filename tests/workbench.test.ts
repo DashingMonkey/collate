@@ -25,6 +25,7 @@ import {
   buildChangeGroups,
   buildPushFailContext,
   clampCommitPopoverTop,
+  clampDiffDrawerRatio,
   clearCommittedDrafts,
   consumeSettledSessionTasks,
   countSelectedDirectoryFiles,
@@ -62,6 +63,7 @@ import {
   reportSkillName,
   reportSubagentCount,
   reportTargetSummary,
+  reportThinkingMode,
   reportTitle,
   resetDiscardPaths,
   resizeAdjacentPaneWeights,
@@ -83,10 +85,13 @@ import {
   showToolbarReviewButton,
   snapshotFileGlyph,
   splitDisplayPath,
+  stepDiffDrawerRatio,
   toggleDirectoryPrefix,
   toggleSelectedModel,
+  touchReportKeepAlive,
   workspaceStatusSignature,
 } from '../src/workbench';
+import { thinkingModeLabelKey } from '../shared/models';
 import {
   DIAGRAM_MAX_SOURCE_LENGTH,
   DIAGRAM_MAX_ZOOM,
@@ -2636,5 +2641,95 @@ describe('multi-model independent review selection and batch task helpers', () =
       'cancelled',
       'cancelled',
     ]);
+  });
+
+  it('extracts persisted thinking mode from report metadata and maps localized label keys', () => {
+    const zh = createCollateI18n('zh-CN');
+    const en = createCollateI18n('en');
+
+    expect(reportThinkingMode({ metadata: { model: 'gpt-5.4', thinking: 'xhigh' } })).toBe('xhigh');
+    expect(reportThinkingMode({ metadata: { model: 'deepseek-reasoner', thinking: 'enabled' } })).toBe(
+      'enabled',
+    );
+    expect(reportThinkingMode({ metadata: { model: 'gpt-5.4' } })).toBeNull();
+    expect(reportThinkingMode({ metadata: { model: 'gpt-5.4', thinking: 'invalid-level' } })).toBeNull();
+
+    expect(zh.t(thinkingModeLabelKey('xhigh'))).toContain('超高');
+    expect(en.t(thinkingModeLabelKey('xhigh'))).toContain('Extra High');
+    expect(zh.t(thinkingModeLabelKey('disabled'))).toBe('关闭思考');
+    expect(en.t(thinkingModeLabelKey('default'))).toBe('Model default');
+  });
+
+  it('clamps and steps DiffDrawer proportional width without fixed 960/1600 ceiling or dead zones', () => {
+    // 大屏（可用区 2164px）允许一直拉满到 100%，无 1600px 硬上限
+    const ultrawide = clampDiffDrawerRatio({ desiredPx: 2160, availablePx: 2164 });
+    expect(ultrawide).toEqual({ ratio: 1, widthPx: 2164, boundary: 'max' });
+
+    // 超出可用宽度时立刻夹紧为 1 且标记到达最大边界，不产生拖回死区
+    const overflow = clampDiffDrawerRatio({ desiredPx: 2800, availablePx: 1400 });
+    expect(overflow).toEqual({ ratio: 1, widthPx: 1400, boundary: 'max' });
+
+    // 小于最小宽度 420px 时夹紧到底线并标记到达最小边界
+    const underflow = clampDiffDrawerRatio({ desiredPx: 300, availablePx: 1000 });
+    expect(underflow).toEqual({ ratio: 0.42, widthPx: 420, boundary: 'min' });
+
+    // 窄窗口（可用区小于 420px）安全贴合可用区，不溢出窗口
+    const tiny = clampDiffDrawerRatio({ desiredPx: 200, availablePx: 360 });
+    expect(tiny).toEqual({ ratio: 1, widthPx: 360, boundary: 'max' });
+
+    // 正常中间态按真实占比存储，随主窗口缩放同步伸缩
+    const mid = clampDiffDrawerRatio({ desiredPx: 750, availablePx: 1000 });
+    expect(mid).toEqual({ ratio: 0.75, widthPx: 750, boundary: 'none' });
+
+    // 键盘微调按抽屉滑出方向保持直觉：右侧滑出时 ArrowLeft 变宽、ArrowRight 变窄
+    const fromRightWider = stepDiffDrawerRatio({
+      ratio: 0.7,
+      availablePx: 1000,
+      origin: 'right',
+      key: 'ArrowLeft',
+      stepPx: 50,
+    });
+    expect(fromRightWider).toBe(0.75);
+    const fromRightNarrower = stepDiffDrawerRatio({
+      ratio: 0.7,
+      availablePx: 1000,
+      origin: 'right',
+      key: 'ArrowRight',
+      stepPx: 50,
+    });
+    expect(fromRightNarrower).toBe(0.65);
+
+    // 左侧滑出时 ArrowRight 变宽、ArrowLeft 变窄
+    const fromLeftWider = stepDiffDrawerRatio({
+      ratio: 0.7,
+      availablePx: 1000,
+      origin: 'left',
+      key: 'ArrowRight',
+      stepPx: 50,
+    });
+    expect(fromLeftWider).toBe(0.75);
+  });
+
+  it('maintains bounded LRU keep-alive ids for same-batch reports', () => {
+    const allowed = new Set(['r1', 'r2', 'r3', 'r4']);
+    let kept: string[] = [];
+    kept = touchReportKeepAlive(kept, 'r1', allowed, 3);
+    kept = touchReportKeepAlive(kept, 'r2', allowed, 3);
+    kept = touchReportKeepAlive(kept, 'r3', allowed, 3);
+    expect(kept).toEqual(['r1', 'r2', 'r3']);
+
+    // 回到 r1 提升为最近访问，再进 r4 时淘汰最久未看的 r2
+    kept = touchReportKeepAlive(kept, 'r1', allowed, 3);
+    expect(kept).toEqual(['r2', 'r3', 'r1']);
+    kept = touchReportKeepAlive(kept, 'r4', allowed, 3);
+    expect(kept).toEqual(['r3', 'r1', 'r4']);
+
+    // 重复命中当前末尾项时返回同一数组引用，避免不必要重渲染
+    const sameRef = touchReportKeepAlive(kept, 'r4', allowed, 3);
+    expect(sameRef).toBe(kept);
+
+    // 切到另一批次或删除报告时自动裁剪不在 allowed 内的旧项
+    expect(touchReportKeepAlive(kept, 'x1', new Set(['x1']), 3)).toEqual(['x1']);
+    expect(touchReportKeepAlive(kept, null, null, 3)).toEqual([]);
   });
 });

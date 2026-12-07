@@ -43,6 +43,7 @@ import {
   REDUCED_FADE_MS,
   animatePopoverEnter,
   animatePopoverExit,
+  beginResizeDrag,
   cancelAnimations,
   finishAnimations,
   motionDuration,
@@ -1904,16 +1905,15 @@ export function HistoryPaneView({
                     sash.setPointerCapture(e.pointerId);
                   }
                   setDraggingSash(index);
-                  const prevCursor = document.body.style.cursor;
-                  const prevSelect = document.body.style.userSelect;
-                  document.body.style.cursor = 'row-resize';
-                  document.body.style.userSelect = 'none';
+                  const dragLock = beginResizeDrag('row');
+                  let finished = false;
                   const startY = e.clientY;
                   const startUpperH = upperEl.getBoundingClientRect().height;
                   const startLowerH = lowerEl.getBoundingClientRect().height;
                   const baseWeights = repositories.map((repo) => weights[repo.id] ?? 1);
 
                   const onMove = (ev: PointerEvent) => {
+                    ev.preventDefault();
                     const nextWeights = resizeAdjacentPaneWeights({
                       weights: baseWeights,
                       firstIndex: index,
@@ -1929,16 +1929,19 @@ export function HistoryPaneView({
                     }));
                   };
                   const onUp = () => {
-                    document.body.style.cursor = prevCursor;
-                    document.body.style.userSelect = prevSelect;
+                    if (finished) return;
+                    finished = true;
+                    dragLock.end();
                     setDraggingSash(null);
                     sash.removeEventListener('pointermove', onMove);
                     sash.removeEventListener('pointerup', onUp);
                     sash.removeEventListener('pointercancel', onUp);
+                    sash.removeEventListener('lostpointercapture', onUp);
                   };
                   sash.addEventListener('pointermove', onMove);
                   sash.addEventListener('pointerup', onUp);
                   sash.addEventListener('pointercancel', onUp);
+                  sash.addEventListener('lostpointercapture', onUp);
                 }}
               />
             )}
