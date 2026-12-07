@@ -10,6 +10,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -19,6 +20,7 @@ import DOMPurify from 'dompurify';
 import {
   AlertTriangle,
   Check,
+  ChevronRight,
   Copy,
   Files,
   Maximize2,
@@ -75,6 +77,7 @@ import type {
   ReportOrchestrationMeta,
   ThinkingMode,
 } from '../../shared/types';
+import { Collapsible } from './Collapsible';
 import { TokenUsagePill } from './TokenUsagePill';
 
 let rendering = Promise.resolve();
@@ -1124,6 +1127,36 @@ function ModelMetaPill({ model, thinking }: { model: string; thinking: ThinkingM
   );
 }
 
+function EvidenceDisclosure({
+  summary,
+  className,
+  children,
+}: {
+  summary: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
+  return (
+    <section className={className ? `snapshot-evidence ${className}` : 'snapshot-evidence'}>
+      <button
+        type="button"
+        className="snapshot-evidence-toggle"
+        aria-expanded={open}
+        aria-controls={open ? bodyId : undefined}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <ChevronRight size={13} className={`chev-rot ${open ? 'open' : ''}`} />
+        <span>{summary}</span>
+      </button>
+      <Collapsible open={open} id={bodyId}>
+        {children}
+      </Collapsible>
+    </section>
+  );
+}
+
 export const Report = memo(function Report({
   report,
   open,
@@ -1242,9 +1275,11 @@ export const Report = memo(function Report({
       </div>
       <Markdown text={report.rawMarkdown} resolveFile={resolveFile} open={open} />
       {orchestration && (
-        <details className="snapshot-evidence orchestration-evidence">
-          <summary>
-            {typeof orchestration.confirmedFindings === 'number'
+        <EvidenceDisclosure
+          key={`orch:${report.id}`}
+          className="orchestration-evidence"
+          summary={
+            typeof orchestration.confirmedFindings === 'number'
               ? t('workbench:report.evidenceOrchestrationSummary', {
                   specialists: orchestration.specialistCount,
                   confirmed: orchestration.confirmedFindings,
@@ -1252,8 +1287,9 @@ export const Report = memo(function Report({
                 })
               : t('workbench:report.evidenceSubagentsSummary', {
                   specialists: orchestration.specialistCount,
-                })}
-          </summary>
+                })
+          }
+        >
           <div className="orchestration-body">
             {orchestration.strategySummary && (
               <p className="orchestration-strategy">{orchestration.strategySummary}</p>
@@ -1321,12 +1357,14 @@ export const Report = memo(function Report({
               </div>
             )}
           </div>
-        </details>
+        </EvidenceDisclosure>
       )}
       {codebaseMode ? (
         readFiles.length > 0 && (
-          <details className="snapshot-evidence">
-            <summary>{t('workbench:report.evidenceCodebaseSummary', { count: readFiles.length })}</summary>
+          <EvidenceDisclosure
+            key={`ev-codebase:${report.id}`}
+            summary={t('workbench:report.evidenceCodebaseSummary', { count: readFiles.length })}
+          >
             <div className="evidence-body">
               {(targetMeta?.items ?? []).map((item) => {
                 const repoFiles = readFiles.filter((f) => f.repoId === item.repoId);
@@ -1364,16 +1402,16 @@ export const Report = memo(function Report({
                 );
               })}
             </div>
-          </details>
+          </EvidenceDisclosure>
         )
       ) : (
-        <details className="snapshot-evidence">
-          <summary>
-            {t('workbench:report.evidenceSnapshotSummary', {
-              repos: t('common:counts.repos', { count: report.snapshots.length }),
-              files: t('common:counts.files', { count: totalFiles }),
-            })}
-          </summary>
+        <EvidenceDisclosure
+          key={`ev-snapshot:${report.id}`}
+          summary={t('workbench:report.evidenceSnapshotSummary', {
+            repos: t('common:counts.repos', { count: report.snapshots.length }),
+            files: t('common:counts.files', { count: totalFiles }),
+          })}
+        >
           <div className="evidence-body">
             {report.snapshots.map((snapshot) => (
               <section className="ev-repo" key={snapshot.id}>
@@ -1403,7 +1441,7 @@ export const Report = memo(function Report({
               </section>
             ))}
           </div>
-        </details>
+        </EvidenceDisclosure>
       )}
     </article>
   );

@@ -725,9 +725,17 @@ svg {
 }
 .chev-rot {
   transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1);
+  flex: none;
 }
 .chev-rot.open {
   transform: rotate(90deg);
+}
+.collapsible {
+  min-width: 0;
+}
+.collapsible-inner {
+  display: flow-root;
+  min-width: 0;
 }
 .xselect-item {
   display: flex;
@@ -1994,28 +2002,29 @@ svg {
   padding-top: 12px;
   font-size: var(--text-sm);
 }
-.budget-settings summary {
-  cursor: pointer;
+.budget-toggle {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
   color: var(--sub);
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  gap: 6px;
+  padding: 2px 0;
+  border-radius: 5px;
+}
+.budget-toggle:hover:not(:disabled) {
+  color: var(--ink);
 }
 .budget-summary-meta {
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
+  margin-left: 2px;
 }
-.budget-settings[open] summary {
-  margin-bottom: 12px;
-}
-.budget-settings > .field-pair,
-.budget-settings > label,
-.budget-settings > .model-param-field {
-  margin-bottom: 10px;
-}
-.budget-settings > :last-child {
-  margin-bottom: 0;
+.budget-body {
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 .settings-application {
   padding: 20px 22px;

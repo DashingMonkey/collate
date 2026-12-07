@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  animateCollapsible,
   applyFloatingIndicator,
   applyStretchClip,
   beginResizeDrag,
@@ -7,6 +8,7 @@ import {
   computeFloatingMenuLayout,
   computeInsetClip,
   computeStretchClip,
+  detectCollapsibleGapCompensation,
   easeStandard,
   motionDuration,
   normalizeInsetClip,
@@ -292,6 +294,242 @@ describe('motion helpers', () => {
 
       lock2.end();
       expect(dataset.resizing).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('detectCollapsibleGapCompensation 精确识别纵向 Flex/Grid 的 row-gap 并忽略非文档流兄弟节点', () => {
+    const styles = new WeakMap<object, Partial<CSSStyleDeclaration>>();
+    vi.stubGlobal('window', {
+      getComputedStyle: (el: object) =>
+        ({
+          display: 'block',
+          flexDirection: 'row',
+          rowGap: '0px',
+          position: 'static',
+          ...(styles.get(el) ?? {}),
+        }) as CSSStyleDeclaration,
+    });
+
+    try {
+      const parentFlex = {};
+      styles.set(parentFlex, { display: 'flex', flexDirection: 'column', rowGap: '14px' });
+
+      const visiblePrev = { hidden: false, previousElementSibling: null };
+      styles.set(visiblePrev, { display: 'flex', position: 'static' });
+
+      const hiddenPrev = { hidden: true, previousElementSibling: null };
+      const absNext = { hidden: false, nextElementSibling: null };
+      styles.set(absNext, { display: 'block', position: 'absolute' });
+
+      const visibleNext = { hidden: false, nextElementSibling: null };
+      styles.set(visibleNext, { display: 'block', position: 'static' });
+
+      // 中间或末尾位置：使用 marginTop 抵消前向 gap
+      const middleEl = {
+        parentElement: parentFlex,
+        previousElementSibling: visiblePrev,
+        nextElementSibling: visibleNext,
+      } as unknown as HTMLElement;
+      expect(detectCollapsibleGapCompensation(middleEl)).toEqual({ prop: 'marginTop', px: 14 });
+
+      // 首个可见节点（前方只有 hidden，后方有可见兄弟）：使用 marginBottom 抵消后向 gap
+      const firstEl = {
+        parentElement: parentFlex,
+        previousElementSibling: hiddenPrev,
+        nextElementSibling: visibleNext,
+      } as unknown as HTMLElement;
+      expect(detectCollapsibleGapCompensation(firstEl)).toEqual({ prop: 'marginBottom', px: 14 });
+
+      // 唯一可见节点（前后均为隐藏或绝对定位）：不补偿
+      const soleEl = {
+        parentElement: parentFlex,
+        previousElementSibling: hiddenPrev,
+        nextElementSibling: absNext,
+      } as unknown as HTMLElement;
+      expect(detectCollapsibleGapCompensation(soleEl)).toBeNull();
+
+      // 普通 block 父容器或横向 flex：不补偿
+      const blockParent = {};
+      styles.set(blockParent, { display: 'block', rowGap: '14px' });
+      expect(
+        detectCollapsibleGapCompensation({
+          parentElement: blockParent,
+          previousElementSibling: visiblePrev,
+          nextElementSibling: null,
+        } as unknown as HTMLElement),
+      ).toBeNull();
+
+      // Grid 父容器同样生效
+      const gridParent = {};
+      styles.set(gridParent, { display: 'grid', rowGap: '8px' });
+      expect(
+        detectCollapsibleGapCompensation({
+          parentElement: gridParent,
+          previousElementSibling: visiblePrev,
+          nextElementSibling: null,
+        } as unknown as HTMLElement),
+      ).toEqual({ prop: 'marginTop', px: 8 });
+
+      // column-reverse 反向流：优先抵消后向视觉上方的 nextSibling gap
+      const reversedParent = {};
+      styles.set(reversedParent, { display: 'flex', flexDirection: 'column-reverse', rowGap: '10px' });
+      expect(
+        detectCollapsibleGapCompensation({
+          parentElement: reversedParent,
+          previousElementSibling: visiblePrev,
+          nextElementSibling: visibleNext,
+        } as unknown as HTMLElement),
+      ).toEqual({ prop: 'marginTop', px: 10 });
+      expect(
+        detectCollapsibleGapCompensation({
+          parentElement: reversedParent,
+          previousElementSibling: visiblePrev,
+          nextElementSibling: null,
+        } as unknown as HTMLElement),
+      ).toEqual({ prop: 'marginBottom', px: 10 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('animateCollapsible 驱动展开/收起、父级 gap 补偿、中途折返与减弱动态降级', () => {
+    const outerCalls: Array<{ frames: Keyframe[]; opts: KeyframeAnimationOptions }> = [];
+    const innerCalls: Array<{ frames: Keyframe[]; opts: KeyframeAnimationOptions }> = [];
+    const fakeAnim = {
+      playState: 'running',
+      finished: Promise.resolve(),
+      cancel: vi.fn(),
+    } as unknown as Animation;
+
+    const outer = {
+      animate: (frames: Keyframe[], opts: KeyframeAnimationOptions) => {
+        outerCalls.push({ frames, opts });
+        return fakeAnim;
+      },
+    } as unknown as HTMLElement;
+
+    const inner = {
+      getBoundingClientRect: () => ({ height: 120 }),
+      animate: (frames: Keyframe[], opts: KeyframeAnimationOptions) => {
+        innerCalls.push({ frames, opts });
+        return fakeAnim;
+      },
+    } as unknown as HTMLElement;
+
+    // 1. 完整展开（带 14px marginTop 补偿）
+    const openAnims = animateCollapsible(outer, inner, true, {
+      duration: 200,
+      gap: { prop: 'marginTop', px: 14 },
+    });
+    expect(openAnims).toHaveLength(3);
+    expect(outerCalls[0].frames).toEqual([
+      { height: '0.0px', marginTop: '-14.0px' },
+      { height: '120.0px', marginTop: '0.0px' },
+    ]);
+    expect(outerCalls[0].opts.fill).toBeUndefined();
+    expect(innerCalls[0].frames).toEqual([
+      { transform: 'translate3d(0, -4.0px, 0)' },
+      { transform: 'translate3d(0, 0.0px, 0)' },
+    ]);
+    expect(innerCalls[1].frames).toEqual([{ opacity: 0 }, { opacity: 1 }]);
+    expect(innerCalls[1].opts.fill).toBe('backwards');
+    expect(innerCalls[1].opts.delay).toBeGreaterThan(0);
+
+    // 2. 完整收起：带 fill: 'forwards' 杜绝末帧闪回
+    outerCalls.length = 0;
+    innerCalls.length = 0;
+    const closeAnims = animateCollapsible(outer, inner, false, {
+      duration: 180,
+      gap: { prop: 'marginTop', px: 14 },
+    });
+    expect(closeAnims).toHaveLength(3);
+    expect(outerCalls[0].frames).toEqual([
+      { height: '120.0px', marginTop: '0.0px' },
+      { height: '0.0px', marginTop: '-14.0px' },
+    ]);
+    expect(outerCalls[0].opts.fill).toBe('forwards');
+    expect(innerCalls[1].frames).toEqual([{ opacity: 1 }, { opacity: 0 }]);
+    expect(innerCalls[1].opts.fill).toBe('forwards');
+
+    // 3. 中途打断折返：从当前高度/边距/透明度续接并按比例缩短时长
+    outerCalls.length = 0;
+    innerCalls.length = 0;
+    animateCollapsible(outer, inner, true, {
+      duration: 200,
+      gap: { prop: 'marginTop', px: 14 },
+      fromHeight: 60,
+      fromMargin: -7,
+      fromOpacity: 0.5,
+    });
+    expect(outerCalls[0].frames).toEqual([
+      { height: '60.0px', marginTop: '-7.0px' },
+      { height: '120.0px', marginTop: '0.0px' },
+    ]);
+    expect(Number(outerCalls[0].opts.duration)).toBeLessThan(200);
+    expect(innerCalls[1].opts.delay).toBe(0);
+
+    // 4. 收起方向中途折返 + 键盘提速 + 钳位 + marginBottom 首项补偿
+    outerCalls.length = 0;
+    innerCalls.length = 0;
+    animateCollapsible(outer, inner, false, {
+      duration: 180,
+      viaKeyboard: true,
+      gap: { prop: 'marginBottom', px: 12 },
+      fromHeight: 160,
+      fromMargin: 5,
+      fromOpacity: 1.5,
+    });
+    expect(outerCalls[0].frames).toEqual([
+      { height: '120.0px', marginBottom: '0.0px' },
+      { height: '0.0px', marginBottom: '-12.0px' },
+    ]);
+    expect(outerCalls[0].opts.duration).toBe(135);
+    expect(outerCalls[0].opts.fill).toBe('forwards');
+
+    outerCalls.length = 0;
+    innerCalls.length = 0;
+    animateCollapsible(outer, inner, false, {
+      duration: 180,
+      viaKeyboard: true,
+      gap: { prop: 'marginBottom', px: 12 },
+      fromHeight: 36,
+      fromMargin: -8.4,
+      fromOpacity: 0.4,
+    });
+    expect(outerCalls[0].frames).toEqual([
+      { height: '36.0px', marginBottom: '-8.4px' },
+      { height: '0.0px', marginBottom: '-12.0px' },
+    ]);
+    expect(Number(outerCalls[0].opts.duration)).toBeGreaterThanOrEqual(80);
+    expect(Number(outerCalls[0].opts.duration)).toBeLessThan(135);
+    expect(innerCalls[1].frames).toEqual([{ opacity: 0.4 }, { opacity: 0 }]);
+
+    // 5. 零高度与极小变化量短路返回空数组
+    outerCalls.length = 0;
+    innerCalls.length = 0;
+    const zeroInner = {
+      getBoundingClientRect: () => ({ height: 0 }),
+      animate: vi.fn(),
+    } as unknown as HTMLElement;
+    expect(animateCollapsible(outer, zeroInner, true)).toEqual([]);
+    expect(animateCollapsible(outer, inner, true, { fromHeight: 119.5, fromOpacity: 0.995 })).toEqual([]);
+    expect(outerCalls).toHaveLength(0);
+
+    // 6. prefers-reduced-motion 降级：跳过外层高度动画，仅播 150ms 透明度渐变
+    outerCalls.length = 0;
+    innerCalls.length = 0;
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: true }),
+    });
+    try {
+      const reducedAnims = animateCollapsible(outer, inner, false, { duration: 180 });
+      expect(reducedAnims).toHaveLength(1);
+      expect(outerCalls).toHaveLength(0);
+      expect(innerCalls[0].frames).toEqual([{ opacity: 1 }, { opacity: 0 }]);
+      expect(innerCalls[0].opts.duration).toBe(150);
+      expect(innerCalls[0].opts.fill).toBe('forwards');
     } finally {
       vi.unstubAllGlobals();
     }

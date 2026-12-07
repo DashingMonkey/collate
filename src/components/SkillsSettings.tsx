@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -31,6 +31,7 @@ import {
   type SkillDependencyCheck,
 } from '../../shared/types';
 import { i18n } from '../i18n';
+import { Collapsible } from './Collapsible';
 import { confirmDialog } from './ConfirmDialog';
 import {
   MOTION_EASE,
@@ -308,6 +309,7 @@ export function SkillsSettings() {
   const [busy, setBusy] = useState(false);
   const [pullingId, setPullingId] = useState<string | null>(null);
   const [showGit, setShowGit] = useState(false);
+  const gitImportId = useId();
   const [gitUrl, setGitUrl] = useState('');
   const [gitSub, setGitSub] = useState('');
   const [reviewRule, setReviewRule] = useState<Rule | null>(null);
@@ -948,7 +950,13 @@ export function SkillsSettings() {
           >
             <Plus size={12} /> {t('settings:skills.newRuleSkill')}
           </button>
-          <button className="btn small" disabled={busy} onClick={() => setShowGit((v) => !v)}>
+          <button
+            className="btn small"
+            aria-expanded={showGit}
+            aria-controls={showGit ? gitImportId : undefined}
+            disabled={busy}
+            onClick={() => setShowGit((v) => !v)}
+          >
             <Github size={12} /> {t('settings:skills.importGit')}
           </button>
           <button className="btn small" disabled={busy} onClick={() => importSource('zip')}>
@@ -958,7 +966,7 @@ export function SkillsSettings() {
             <FolderOpen size={12} /> {t('settings:skills.importFolder')}
           </button>
         </div>
-        {showGit && (
+        <Collapsible open={showGit} id={gitImportId}>
           <div className="git-row">
             <input
               placeholder={t('settings:skills.gitUrlPlaceholder')}
@@ -981,7 +989,7 @@ export function SkillsSettings() {
               {t('settings:skills.pullImport')}
             </button>
           </div>
-        )}
+        </Collapsible>
         {busy && !pullingId && (
           <div className="side-empty side-loading">
             <span className="spinner sm" />

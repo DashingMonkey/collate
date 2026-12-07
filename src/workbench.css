@@ -3237,14 +3237,17 @@
   background: var(--sidebar);
   overflow: hidden;
 }
-.snapshot-evidence summary {
+.snapshot-evidence-toggle {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
   padding: 10px 14px;
+  gap: 7px;
   font-size: var(--text-sm);
   font-weight: 550;
   color: var(--sub);
-  cursor: pointer;
 }
-.snapshot-evidence summary:hover {
+.snapshot-evidence-toggle:hover:not(:disabled) {
   background: var(--hover);
   color: var(--ink);
 }

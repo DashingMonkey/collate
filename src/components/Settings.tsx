@@ -11,6 +11,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import {
   Check,
+  ChevronRight,
   Copy,
   Eye,
   EyeOff,
@@ -80,6 +81,7 @@ import { useModalDialog } from '../dialog';
 import { MOTION_EASE, REDUCED_FADE_MS, applyStretchClip, prefersReducedMotion, safeAnimate } from '../motion';
 import { call, useApp } from '../state';
 import { ACCENT_THEMES, fullPath } from '../workbench';
+import { Collapsible } from './Collapsible';
 import { InfoTip } from './InfoTip';
 import { confirmDialog } from './ConfirmDialog';
 import { Segmented } from './Segmented';
@@ -371,9 +373,15 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
   const [busy, setBusy] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>([]);
+  const [remoteModelsOpen, setRemoteModelsOpen] = useState(false);
+  const remoteModelsOpenRef = useRef(false);
+  remoteModelsOpenRef.current = remoteModelsOpen;
   const [remoteFilter, setRemoteFilter] = useState('');
   const [manualModel, setManualModel] = useState('');
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [providerFormKey, setProviderFormKey] = useState(0);
+  const advancedPanelId = useId();
   const [exclusionText, setExclusionText] = useState(() => globalExclusions.join('\n'));
 
   useEffect(() => {
@@ -422,10 +430,12 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
     setKey('');
     setClearKey(false);
     setShowKey(false);
+    setRemoteModelsOpen(false);
     setRemoteModels([]);
     setRemoteFilter('');
     setManualModel('');
     setExpandedModel(null);
+    setProviderFormKey((n) => n + 1);
   }
 
   function applyPreset(preset: ProviderPreset) {
@@ -435,10 +445,12 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
     setKey('');
     setClearKey(false);
     setShowKey(false);
+    setRemoteModelsOpen(false);
     setRemoteModels([]);
     setRemoteFilter('');
     setManualModel('');
     setExpandedModel(null);
+    setProviderFormKey((n) => n + 1);
   }
 
   const update = (patch: Partial<ProfileConfig>) => setConfig((c) => ({ ...c, ...patch }));
@@ -718,6 +730,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
         }),
       );
       setRemoteModels(items);
+      setRemoteModelsOpen(items.length > 0);
       if (items.length > 0) {
         const fetchedCtx = new Map(
           items
@@ -1249,7 +1262,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                           </button>
                         </div>
 
-                        {isExpanded && (
+                        <Collapsible key={`mp:${providerFormKey}:${modelId}`} open={isExpanded}>
                           <div className="model-params-panel">
                             <div className="field-pair">
                               <div className="model-param-field">
@@ -1469,7 +1482,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                               </div>
                             )}
                           </div>
-                        )}
+                        </Collapsible>
                       </div>
                     );
                   })}
@@ -1504,7 +1517,16 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                   </button>
                 </div>
 
-                {remoteModels.length > 0 && (
+                <Collapsible
+                  key={`remote:${providerFormKey}`}
+                  open={remoteModelsOpen && remoteModels.length > 0}
+                  onExited={() => {
+                    if (!remoteModelsOpenRef.current) {
+                      setRemoteModels([]);
+                      setRemoteFilter('');
+                    }
+                  }}
+                >
                   <div className="remote-models-box">
                     <div className="remote-models-head">
                       <Search size={12} />
@@ -1519,7 +1541,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                         type="button"
                         className="icon-btn xs"
                         title={t('settings:providers.collapseList')}
-                        onClick={() => setRemoteModels([])}
+                        onClick={() => setRemoteModelsOpen(false)}
                       >
                         <X size={12} />
                       </button>
@@ -1549,11 +1571,18 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                       )}
                     </div>
                   </div>
-                )}
+                </Collapsible>
               </section>
 
-              <details className="budget-settings">
-                <summary>
+              <section className={`budget-settings${advancedOpen ? ' is-open' : ''}`}>
+                <button
+                  type="button"
+                  className="budget-toggle"
+                  aria-expanded={advancedOpen}
+                  aria-controls={advancedOpen ? advancedPanelId : undefined}
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                >
+                  <ChevronRight size={13} className={`chev-rot ${advancedOpen ? 'open' : ''}`} />
                   <span>{t('settings:providers.advancedTitle')}</span>
                   <span className="budget-summary-meta">
                     {(() => {
@@ -1571,74 +1600,80 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                       });
                     })()}
                   </span>
-                </summary>
-                <div className="field-pair">
-                  <label>
-                    {t('settings:providers.timeoutSecondsLabel')}
-                    <NumberField
-                      min={10}
-                      max={1800}
-                      value={config.timeoutSeconds}
-                      onCommit={(v) => update({ timeoutSeconds: v })}
-                    />
-                  </label>
-                  <label>
-                    {t('settings:providers.defaultToolsLabel')}
-                    <Select
-                      variant="block"
-                      value={config.maxToolCalls > 0 ? 'enabled' : 'disabled'}
-                      onChange={(v) =>
-                        update({
-                          maxToolCalls:
-                            v === 'enabled'
-                              ? config.maxToolCalls > 0
-                                ? config.maxToolCalls
-                                : DEFAULT_MAX_TOOL_CALLS
-                              : 0,
-                        })
-                      }
-                      options={[
-                        { value: 'enabled', label: t('settings:providers.toolsEnabledOption') },
-                        { value: 'disabled', label: t('settings:providers.toolsDisabledOption') },
-                      ]}
-                    />
-                  </label>
-                </div>
-                <div className="field-pair">
-                  <div className="model-param-field">
-                    <div className="model-param-head">
-                      <span className="secret-field-label">
-                        {t('settings:providers.defaultConcurrencyLabel')}
-                        <InfoTip text={t('settings:providers.concurrencyTip')} />
-                      </span>
+                </button>
+                <Collapsible open={advancedOpen} id={advancedPanelId}>
+                  <div className="budget-body">
+                    <div className="field-pair">
+                      <label>
+                        {t('settings:providers.timeoutSecondsLabel')}
+                        <NumberField
+                          min={10}
+                          max={1800}
+                          value={config.timeoutSeconds}
+                          onCommit={(v) => update({ timeoutSeconds: v })}
+                        />
+                      </label>
+                      <label>
+                        {t('settings:providers.defaultToolsLabel')}
+                        <Select
+                          variant="block"
+                          value={config.maxToolCalls > 0 ? 'enabled' : 'disabled'}
+                          onChange={(v) =>
+                            update({
+                              maxToolCalls:
+                                v === 'enabled'
+                                  ? config.maxToolCalls > 0
+                                    ? config.maxToolCalls
+                                    : DEFAULT_MAX_TOOL_CALLS
+                                  : 0,
+                            })
+                          }
+                          options={[
+                            { value: 'enabled', label: t('settings:providers.toolsEnabledOption') },
+                            { value: 'disabled', label: t('settings:providers.toolsDisabledOption') },
+                          ]}
+                        />
+                      </label>
                     </div>
-                    <Select
-                      variant="block"
-                      value={String(normalizeMaxConcurrency(config.maxConcurrency, DEFAULT_MAX_CONCURRENCY))}
-                      onChange={(v) =>
-                        update({
-                          maxConcurrency: normalizeMaxConcurrency(Number(v), DEFAULT_MAX_CONCURRENCY),
-                        })
-                      }
-                      options={Array.from(
-                        { length: MAX_MAX_CONCURRENCY - MIN_MAX_CONCURRENCY + 1 },
-                        (_, idx) => {
-                          const n = MIN_MAX_CONCURRENCY + idx;
-                          const label =
-                            n === 0
-                              ? t('settings:providers.concurrencyDisabledOption')
-                              : n === 1
-                                ? t('settings:providers.concurrencySerialOption')
-                                : n === DEFAULT_MAX_CONCURRENCY
-                                  ? t('settings:providers.concurrencyDefaultOption', { count: n })
-                                  : String(n);
-                          return { value: String(n), label };
-                        },
-                      )}
-                    />
+                    <div className="field-pair">
+                      <div className="model-param-field">
+                        <div className="model-param-head">
+                          <span className="secret-field-label">
+                            {t('settings:providers.defaultConcurrencyLabel')}
+                            <InfoTip text={t('settings:providers.concurrencyTip')} />
+                          </span>
+                        </div>
+                        <Select
+                          variant="block"
+                          value={String(
+                            normalizeMaxConcurrency(config.maxConcurrency, DEFAULT_MAX_CONCURRENCY),
+                          )}
+                          onChange={(v) =>
+                            update({
+                              maxConcurrency: normalizeMaxConcurrency(Number(v), DEFAULT_MAX_CONCURRENCY),
+                            })
+                          }
+                          options={Array.from(
+                            { length: MAX_MAX_CONCURRENCY - MIN_MAX_CONCURRENCY + 1 },
+                            (_, idx) => {
+                              const n = MIN_MAX_CONCURRENCY + idx;
+                              const label =
+                                n === 0
+                                  ? t('settings:providers.concurrencyDisabledOption')
+                                  : n === 1
+                                    ? t('settings:providers.concurrencySerialOption')
+                                    : n === DEFAULT_MAX_CONCURRENCY
+                                      ? t('settings:providers.concurrencyDefaultOption', { count: n })
+                                      : String(n);
+                              return { value: String(n), label };
+                            },
+                          )}
+                        />
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </details>
+                </Collapsible>
+              </section>
 
               <div className="form-actions">
                 <button className="btn primary" disabled={busy} onClick={() => void save()}>

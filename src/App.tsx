@@ -18,7 +18,6 @@ import {
   ArrowUp,
   BookOpen,
   Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   Download,
@@ -84,6 +83,7 @@ import {
 import { call, dateTime, resolveWorkspaceUi, useApp } from './state';
 import { formatTokenCompact, formatUsageSummaryTitle, normalizeUsage } from './usage';
 import { previewIdentity } from './components/Preview';
+import { Collapsible } from './components/Collapsible';
 import { DiffDrawer } from './components/DiffDrawer';
 import {
   ACTIVE_REVIEW_STATES,
@@ -5784,7 +5784,10 @@ export default function App() {
                                       {sel.paths.length > 0
                                         ? t('workbench:workbench.dirsCount', { count: sel.paths.length })
                                         : t('workbench:workbench.filterDirs')}
-                                      {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                                      <ChevronRight
+                                        size={11}
+                                        className={`chev-rot ${isExpanded ? 'open' : ''}`}
+                                      />
                                     </button>
                                     <button
                                       type="button"
@@ -5814,7 +5817,7 @@ export default function App() {
                                       ))}
                                     </div>
                                   )}
-                                  {isExpanded && (
+                                  <Collapsible open={isExpanded}>
                                     <div className="dir-filter-panel">
                                       <div className="dir-filter-bar">
                                         <div className="filter-box dir-filter-search">
@@ -5908,7 +5911,7 @@ export default function App() {
                                         </div>
                                       )}
                                     </div>
-                                  )}
+                                  </Collapsible>
                                 </div>
                               );
                             })}

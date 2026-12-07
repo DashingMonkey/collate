@@ -58,6 +58,11 @@ export interface BoxMetrics {
   height: number;
 }
 
+export interface CollapsibleGapCompensation {
+  prop: 'marginTop' | 'marginBottom';
+  px: number;
+}
+
 export interface FloatingMenuLayout {
   left: number;
   top?: number;
@@ -478,6 +483,175 @@ export function animatePopoverExit(
     { duration: motionDuration(duration, viaKeyboard), easing: MOTION_EASE, fill: 'forwards' },
   );
   return a ? [a] : [];
+}
+
+function isFlowSiblingElement(el: Element | null): boolean {
+  if (!el) return false;
+  if ((el as HTMLElement).hidden) return false;
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return true;
+  const cs = window.getComputedStyle(el);
+  if (cs.display === 'none') return false;
+  if (cs.position === 'absolute' || cs.position === 'fixed') return false;
+  return true;
+}
+
+/**
+ * 检测折叠容器所在的父级是否为纵向 Flex / Grid 且存在 `row-gap`：
+ * 若存在可见兄弟节点，闭合帧用负向 `margin-top` / `margin-bottom` 精确抵消父级多出的单份 `gap`，
+ * 杜绝挂载/卸载瞬间产生的空白跳变。
+ */
+export function detectCollapsibleGapCompensation(el: HTMLElement | null): CollapsibleGapCompensation | null {
+  const parent = el?.parentElement;
+  if (!el || !parent || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return null;
+  }
+  const pcs = window.getComputedStyle(parent);
+  const isColFlex =
+    (pcs.display === 'flex' || pcs.display === 'inline-flex') &&
+    (pcs.flexDirection === 'column' || pcs.flexDirection === 'column-reverse');
+  const isGrid = pcs.display === 'grid' || pcs.display === 'inline-grid';
+  if (!isColFlex && !isGrid) return null;
+
+  const gap = Number.parseFloat(pcs.rowGap);
+  if (!Number.isFinite(gap) || gap <= 0) return null;
+
+  const isReversed = isColFlex && pcs.flexDirection === 'column-reverse';
+  let hasPrev = false;
+  for (let cur = el.previousElementSibling; cur; cur = cur.previousElementSibling) {
+    if (isFlowSiblingElement(cur)) {
+      hasPrev = true;
+      break;
+    }
+  }
+  let hasNext = false;
+  for (let cur = el.nextElementSibling; cur; cur = cur.nextElementSibling) {
+    if (isFlowSiblingElement(cur)) {
+      hasNext = true;
+      break;
+    }
+  }
+  if (!hasPrev && !hasNext) return null;
+  if (isReversed) {
+    return hasNext ? { prop: 'marginTop', px: gap } : { prop: 'marginBottom', px: gap };
+  }
+  return hasPrev ? { prop: 'marginTop', px: gap } : { prop: 'marginBottom', px: gap };
+}
+
+/**
+ * 为折叠面板播放可中途折返的展开/收起动画：
+ * - 外层负责高度与可选父级 `row-gap` 负边距补偿，收起带 `fill: 'forwards'` 杜绝末帧闪回；
+ * - 内层错峰淡变 + 轻微 4px 纵向滑入/收束，避免透明度与高度同步在曲线中段发闷；
+ * - `prefers-reduced-motion: reduce` 降级为 150ms 纯淡变。
+ */
+export function animateCollapsible(
+  outer: HTMLElement | null,
+  inner: HTMLElement | null,
+  open: boolean,
+  options: {
+    duration?: number;
+    viaKeyboard?: boolean;
+    gap?: CollapsibleGapCompensation | null;
+    fromHeight?: number | null;
+    fromMargin?: number | null;
+    fromOpacity?: number | null;
+  } = {},
+): Animation[] {
+  if (!outer || !inner) return [];
+  const { duration, viaKeyboard = false, gap = null, fromHeight, fromMargin, fromOpacity } = options;
+
+  if (prefersReducedMotion()) {
+    const startOp =
+      fromOpacity !== null && fromOpacity !== undefined && Number.isFinite(fromOpacity)
+        ? Math.max(0, Math.min(1, fromOpacity))
+        : open
+          ? 0
+          : 1;
+    const endOp = open ? 1 : 0;
+    const a = safeAnimate(inner, [{ opacity: startOp }, { opacity: endOp }], {
+      duration: REDUCED_FADE_MS,
+      easing: 'ease',
+      ...(open ? {} : { fill: 'forwards' }),
+    });
+    return a ? [a] : [];
+  }
+
+  const fullHeight = Math.max(0, inner.getBoundingClientRect().height);
+  if (fullHeight <= 0) return [];
+
+  const startHeight =
+    fromHeight !== null && fromHeight !== undefined && Number.isFinite(fromHeight)
+      ? Math.max(0, Math.min(fullHeight, fromHeight))
+      : open
+        ? 0
+        : fullHeight;
+  const endHeight = open ? fullHeight : 0;
+
+  const startOpacity =
+    fromOpacity !== null && fromOpacity !== undefined && Number.isFinite(fromOpacity)
+      ? Math.max(0, Math.min(1, fromOpacity))
+      : open
+        ? 0
+        : 1;
+  const endOpacity = open ? 1 : 0;
+
+  const ratio = Math.abs(endHeight - startHeight) / fullHeight;
+  if (ratio < 0.01 && Math.abs(endOpacity - startOpacity) < 0.01) return [];
+
+  const baseMs = duration ?? (open ? 200 : 175);
+  const scaledMs =
+    ratio < 0.99 ? Math.max(95, Math.round(baseMs * Math.sqrt(Math.max(0.08, ratio)))) : baseMs;
+  const total = motionDuration(scaledMs, viaKeyboard);
+
+  const outerStart: Keyframe = { height: `${startHeight.toFixed(1)}px` };
+  const outerEnd: Keyframe = { height: `${endHeight.toFixed(1)}px` };
+  if (gap && gap.px > 0) {
+    const closedMargin = -gap.px;
+    const startMargin =
+      fromMargin !== null && fromMargin !== undefined && Number.isFinite(fromMargin)
+        ? Math.max(closedMargin, Math.min(0, fromMargin))
+        : open
+          ? closedMargin
+          : 0;
+    const endMargin = open ? 0 : closedMargin;
+    outerStart[gap.prop] = `${startMargin.toFixed(1)}px`;
+    outerEnd[gap.prop] = `${endMargin.toFixed(1)}px`;
+  }
+
+  const anims: Animation[] = [];
+  const outerAnim = safeAnimate(outer, [outerStart, outerEnd], {
+    duration: total,
+    easing: MOTION_EASE,
+    ...(open ? {} : { fill: 'forwards' }),
+  });
+  if (outerAnim) anims.push(outerAnim);
+
+  const startShiftY = -4 * (1 - startHeight / fullHeight);
+  const endShiftY = open ? 0 : -4;
+  const moveAnim = safeAnimate(
+    inner,
+    [
+      { transform: `translate3d(0, ${startShiftY.toFixed(1)}px, 0)` },
+      { transform: `translate3d(0, ${endShiftY.toFixed(1)}px, 0)` },
+    ],
+    {
+      duration: total,
+      easing: MOTION_EASE,
+      ...(open ? {} : { fill: 'forwards' }),
+    },
+  );
+  if (moveAnim) anims.push(moveAnim);
+
+  const fadeDelay = open && startOpacity <= 0.05 ? Math.round(total * 0.12) : 0;
+  const fadeDur = open ? Math.max(70, Math.round(total * 0.72)) : Math.max(60, Math.round(total * 0.62));
+  const fadeAnim = safeAnimate(inner, [{ opacity: startOpacity }, { opacity: endOpacity }], {
+    delay: fadeDelay,
+    duration: fadeDur,
+    easing: 'ease-out',
+    fill: open ? 'backwards' : 'forwards',
+  });
+  if (fadeAnim) anims.push(fadeAnim);
+
+  return anims;
 }
 
 /** 从 `getComputedStyle(el).transform` 解析 `matrix(...)` / `matrix3d(...)` 的平移分量，供中途打断无缝折返。 */

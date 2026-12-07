@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -1986,6 +1987,137 @@ function ReportTypeIcon({ kind }: { kind: ReportKind }) {
   );
 }
 
+interface ReportContextMenuState {
+  report: ReportSummary;
+  x: number;
+  y: number;
+}
+
+function ReportContextMenu({
+  open,
+  menu,
+  deleteCount,
+  close,
+  onExited,
+  onOpen,
+  onExport,
+  onDelete,
+}: {
+  open: boolean;
+  menu: ReportContextMenuState;
+  deleteCount: number;
+  close: () => void;
+  onExited: () => void;
+  onOpen: (report: ReportSummary) => void;
+  onExport: (report: ReportSummary) => void;
+  onDelete: (report: ReportSummary) => void;
+}) {
+  const { t } = useTranslation('workbench');
+  const ref = useRef<HTMLDivElement>(null);
+  const animsRef = useRef<Animation[]>([]);
+  const genRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      genRef.current += 1;
+      cancelAnimations(animsRef.current);
+      animsRef.current = [];
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, close]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const myGen = ++genRef.current;
+    cancelAnimations(animsRef.current);
+    if (open) {
+      animsRef.current = animatePopoverEnter(el, { originX: 0, originY: -4, duration: 185 });
+    } else {
+      const anims = animatePopoverExit(el, { originX: 0, originY: -4, duration: 150 });
+      animsRef.current = anims;
+      if (anims.length === 0) {
+        onExited();
+      } else {
+        void finishAnimations(anims).then(() => {
+          if (genRef.current === myGen) onExited();
+        });
+      }
+    }
+  }, [open, menu.x, menu.y, onExited]);
+
+  const pos = positionContextMenu(menu.x, menu.y, 200, 152);
+
+  return createPortal(
+    <div
+      ref={ref}
+      className="context-menu js-motion"
+      role="menu"
+      inert={!open}
+      style={
+        {
+          left: pos.left,
+          top: pos.top,
+          transformOrigin: pos.origin,
+          '--xpop-y': pos.flippedY ? '3px' : '-3px',
+        } as React.CSSProperties
+      }
+      onClick={(e) => e.stopPropagation()}
+    >
+      <button
+        role="menuitem"
+        onClick={() => {
+          close();
+          onOpen(menu.report);
+        }}
+      >
+        <BookOpen size={13} />
+        {t('reportList.openReport')}
+      </button>
+      <button
+        role="menuitem"
+        onClick={() => {
+          close();
+          onExport(menu.report);
+        }}
+      >
+        <Download size={13} />
+        {t('reportList.exportMarkdown')}
+      </button>
+      <div className="context-menu-sep" />
+      <button
+        role="menuitem"
+        className="danger"
+        onClick={() => {
+          close();
+          onDelete(menu.report);
+        }}
+      >
+        <Trash2 size={13} />
+        {deleteCount > 1
+          ? t('reportList.deleteSelectedMenu', { count: deleteCount })
+          : t('reportList.deleteReport')}
+      </button>
+    </div>,
+    document.body,
+  );
+}
+
 export function ReportHistory({
   workspaceId,
   open,
@@ -2018,12 +2150,18 @@ export function ReportHistory({
       anchor: null,
     }),
     [deleting, setDeleting] = useState(false),
-    [ctxMenu, setCtxMenu] = useState<{ report: ReportSummary; x: number; y: number } | null>(null);
+    [ctxMenu, setCtxMenu] = useState<ReportContextMenuState | null>(null),
+    [lastCtxMenu, setLastCtxMenu] = useState<ReportContextMenuState | null>(null);
   const multiSelected = selection.ids;
-  const ctxRef = useRef<HTMLDivElement>(null);
+  const ctxPresence = usePresence(Boolean(ctxMenu), 210);
   const ctrlMouseDownRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const platform = window.collate.platform;
+
+  if (ctxMenu && ctxMenu !== lastCtxMenu) {
+    setLastCtxMenu(ctxMenu);
+  }
+  const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
 
   async function load(append = false) {
     if (append && (loadingMore || !cursor)) return;
@@ -2076,22 +2214,6 @@ export function ReportHistory({
     setSelection({ ids: new Set(), anchor: null });
     setCtxMenu(null);
   }, [workspaceId]);
-
-  useEffect(() => {
-    if (!ctxMenu) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (!ctxRef.current?.contains(e.target as Node)) setCtxMenu(null);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setCtxMenu(null);
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [ctxMenu]);
 
   async function removeMany(ids: string[]) {
     if (!ids.length || deleting) return;
@@ -2367,74 +2489,38 @@ export function ReportHistory({
           {t('workbench:reportList.loadMore')}
         </button>
       )}
-      {ctxMenu &&
-        (() => {
-          const pos = positionContextMenu(ctxMenu.x, ctxMenu.y, 200, 152);
-          return createPortal(
-            <div
-              ref={ctxRef}
-              className="context-menu"
-              role="menu"
-              style={
-                {
-                  left: pos.left,
-                  top: pos.top,
-                  transformOrigin: pos.origin,
-                  '--xpop-y': pos.flippedY ? '3px' : '-3px',
-                } as React.CSSProperties
-              }
-              onClick={(e) => e.stopPropagation()}
-            >
-              <button
-                role="menuitem"
-                onClick={() => {
-                  setCtxMenu(null);
-                  setSelection({ ids: new Set(), anchor: ctxMenu.report.id });
-                  open({
-                    kind: 'report',
-                    reportId: ctxMenu.report.id,
-                    title: reportTitle(ctxMenu.report, t),
-                    position: 'drawer',
-                  });
-                }}
-              >
-                <BookOpen size={13} />
-                {t('workbench:reportList.openReport')}
-              </button>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  setCtxMenu(null);
-                  void call(window.collate.reports.export({ reportId: ctxMenu.report.id })).catch(
-                    useApp.getState().setError,
-                  );
-                }}
-              >
-                <Download size={13} />
-                {t('workbench:reportList.exportMarkdown')}
-              </button>
-              <div className="context-menu-sep" />
-              <button
-                role="menuitem"
-                className="danger"
-                onClick={() => {
-                  const targets =
-                    multiSelected.has(ctxMenu.report.id) && selectedIds.length > 1
-                      ? selectedIds
-                      : [ctxMenu.report.id];
-                  setCtxMenu(null);
-                  void removeMany(targets);
-                }}
-              >
-                <Trash2 size={13} />
-                {multiSelected.has(ctxMenu.report.id) && selectedIds.length > 1
-                  ? t('workbench:reportList.deleteSelectedMenu', { count: selectedIds.length })
-                  : t('workbench:reportList.deleteReport')}
-              </button>
-            </div>,
-            document.body,
-          );
-        })()}
+      {ctxPresence.mounted && (ctxMenu ?? lastCtxMenu) && (
+        <ReportContextMenu
+          open={Boolean(ctxMenu)}
+          menu={(ctxMenu ?? lastCtxMenu)!}
+          deleteCount={
+            multiSelected.has((ctxMenu ?? lastCtxMenu)!.report.id) && selectedIds.length > 1
+              ? selectedIds.length
+              : 1
+          }
+          close={closeCtxMenu}
+          onExited={ctxPresence.finishExit}
+          onOpen={(report) => {
+            setSelection({ ids: new Set(), anchor: report.id });
+            open({
+              kind: 'report',
+              reportId: report.id,
+              title: reportTitle(report, t),
+              position: 'drawer',
+            });
+          }}
+          onExport={(report) => {
+            void call(window.collate.reports.export({ reportId: report.id })).catch(
+              useApp.getState().setError,
+            );
+          }}
+          onDelete={(report) => {
+            const targets =
+              multiSelected.has(report.id) && selectedIds.length > 1 ? selectedIds : [report.id];
+            void removeMany(targets);
+          }}
+        />
+      )}
     </div>
   );
 }
