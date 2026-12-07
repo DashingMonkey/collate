@@ -1171,7 +1171,7 @@ export const Report = memo(function Report({
         <time>{dateTime(report.createdAt)}</time>
       </header>
       <div className="report-meta">
-        <div className="report-meta-row scope">
+        <div className="report-meta-row is-scope">
           {commitMode && targetMeta
             ? targetMeta.items.map((item) => (
                 <span
@@ -1229,7 +1229,7 @@ export const Report = memo(function Report({
           {skillName && <span className="pill">{skillName}</span>}
         </div>
         {hasRunMeta && (
-          <div className="report-meta-row run">
+          <div className="report-meta-row is-run">
             {model && <ModelMetaPill model={model} thinking={thinking} />}
             {usage && <TokenUsagePill usage={usage} toolCalls={toolCalls} model={model || undefined} />}
             {durationMs !== null && (
