@@ -950,7 +950,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                       />
                       <button
                         type="button"
-                        className="icon-btn sm"
+                        className="icon-btn secret-toggle-btn"
                         title={showKey ? t('settings:providers.hideKey') : t('settings:providers.showKey')}
                         aria-label={
                           showKey ? t('settings:providers.hideKey') : t('settings:providers.showKey')
@@ -962,7 +962,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                       {selectedProfile?.hasKey && !clearKey && (
                         <button
                           type="button"
-                          className="btn small ghost"
+                          className="btn ghost"
                           title={t('settings:providers.clearKeyTitle')}
                           onClick={() => {
                             setKey('');
@@ -1408,48 +1408,52 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                               </label>
                             </div>
 
-                            <div className="model-param-field">
-                              <div className="model-param-head">
-                                <span className="secret-field-label">
-                                  {t('settings:providers.concurrencyLabel')}
-                                  <InfoTip text={t('settings:providers.concurrencyTip')} />
-                                </span>
-                              </div>
-                              <Select
-                                variant="block"
-                                value={
-                                  typeof raw?.maxConcurrency === 'number'
-                                    ? String(normalizeMaxConcurrency(raw.maxConcurrency, providerConcurrency))
-                                    : 'inherit'
-                                }
-                                onChange={(v) =>
-                                  updateModelSetting(modelId, {
-                                    maxConcurrency:
-                                      v === 'inherit' ? undefined : normalizeMaxConcurrency(Number(v)),
-                                  })
-                                }
-                                options={[
-                                  {
-                                    value: 'inherit',
-                                    label: t('settings:providers.concurrencyFollowProvider', {
-                                      state: providerConcurrencyState,
-                                    }),
-                                  },
-                                  ...Array.from(
-                                    { length: MAX_MAX_CONCURRENCY - MIN_MAX_CONCURRENCY + 1 },
-                                    (_, idx) => {
-                                      const n = MIN_MAX_CONCURRENCY + idx;
-                                      const label =
-                                        n === 0
-                                          ? t('settings:providers.concurrencyDisabledOptionShort')
-                                          : n === 1
-                                            ? t('settings:providers.concurrencySerialOption')
-                                            : String(n);
-                                      return { value: String(n), label };
+                            <div className="field-pair">
+                              <div className="model-param-field">
+                                <div className="model-param-head">
+                                  <span className="secret-field-label">
+                                    {t('settings:providers.concurrencyLabel')}
+                                    <InfoTip text={t('settings:providers.concurrencyTip')} />
+                                  </span>
+                                </div>
+                                <Select
+                                  variant="block"
+                                  value={
+                                    typeof raw?.maxConcurrency === 'number'
+                                      ? String(
+                                          normalizeMaxConcurrency(raw.maxConcurrency, providerConcurrency),
+                                        )
+                                      : 'inherit'
+                                  }
+                                  onChange={(v) =>
+                                    updateModelSetting(modelId, {
+                                      maxConcurrency:
+                                        v === 'inherit' ? undefined : normalizeMaxConcurrency(Number(v)),
+                                    })
+                                  }
+                                  options={[
+                                    {
+                                      value: 'inherit',
+                                      label: t('settings:providers.concurrencyFollowProvider', {
+                                        state: providerConcurrencyState,
+                                      }),
                                     },
-                                  ),
-                                ]}
-                              />
+                                    ...Array.from(
+                                      { length: MAX_MAX_CONCURRENCY - MIN_MAX_CONCURRENCY + 1 },
+                                      (_, idx) => {
+                                        const n = MIN_MAX_CONCURRENCY + idx;
+                                        const label =
+                                          n === 0
+                                            ? t('settings:providers.concurrencyDisabledOptionShort')
+                                            : n === 1
+                                              ? t('settings:providers.concurrencySerialOption')
+                                              : String(n);
+                                        return { value: String(n), label };
+                                      },
+                                    ),
+                                  ]}
+                                />
+                              </div>
                             </div>
 
                             {eff.hasCustomOverride && (
@@ -1470,26 +1474,6 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                     );
                   })}
                 </div>
-
-                {activePreset && activePreset.models.some((m) => !enabledModels.includes(m.id)) && (
-                  <div className="preset-model-chips">
-                    <span className="muted">{t('settings:providers.recommendedModels')}</span>
-                    {activePreset.models
-                      .filter((m) => !enabledModels.includes(m.id))
-                      .map((m) => (
-                        <button
-                          key={m.id}
-                          type="button"
-                          className="model-suggest-chip"
-                          onClick={() => addModel(m.id, m.contextTokens)}
-                        >
-                          <Plus size={11} />
-                          <span>{m.id}</span>
-                          <small>{formatContextTokens(m.contextTokens)}</small>
-                        </button>
-                      ))}
-                  </div>
-                )}
 
                 <div className="manual-model-row">
                   <input
@@ -1620,37 +1604,39 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                     />
                   </label>
                 </div>
-                <div className="model-param-field">
-                  <div className="model-param-head">
-                    <span className="secret-field-label">
-                      {t('settings:providers.defaultConcurrencyLabel')}
-                      <InfoTip text={t('settings:providers.concurrencyTip')} />
-                    </span>
+                <div className="field-pair">
+                  <div className="model-param-field">
+                    <div className="model-param-head">
+                      <span className="secret-field-label">
+                        {t('settings:providers.defaultConcurrencyLabel')}
+                        <InfoTip text={t('settings:providers.concurrencyTip')} />
+                      </span>
+                    </div>
+                    <Select
+                      variant="block"
+                      value={String(normalizeMaxConcurrency(config.maxConcurrency, DEFAULT_MAX_CONCURRENCY))}
+                      onChange={(v) =>
+                        update({
+                          maxConcurrency: normalizeMaxConcurrency(Number(v), DEFAULT_MAX_CONCURRENCY),
+                        })
+                      }
+                      options={Array.from(
+                        { length: MAX_MAX_CONCURRENCY - MIN_MAX_CONCURRENCY + 1 },
+                        (_, idx) => {
+                          const n = MIN_MAX_CONCURRENCY + idx;
+                          const label =
+                            n === 0
+                              ? t('settings:providers.concurrencyDisabledOption')
+                              : n === 1
+                                ? t('settings:providers.concurrencySerialOption')
+                                : n === DEFAULT_MAX_CONCURRENCY
+                                  ? t('settings:providers.concurrencyDefaultOption', { count: n })
+                                  : String(n);
+                          return { value: String(n), label };
+                        },
+                      )}
+                    />
                   </div>
-                  <Select
-                    variant="block"
-                    value={String(normalizeMaxConcurrency(config.maxConcurrency, DEFAULT_MAX_CONCURRENCY))}
-                    onChange={(v) =>
-                      update({
-                        maxConcurrency: normalizeMaxConcurrency(Number(v), DEFAULT_MAX_CONCURRENCY),
-                      })
-                    }
-                    options={Array.from(
-                      { length: MAX_MAX_CONCURRENCY - MIN_MAX_CONCURRENCY + 1 },
-                      (_, idx) => {
-                        const n = MIN_MAX_CONCURRENCY + idx;
-                        const label =
-                          n === 0
-                            ? t('settings:providers.concurrencyDisabledOption')
-                            : n === 1
-                              ? t('settings:providers.concurrencySerialOption')
-                              : n === DEFAULT_MAX_CONCURRENCY
-                                ? t('settings:providers.concurrencyDefaultOption', { count: n })
-                                : String(n);
-                        return { value: String(n), label };
-                      },
-                    )}
-                  />
                 </div>
               </details>
 

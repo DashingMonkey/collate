@@ -212,7 +212,7 @@
   flex: none;
 }
 .filter-box {
-  height: 28px;
+  height: var(--ctrl-h-sm);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -228,6 +228,7 @@
 }
 .filter-box input {
   flex: 1;
+  height: 100%;
   min-width: 0;
   border: 0;
   background: none;
@@ -905,7 +906,7 @@
 }
 .composer > footer .btn {
   width: 100%;
-  min-height: 31px;
+  height: var(--ctrl-h);
 }
 .batch-commit-bar {
   display: flex;
@@ -1785,12 +1786,12 @@
   flex: none;
 }
 .review-button {
-  min-height: 30px;
+  height: var(--ctrl-h);
   padding: 0 12px;
   font-size: var(--text-sm);
 }
 .btn.allcode {
-  min-height: 30px;
+  height: var(--ctrl-h);
   padding: 0 10px;
   font-size: var(--text-sm);
 }
@@ -2583,18 +2584,12 @@
 }
 .report-meta {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding-bottom: 18px;
   border-bottom: 1px solid var(--line);
   margin-bottom: 22px;
-}
-.report-meta-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-height: 22px;
 }
 .model-meta-pill {
   border: 1px solid var(--line-mid);
@@ -3855,12 +3850,15 @@
 }
 .git-row {
   display: flex;
+  align-items: center;
   gap: 6px;
   flex-wrap: wrap;
 }
 .git-row input {
   flex: 1;
   min-width: 180px;
+  height: var(--ctrl-h-sm);
+  padding: 0 9px;
 }
 .git-row .git-sub-input {
   flex: 0.7;

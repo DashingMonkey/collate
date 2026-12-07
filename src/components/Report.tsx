@@ -1163,7 +1163,6 @@ export const Report = memo(function Report({
     }
     return report.snapshots.map((s) => ({ key: s.id, name: s.repositoryDisplayName }));
   }, [commitMode, codebaseMode, targetMeta, report.snapshots]);
-  const hasRunMeta = Boolean(model || usage || durationMs !== null || subagentCount > 0);
   return (
     <article className="report">
       <header className="report-heading">
@@ -1171,80 +1170,74 @@ export const Report = memo(function Report({
         <time>{dateTime(report.createdAt)}</time>
       </header>
       <div className="report-meta">
-        <div className="report-meta-row is-scope">
-          {commitMode && targetMeta
-            ? targetMeta.items.map((item) => (
-                <span
-                  className="pill accent mono"
-                  key={`${item.repoId}:${item.commitOid ?? ''}`}
-                  title={item.commitSubject ?? ''}
-                >
-                  {item.commitOid ? `${item.repoName}@${item.commitOid.slice(0, 8)}` : item.repoName}
-                </span>
-              ))
-            : codebaseMode && targetMeta
-              ? targetMeta.items.map((item) => {
-                  const sourceLabel = item.source
-                    ? t(
-                        item.source === 'head'
-                          ? 'workbench:report.sourceHead'
-                          : 'workbench:report.sourceWorking',
-                      )
-                    : '';
-                  const tooltip = item.paths?.length
-                    ? sourceLabel
-                      ? t('workbench:report.repoSourceDirTooltip', {
-                          repo: item.repoName,
-                          source: sourceLabel,
-                          paths: item.paths.join(', '),
-                        })
-                      : t('workbench:report.dirTooltip', {
-                          repo: item.repoName,
-                          paths: item.paths.join(', '),
-                        })
-                    : sourceLabel
-                      ? t('workbench:report.repoSourceTooltip', {
-                          repo: item.repoName,
-                          source: sourceLabel,
-                        })
-                      : item.repoName;
-                  return (
-                    <span className="pill accent" key={item.repoId} title={tooltip}>
-                      {item.paths?.length
-                        ? t('workbench:report.dirCount', { repo: item.repoName, count: item.paths.length })
-                        : item.repoName}
-                    </span>
-                  );
-                })
-              : stagedRepoTargets.map((item) => (
-                  <span className="pill accent" key={item.key}>
-                    {item.name}
+        {commitMode && targetMeta
+          ? targetMeta.items.map((item) => (
+              <span
+                className="pill accent mono"
+                key={`${item.repoId}:${item.commitOid ?? ''}`}
+                title={item.commitSubject ?? ''}
+              >
+                {item.commitOid ? `${item.repoName}@${item.commitOid.slice(0, 8)}` : item.repoName}
+              </span>
+            ))
+          : codebaseMode && targetMeta
+            ? targetMeta.items.map((item) => {
+                const sourceLabel = item.source
+                  ? t(
+                      item.source === 'head'
+                        ? 'workbench:report.sourceHead'
+                        : 'workbench:report.sourceWorking',
+                    )
+                  : '';
+                const tooltip = item.paths?.length
+                  ? sourceLabel
+                    ? t('workbench:report.repoSourceDirTooltip', {
+                        repo: item.repoName,
+                        source: sourceLabel,
+                        paths: item.paths.join(', '),
+                      })
+                    : t('workbench:report.dirTooltip', {
+                        repo: item.repoName,
+                        paths: item.paths.join(', '),
+                      })
+                  : sourceLabel
+                    ? t('workbench:report.repoSourceTooltip', {
+                        repo: item.repoName,
+                        source: sourceLabel,
+                      })
+                    : item.repoName;
+                return (
+                  <span className="pill accent" key={item.repoId} title={tooltip}>
+                    {item.paths?.length
+                      ? t('workbench:report.dirCount', { repo: item.repoName, count: item.paths.length })
+                      : item.repoName}
                   </span>
-                ))}
+                );
+              })
+            : stagedRepoTargets.map((item) => (
+                <span className="pill accent" key={item.key}>
+                  {item.name}
+                </span>
+              ))}
+        <span className="pill tabular">
+          {codebaseMode
+            ? t('workbench:report.readFilesRatio', { read: fileStats.read, total: fileStats.total })
+            : t('common:counts.files', { count: fileStats.total })}
+        </span>
+        {skillName && <span className="pill">{skillName}</span>}
+        {model && <ModelMetaPill model={model} thinking={thinking} />}
+        {usage && <TokenUsagePill usage={usage} toolCalls={toolCalls} model={model || undefined} />}
+        {durationMs !== null && (
           <span className="pill tabular">
-            {codebaseMode
-              ? t('workbench:report.readFilesRatio', { read: fileStats.read, total: fileStats.total })
-              : t('common:counts.files', { count: fileStats.total })}
+            {t('workbench:report.durationBadge', {
+              duration: formatDuration(durationMs, { subSecond: true }),
+            })}
           </span>
-          {skillName && <span className="pill">{skillName}</span>}
-        </div>
-        {hasRunMeta && (
-          <div className="report-meta-row is-run">
-            {model && <ModelMetaPill model={model} thinking={thinking} />}
-            {usage && <TokenUsagePill usage={usage} toolCalls={toolCalls} model={model || undefined} />}
-            {durationMs !== null && (
-              <span className="pill tabular">
-                {t('workbench:report.durationBadge', {
-                  duration: formatDuration(durationMs, { subSecond: true }),
-                })}
-              </span>
-            )}
-            {subagentCount > 0 && (
-              <span className="pill tabular">
-                {t('workbench:report.subagentBadge', { count: subagentCount })}
-              </span>
-            )}
-          </div>
+        )}
+        {subagentCount > 0 && (
+          <span className="pill tabular">
+            {t('workbench:report.subagentBadge', { count: subagentCount })}
+          </span>
         )}
       </div>
       <Markdown text={report.rawMarkdown} resolveFile={resolveFile} open={open} />
