@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
+import { getTopModalDialog, subscribeTopModalDialog } from '../dialog';
 import {
   MOTION_EASE,
   REDUCED_FADE_MS,
@@ -12,6 +14,63 @@ import {
 import { useApp } from '../state';
 import type { Toast, ToastKind } from '../toast';
 
+export interface ToastPortalContainer {
+  appendChild(node: Node): Node;
+}
+
+export interface ToastPortalDialog extends ToastPortalContainer {
+  isConnected: boolean;
+  open: boolean;
+}
+
+export interface ToastPortalHost {
+  parentNode: unknown;
+}
+
+export interface ToastPopoverElement {
+  matches(selector: string): boolean;
+  showPopover?: () => void;
+  hidePopover?: () => void;
+}
+
+/**
+ * 将 Toast 宿主节点挂载到当前栈顶模态 `<dialog>`（无模态框时回退到 `document.body`），
+ * 并同步 `popover="manual"` 的 Top Layer 置顶状态：
+ * - 挂入栈顶 `<dialog>` 子树可避免被 `showModal()` 标为 `inert` 导致无法点击或穿透关窗；
+ * - 跨容器迁移时先收起再重新 `showPopover()`，确保即便原有 toast 先于弹窗出现，也能重排到新弹窗上方。
+ */
+export function syncToastPortal(params: {
+  host: ToastPortalHost;
+  popover: ToastPopoverElement | null;
+  topDialog: ToastPortalDialog | null;
+  fallbackParent: ToastPortalContainer;
+  hasToasts: boolean;
+}): void {
+  const { host, popover, topDialog, fallbackParent, hasToasts } = params;
+  const targetParent: ToastPortalContainer =
+    topDialog && topDialog.isConnected && topDialog.open ? topDialog : fallbackParent;
+  const moved = host.parentNode !== targetParent;
+  if (moved) {
+    targetParent.appendChild(host as unknown as Node);
+  }
+  if (!popover || typeof popover.showPopover !== 'function') return;
+  try {
+    const isOpen = popover.matches(':popover-open');
+    if (hasToasts) {
+      if (moved && isOpen && typeof popover.hidePopover === 'function') {
+        popover.hidePopover();
+      }
+      if (!popover.matches(':popover-open')) {
+        popover.showPopover();
+      }
+    } else if (isOpen && typeof popover.hidePopover === 'function') {
+      popover.hidePopover();
+    }
+  } catch {
+    /* 不支持或节点暂未入文档时退化成普通 fixed 定位 */
+  }
+}
+
 const ICONS: Record<ToastKind, typeof Info> = {
   success: CheckCircle2,
   error: XCircle,
@@ -21,7 +80,8 @@ const ICONS: Record<ToastKind, typeof Info> = {
 
 /**
  * 右下角通知栈：成功 / 失败 / 警告 / 信息统一从这里出。
- * 用 popover 进入 top layer，保证设置这类原生 dialog 打开时也能浮在上面。
+ * 使用持久化 Portal 宿主跟随当前栈顶原生 `<dialog>` 迁移（避免被 `showModal()` 标为 `inert` 吞掉点击），
+ * 同时配合 `popover="manual"` 进入浏览器 Top Layer，确保无论弹窗先后打开都始终浮在最上层且可一次点击触发。
  * 悬浮或聚焦时暂停自动消失，离场播放向右淡退并对剩余兄弟项做 FLIP 平滑补位。
  */
 function ToastItem({
@@ -56,6 +116,7 @@ function ToastItem({
       onMouseLeave={() => setPaused(false)}
       onFocusCapture={() => setPaused(true)}
       onBlurCapture={() => setPaused(false)}
+      onClick={(event) => event.stopPropagation()}
     >
       <span className="toast-icon" aria-hidden="true">
         <Icon size={15} strokeWidth={2.1} />
@@ -66,6 +127,7 @@ function ToastItem({
         {action && (
           <div className="toast-actions">
             <button
+              type="button"
               className="toast-action"
               onClick={() => {
                 dismiss(toast.id);
@@ -82,7 +144,12 @@ function ToastItem({
           ×{toast.count}
         </span>
       )}
-      <button className="toast-close" aria-label={t('toast.close')} onClick={() => dismiss(toast.id)}>
+      <button
+        type="button"
+        className="toast-close"
+        aria-label={t('toast.close')}
+        onClick={() => dismiss(toast.id)}
+      >
         <X size={13} />
       </button>
       {toast.ttl > 0 && (
@@ -102,9 +169,18 @@ export function ToastStack() {
   const toasts = useApp((s) => s.toasts);
   const dismiss = useApp((s) => s.dismissToast);
   const ref = useRef<HTMLDivElement>(null);
+  // 持久化 Portal 宿主：跨 <dialog> / document.body 迁移时保持 React 子树不卸载，保留悬停/计时器与退场动画状态
+  const [host] = useState<HTMLDivElement | null>(() => {
+    if (typeof document === 'undefined') return null;
+    const el = document.createElement('div');
+    el.className = 'toast-portal-host';
+    el.style.display = 'contents';
+    return el;
+  });
 
   const [rendered, setRendered] = useState<Toast[]>(toasts);
   const [exitingIds, setExitingIds] = useState<Set<string>>(() => new Set());
+  const renderedCountRef = useRef(rendered.length);
   const prevTopMapRef = useRef<Map<string, number>>(new Map());
   const enteredIdsRef = useRef<Set<string>>(new Set());
   const exitStartedRef = useRef<Set<string>>(new Set());
@@ -162,7 +238,45 @@ export function ToastStack() {
     });
   }, [toasts, rendered]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!host || typeof document === 'undefined') return;
+    const sync = (topDialog: HTMLDialogElement | null) => {
+      syncToastPortal({
+        host,
+        popover: ref.current,
+        topDialog,
+        fallbackParent: document.body,
+        hasToasts: (ref.current?.childElementCount ?? renderedCountRef.current) > 0,
+      });
+    };
+    sync(getTopModalDialog());
+    const unsubscribe = subscribeTopModalDialog(sync);
+    return () => {
+      unsubscribe();
+      const node = ref.current;
+      if (node && typeof node.hidePopover === 'function') {
+        try {
+          if (node.matches(':popover-open')) node.hidePopover();
+        } catch {
+          /* 节点已断开或关闭 */
+        }
+      }
+      host.remove();
+    };
+  }, [host]);
+
+  useLayoutEffect(() => {
+    renderedCountRef.current = rendered.length;
+    if (host && typeof document !== 'undefined') {
+      syncToastPortal({
+        host,
+        popover: ref.current,
+        topDialog: getTopModalDialog(),
+        fallbackParent: document.body,
+        hasToasts: rendered.length > 0,
+      });
+      return;
+    }
     const node = ref.current;
     if (!node || typeof node.showPopover !== 'function') return;
     try {
@@ -171,7 +285,7 @@ export function ToastStack() {
     } catch {
       /* 不支持时退化成普通 fixed 定位 */
     }
-  }, [rendered.length]);
+  }, [rendered.length, host]);
 
   // 新增入场 + 退场动画 + 剩余兄弟项 FLIP 补位
   useLayoutEffect(() => {
@@ -261,11 +375,13 @@ export function ToastStack() {
     prevTopMapRef.current = nextTopMap;
   }, [rendered, exitingIds]);
 
-  return (
+  const stack = (
     <div ref={ref} popover="manual" className="toast-stack" role="region" aria-label={t('toast.regionLabel')}>
       {rendered.map((toast) => (
         <ToastItem key={toast.id} toast={toast} exiting={exitingIds.has(toast.id)} dismiss={dismiss} />
       ))}
     </div>
   );
+
+  return host ? createPortal(stack, host) : stack;
 }

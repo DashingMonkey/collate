@@ -4635,7 +4635,10 @@ export default function App() {
     <div
       className={`app platform-${platform}${fullScreen ? ' is-fullscreen' : ''}`}
       onClick={(event) => {
-        if (preview && !(event.target as HTMLElement).closest('.diff-float, [data-preview-trigger], dialog'))
+        if (
+          preview &&
+          !(event.target as HTMLElement).closest('.diff-float, [data-preview-trigger], dialog, .toast-stack')
+        )
           closePreview();
       }}
     >

@@ -33,6 +33,52 @@ export interface ModalDialogOptions {
   exitDuration?: number;
 }
 
+type ModalDialogListener = (topDialog: HTMLDialogElement | null) => void;
+
+const openModalDialogs: HTMLDialogElement[] = [];
+const modalDialogListeners = new Set<ModalDialogListener>();
+
+function emitTopModalDialog(): void {
+  const top = getTopModalDialog();
+  for (const listener of modalDialogListeners) {
+    listener(top);
+  }
+}
+
+/**
+ * 返回当前栈顶且仍处于打开并挂载状态的原生模态 `<dialog>`（无则返回 `null`）。
+ * 自动清理已关闭或已脱离文档的过期条目，供全局 Toast 等 Top-Layer 浮层挂载到非 `inert` 子树。
+ */
+export function getTopModalDialog(): HTMLDialogElement | null {
+  for (let i = openModalDialogs.length - 1; i >= 0; i--) {
+    const dialog = openModalDialogs[i];
+    if (dialog.isConnected && dialog.open) return dialog;
+    openModalDialogs.splice(i, 1);
+  }
+  return null;
+}
+
+export function registerModalDialog(dialog: HTMLDialogElement): void {
+  const existing = openModalDialogs.indexOf(dialog);
+  if (existing !== -1) openModalDialogs.splice(existing, 1);
+  openModalDialogs.push(dialog);
+  emitTopModalDialog();
+}
+
+export function unregisterModalDialog(dialog: HTMLDialogElement): void {
+  const index = openModalDialogs.indexOf(dialog);
+  if (index === -1) return;
+  openModalDialogs.splice(index, 1);
+  emitTopModalDialog();
+}
+
+export function subscribeTopModalDialog(listener: ModalDialogListener): () => void {
+  modalDialogListeners.add(listener);
+  return () => {
+    modalDialogListeners.delete(listener);
+  };
+}
+
 /**
  * 托管原生 `<dialog>` 的模态打开、触发源原位展开/收回、退场动画与焦点回归：
  * - 打开时通过 `useLayoutEffect` 在首帧绘制前启动 FLIP，杜绝居中闪烁；
@@ -173,9 +219,14 @@ export function useModalDialog(
       dialog.focus({ preventScroll: true });
     }
 
+    registerModalDialog(dialog);
+    const onNativeClose = () => unregisterModalDialog(dialog);
+    dialog.addEventListener('close', onNativeClose);
+
     return () => {
       unmountedRef.current = true;
       if (genRef.current === myGen) genRef.current += 1;
+      dialog.removeEventListener('close', onNativeClose);
       cancelAnimations(animsRef.current);
       animsRef.current = [];
       if (dimSource && explicitEl) {
@@ -189,6 +240,7 @@ export function useModalDialog(
         previous instanceof HTMLInputElement ||
         previous instanceof HTMLTextAreaElement;
       if (dialog.open) dialog.close();
+      unregisterModalDialog(dialog);
       if (focusWasInside && shouldRestore && previous?.isConnected) {
         window.requestAnimationFrame(() => {
           if (previous.isConnected) previous.focus({ preventScroll: true });
