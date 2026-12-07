@@ -682,6 +682,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "zeroize",
  "zip",
 ]
 
@@ -694,6 +695,7 @@ dependencies = [
  "chrono",
  "libc",
  "process-wrap",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

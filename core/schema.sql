@@ -300,4 +300,9 @@ BEGIN SELECT RAISE(ABORT,'snapshot is immutable'); END;
 CREATE TRIGGER snapshot_file_immutable BEFORE UPDATE ON snapshot_files
 BEGIN SELECT RAISE(ABORT,'snapshot file is immutable'); END;
 CREATE TRIGGER blob_metadata_immutable BEFORE UPDATE ON blobs
+WHEN NEW.digest IS NOT OLD.digest
+  OR NEW.byte_length IS NOT OLD.byte_length
+  OR NEW.storage_relpath IS NOT OLD.storage_relpath
+  OR NEW.binary IS NOT OLD.binary
+  OR NEW.encoding IS NOT OLD.encoding
 BEGIN SELECT RAISE(ABORT,'blob metadata is immutable'); END;

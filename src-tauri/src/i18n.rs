@@ -138,15 +138,35 @@ pub fn t_for(locale: Locale, ns: &str, key: &str, params: &[(&str, &str)]) -> St
         "errors" => (&b.en_errors, &b.zh_errors),
         _ => (&b.en_desktop, &b.zh_desktop),
     };
-    let mut text = lookup(tree, key)
+    let template = lookup(tree, key)
         .or_else(|| lookup(en_fallback, key))
         .or_else(|| lookup(zh_fallback, key))
-        .unwrap_or(key)
-        .to_string();
-    for (k, v) in params {
-        text = text.replace(&format!("{{{{{k}}}}}"), v);
+        .unwrap_or(key);
+    if params.is_empty() || !template.contains("{{") {
+        return template.to_string();
     }
-    text
+    // 单次扫描替换 `{{key}}`，避免参数值本身包含 `{{otherKey}}` 时触发二次插值。
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let candidate_key = &after_open[..close];
+            if let Some((_, val)) = params.iter().find(|(k, _)| *k == candidate_key) {
+                out.push_str(val);
+            } else {
+                out.push_str(&rest[open..open + 2 + close + 2]);
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn desktop_t(key: &str) -> String {
@@ -200,5 +220,14 @@ mod tests {
             t_for(Locale::En, "errors", "dialogs.addWorkspaceTitle", &[]),
             "dialogs.addWorkspaceTitle"
         );
+        // 单次扫描防二次替换：参数值中含另一个占位符字面量时不得再被展开。
+        let interpolated = t_for(
+            Locale::En,
+            "desktop",
+            "executor.rateLimitRetrying",
+            &[("seconds", "{{attempt}}"), ("attempt", "9"), ("max", "3")],
+        );
+        assert!(interpolated.contains("{{attempt}}"), "{interpolated}");
+        assert!(interpolated.contains("9/3"), "{interpolated}");
     }
 }

@@ -213,6 +213,7 @@
     "invalidSecretRef": "无效凭据标识",
     "dirPermissionFailed": "无法准备本地凭据目录（{{code}}），请检查用户数据目录权限或磁盘状态",
     "masterKeyCorrupt": "本地凭据主密钥已损坏，请检查并重新配置 API Key",
+    "masterKeyUnreadable": "本地凭据主密钥由其他设备或系统账户加密，当前环境无法解密，请在模型设置中重新保存 API Key",
     "masterKeyReadFailed": "无法读取本地凭据主密钥（{{code}}），请检查用户数据目录权限或磁盘状态",
     "masterKeyMissing": "本地凭据主密钥缺失，请重新保存此服务的 API Key",
     "masterKeyWriteFailed": "无法写入本地凭据主密钥（{{code}}），请检查用户数据目录权限或磁盘状态",

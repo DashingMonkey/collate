@@ -45,6 +45,8 @@ impl Service {
     }
     pub(super) fn stage_operation(&self, p: &Value, unstage: bool) -> Result<Value> {
         let repo = string(p, "repoId")?;
+        let repo_lock = self.repo_index_lock(repo);
+        let _repo_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut files: Vec<(String, Option<String>)> = Vec::new();
         for item in p["files"].as_array().map(Vec::as_slice).unwrap_or_default() {
             files.push((
@@ -98,6 +100,8 @@ impl Service {
     }
     pub(super) fn prepare_commit(&self, p: &Value) -> Result<Value> {
         let repo = string(p, "repoId")?;
+        let repo_lock = self.repo_index_lock(repo);
+        let _repo_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snap = self.snapshot(string(p, "snapshotId")?)?;
         if snap.repo_id != repo {
             return Err(invalid_i18n("git.snapshotRepoMismatch", "快照不属于此仓库"));
@@ -117,7 +121,7 @@ impl Service {
         }
         let git = self.git()?;
         let paths = git.validate_identity(&self.store, repo)?;
-        let status = git.status(&self.store, repo, &self.session, 0)?;
+        let status = git.status(&self.store, repo, self.session(), 0)?;
         if status.index_conflict {
             return Err(AppError::i18n(
                 "INDEX_CONFLICT",
@@ -182,6 +186,10 @@ impl Service {
             string(p, "planId")?,
         )?;
         let repo = string(&plan, "repoId")?;
+        let sync_lock = (!plan["pushTarget"].is_null()).then(|| self.repo_sync_lock(repo));
+        let _sync_guard = sync_lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
         let (op, fresh) = self.begin_operation(p, "commit", repo)?;
         if !fresh {
             return value(self.operation(&op)?);
@@ -216,97 +224,104 @@ impl Service {
         value(self.operation(&op)?)
     }
     fn commit_inner(&self, op: &str, plan: &Value) -> Result<()> {
-        self.op_state(op, "validating", None)?;
         let repo = string(plan, "repoId")?;
-        let git = self.git()?;
-        let paths = git.validate_identity(&self.store, repo)?;
-        let head = git.head(&paths.root);
-        let tree = git.tree(&paths.root)?;
-        let expected_head = optional_string(plan, "expectedHeadOid");
-        let expected_tree = string(plan, "expectedIndexTreeOid")?;
-        if head.as_deref() != expected_head
-            || tree != expected_tree
-            || git.branch(&paths.root).as_deref() != optional_string(plan, "branchRef")
-        {
-            return Err(AppError::i18n(
-                "STATE_CHANGED",
-                "git.stateChangedBeforeCommitInner",
-                "提交前暂存区、分支或 HEAD 已改变",
-            ));
-        }
-        let draft = self
-            .draft(repo)?
-            .ok_or_else(|| invalid_i18n("git.draftNotFound", "草稿不存在"))?;
-        if draft.id != string(plan, "draftId")?
-            || draft.edit_version != number(plan, "draftVersion")?
-        {
-            return Err(AppError::i18n(
-                "STATE_CHANGED",
-                "git.commitMessageChanged",
-                "提交消息已改变，请重新发起",
-            ));
-        }
-        self.store.db.execute("UPDATE git_operations SET snapshot_id=?1,expected_head_oid=?2,expected_index_tree_oid=?3,requested_message=?4,remote_name=?5,target_ref=?6 WHERE id=?7",params![string(plan,"snapshotId")?,expected_head,expected_tree,string(plan,"messageText")?,optional_string(&plan["pushTarget"],"remote"),optional_string(&plan["pushTarget"],"targetRef"),op])?;
-        self.op_state(op, "committing", None)?;
-        let out = git.run(
-            &paths.root,
-            &["commit", "--file=-"],
-            Some(string(plan, "messageText")?.as_bytes()),
-            true,
-        )?;
-        let actual = git.head(&paths.root);
-        if actual == head {
-            let error = if out.success {
-                AppError::i18n(
-                    "OUTCOME_UNKNOWN",
-                    "git.commitNoNewHead",
-                    "Git 返回成功但未观察到新提交，请核对",
-                )
-            } else {
-                git_error(&out.stderr)
-            };
-            self.op_state(
-                op,
-                if out.success {
-                    "commit_outcome_unknown"
-                } else {
-                    "commit_failed"
-                },
-                Some(&error),
+        let actual_to_push = {
+            let index_lock = self.repo_index_lock(repo);
+            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.op_state(op, "validating", None)?;
+            let git = self.git()?;
+            let paths = git.validate_identity(&self.store, repo)?;
+            let head = git.head(&paths.root);
+            let tree = git.tree(&paths.root)?;
+            let expected_head = optional_string(plan, "expectedHeadOid");
+            let expected_tree = string(plan, "expectedIndexTreeOid")?;
+            if head.as_deref() != expected_head
+                || tree != expected_tree
+                || git.branch(&paths.root).as_deref() != optional_string(plan, "branchRef")
+            {
+                return Err(AppError::i18n(
+                    "STATE_CHANGED",
+                    "git.stateChangedBeforeCommitInner",
+                    "提交前暂存区、分支或 HEAD 已改变",
+                ));
+            }
+            let draft = self
+                .draft(repo)?
+                .ok_or_else(|| invalid_i18n("git.draftNotFound", "草稿不存在"))?;
+            if draft.id != string(plan, "draftId")?
+                || draft.edit_version != number(plan, "draftVersion")?
+            {
+                return Err(AppError::i18n(
+                    "STATE_CHANGED",
+                    "git.commitMessageChanged",
+                    "提交消息已改变，请重新发起",
+                ));
+            }
+            self.store.db.execute("UPDATE git_operations SET snapshot_id=?1,expected_head_oid=?2,expected_index_tree_oid=?3,requested_message=?4,remote_name=?5,target_ref=?6 WHERE id=?7",params![string(plan,"snapshotId")?,expected_head,expected_tree,string(plan,"messageText")?,optional_string(&plan["pushTarget"],"remote"),optional_string(&plan["pushTarget"],"targetRef"),op])?;
+            self.op_state(op, "committing", None)?;
+            let out = git.run(
+                &paths.root,
+                &["commit", "--file=-"],
+                Some(string(plan, "messageText")?.as_bytes()),
+                true,
             )?;
-            return Ok(());
-        }
-        let Some(actual) = actual else {
-            return Err(AppError::i18n(
-                "OUTCOME_UNKNOWN",
-                "git.headUnavailableAfterCommit",
-                "提交后 HEAD 不可用",
-            ));
+            let actual = git.head(&paths.root);
+            if actual == head {
+                let error = if out.success {
+                    AppError::i18n(
+                        "OUTCOME_UNKNOWN",
+                        "git.commitNoNewHead",
+                        "Git 返回成功但未观察到新提交，请核对",
+                    )
+                } else {
+                    git_error(&out.stderr)
+                };
+                self.op_state(
+                    op,
+                    if out.success {
+                        "commit_outcome_unknown"
+                    } else {
+                        "commit_failed"
+                    },
+                    Some(&error),
+                )?;
+                return Ok(());
+            }
+            let Some(actual) = actual else {
+                return Err(AppError::i18n(
+                    "OUTCOME_UNKNOWN",
+                    "git.headUnavailableAfterCommit",
+                    "提交后 HEAD 不可用",
+                ));
+            };
+            let actual_tree =
+                git.text(&paths.root, &["show", "-s", "--format=%T", &actual, "--"])?;
+            let parents = git.text(&paths.root, &["show", "-s", "--format=%P", &actual, "--"])?;
+            let message = git.text(&paths.root, &["show", "-s", "--format=%B", &actual, "--"])?;
+            self.store.db.execute("UPDATE git_operations SET actual_commit_oid=?1,actual_tree_oid=?2,actual_message=?3,updated_at=?4 WHERE id=?5",params![actual,actual_tree,message,now(),op])?;
+            if !out.success
+                || actual_tree != expected_tree
+                || parents != expected_head.unwrap_or("")
+                || git.branch(&paths.root).as_deref() != optional_string(plan, "branchRef")
+                || git.head(&paths.root).as_deref() != Some(actual.as_str())
+            {
+                self.op_state(op,"committed_unverified",Some(&AppError::i18n("STATE_CHANGED","git.committedUnverified","本地提交已创建，但内容或分支状态与提交计划不一致，已停止自动推送。请核对实际 commit；不会自动回滚或重复提交。")))?;
+                return Ok(());
+            }
+            self.op_state(op, "committed", None)?;
+            self.store.db.execute(
+                "UPDATE message_drafts SET text='',edit_version=edit_version+1,updated_at=?1 WHERE id=?2 AND edit_version=?3",
+                params![now(), draft.id, draft.edit_version],
+            )?;
+            actual
         };
-        let actual_tree = git.text(&paths.root, &["show", "-s", "--format=%T", &actual, "--"])?;
-        let parents = git.text(&paths.root, &["show", "-s", "--format=%P", &actual, "--"])?;
-        let message = git.text(&paths.root, &["show", "-s", "--format=%B", &actual, "--"])?;
-        self.store.db.execute("UPDATE git_operations SET actual_commit_oid=?1,actual_tree_oid=?2,actual_message=?3,updated_at=?4 WHERE id=?5",params![actual,actual_tree,message,now(),op])?;
-        if !out.success
-            || actual_tree != expected_tree
-            || parents != expected_head.unwrap_or("")
-            || git.branch(&paths.root).as_deref() != optional_string(plan, "branchRef")
-            || git.head(&paths.root).as_deref() != Some(actual.as_str())
-        {
-            self.op_state(op,"committed_unverified",Some(&AppError::i18n("STATE_CHANGED","git.committedUnverified","本地提交已创建，但内容或分支状态与提交计划不一致，已停止自动推送。请核对实际 commit；不会自动回滚或重复提交。")))?;
-            return Ok(());
-        }
-        self.op_state(op, "committed", None)?;
-        self.store.db.execute(
-            "UPDATE message_drafts SET text='',edit_version=edit_version+1,updated_at=?1 WHERE id=?2 AND edit_version=?3",
-            params![now(), draft.id, draft.edit_version],
-        )?;
+        // 本地提交完成后已释放 index 锁，网络推送阶段不再阻塞本仓的 status/diff 查询。
         if !plan["pushTarget"].is_null() {
             self.op_state(op, "pushing", None)?;
             self.push_oid(
                 op,
                 repo,
-                &actual,
+                &actual_to_push,
                 string(&plan["pushTarget"], "remote")?,
                 string(&plan["pushTarget"], "targetRef")?,
                 true,
@@ -375,6 +390,8 @@ impl Service {
     }
     pub(super) fn sync_operation(&self, method: &str, p: &Value) -> Result<Value> {
         let repo = string(p, "repoId")?;
+        let sync_lock = self.repo_sync_lock(repo);
+        let _sync_guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
         let kind = method.trim_start_matches("git.");
         let (op, fresh) = self.begin_operation(p, kind, repo)?;
         if fresh {
@@ -434,7 +451,9 @@ impl Service {
                     )?;
                     (oid, remote, target)
                 } else {
-                    let status = git.status(&self.store, repo, &self.session, 0)?;
+                    let index_lock = self.repo_index_lock(repo);
+                    let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let status = git.status(&self.store, repo, self.session(), 0)?;
                     let upstream = status.upstream.ok_or_else(|| {
                         AppError::i18n(
                             "UPSTREAM_REQUIRED",
@@ -480,7 +499,11 @@ impl Service {
         // 不再提前拦截已暂存改动（对齐 VS Code 与 dsh-git-panel）：
         // 若已暂存文件与远端改动无冲突，git pull 可直接拉取并保留暂存区；
         // 若确实冲突或策略要求干净 index，由 git 自身安全拒绝且绝不自动 stash。
-        let status = git.status(&self.store, repo, &self.session, 0)?;
+        let status = {
+            let index_lock = self.repo_index_lock(repo);
+            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+            git.status(&self.store, repo, self.session(), 0)?
+        };
         let upstream = status.upstream.ok_or_else(|| {
             AppError::i18n(
                 "UPSTREAM_REQUIRED",
@@ -524,7 +547,9 @@ impl Service {
         if !fetched.success {
             return Err(git_error(&fetched.stderr));
         }
-        let after = git.status(&self.store, repo, &self.session, 0)?;
+        let index_lock = self.repo_index_lock(repo);
+        let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let after = git.status(&self.store, repo, self.session(), 0)?;
         // 未暂存 / 未跟踪文件在 Fetch 前后本来就可能存在，不再作为"状态变化"；
         // HEAD、index tree 与分支仍是冻结基准，任一变化即中止。
         if after.expected.head_oid != status.expected.head_oid
@@ -569,6 +594,8 @@ impl Service {
     /// 避免在 HEAD 已移动时误撤其他提交，也不自动回滚或重放。
     pub(super) fn reset_operation(&self, p: &Value) -> Result<Value> {
         let repo = string(p, "repoId")?;
+        let repo_lock = self.repo_index_lock(repo);
+        let _repo_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (op, fresh) = self.begin_operation(p, "reset", repo)?;
         if fresh {
             self.op_state(&op, "validating", None)?;
@@ -681,7 +708,12 @@ impl Service {
         let operation = self.operation(string(p, "operationId")?)?;
         let git = self.git()?;
         let root = Git::paths(&self.store, &operation.repo_id)?.root;
-        let mut facts = json!({"currentHead":git.head(&root),"currentTree":git.tree(&root).ok(),"automaticReplay":false});
+        let current_tree = {
+            let index_lock = self.repo_index_lock(&operation.repo_id);
+            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+            git.tree(&root).ok()
+        };
+        let mut facts = json!({"currentHead":git.head(&root),"currentTree":current_tree,"automaticReplay":false});
         if let Some(oid) = &operation.actual_commit_oid {
             let target:Option<(String,String)>=self.store.db.query_row("SELECT remote_name,target_ref FROM git_operations WHERE id=?1 AND remote_name IS NOT NULL AND target_ref IS NOT NULL",[&operation.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             if let Some((remote, target)) = target {

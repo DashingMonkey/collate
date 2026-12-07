@@ -371,27 +371,30 @@ impl Service {
                 let git = self.git()?;
                 let mut context_repos = Vec::new();
                 for repo in self.repositories(ws)? {
-                    let (tree_oid, tree_source) =
-                        if let Some(snap) = snaps.iter().find(|s| s.repo_id == repo.id) {
-                            // 统一复用已冻结快照的 index_tree_oid（staged 与 commit 模式一致），
-                            // 避免二次 write-tree 带来冻结竞态或污染索引缓存。
-                            (Some(snap.index_tree_oid.clone()), "index")
+                    let (tree_oid, tree_source) = if let Some(snap) =
+                        snaps.iter().find(|s| s.repo_id == repo.id)
+                    {
+                        // 统一复用已冻结快照的 index_tree_oid（staged 与 commit 模式一致），
+                        // 避免二次 write-tree 带来冻结竞态或污染索引缓存。
+                        (Some(snap.index_tree_oid.clone()), "index")
+                    } else {
+                        // 工作空间内未纳入本次变更的兄弟仓库：优先只读解析 HEAD^{tree}（有引用且不写 .git），
+                        // 仅在尚无提交的空仓库时回落 write-tree，并如实记录 treeSource。
+                        let root = Git::paths(&self.store, &repo.id)?.root;
+                        if let Some(head_tree) = git.head(&root).and_then(|head| {
+                            git.text(
+                                &root,
+                                &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+                            )
+                            .ok()
+                        }) {
+                            (Some(head_tree), "head")
                         } else {
-                            // 工作空间内未纳入本次变更的兄弟仓库：优先只读解析 HEAD^{tree}（有引用且不写 .git），
-                            // 仅在尚无提交的空仓库时回落 write-tree，并如实记录 treeSource。
-                            let root = Git::paths(&self.store, &repo.id)?.root;
-                            if let Some(head_tree) = git.head(&root).and_then(|head| {
-                                git.text(
-                                    &root,
-                                    &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
-                                )
-                                .ok()
-                            }) {
-                                (Some(head_tree), "head")
-                            } else {
-                                (git.tree(&root).ok(), "index")
-                            }
-                        };
+                            let index_lock = self.repo_index_lock(&repo.id);
+                            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            (git.tree(&root).ok(), "index")
+                        }
+                    };
                     context_repos.push(json!({
                         "repoId": repo.id,
                         "name": repo.display_name,
@@ -403,7 +406,7 @@ impl Service {
                 let review = requested_review_id.unwrap_or_else(id);
                 let t = now();
                 let rule = self.rule(None, "review")?;
-                let tx = self.store.db.unchecked_transaction()?;
+                let tx = self.store.begin_immediate()?;
                 tx.execute("INSERT INTO review_sessions (id,workspace_id,state,intent,executor_profile_id,prompt_version,review_rule_version_id,context_manifest_json,created_at,updated_at) VALUES (?1,?2,'running',?3,?4,'review-v2',?5,?6,?7,?7)",params![review,ws,string(p,"intent")?,profile,rule.id,context.to_string(),t])?;
                 for (i, s) in snaps.iter().enumerate() {
                     let sort_order = i64::try_from(i)
@@ -615,7 +618,7 @@ impl Service {
                     }
                     snaps
                 };
-                let tx = self.store.db.unchecked_transaction()?;
+                let tx = self.store.begin_immediate()?;
                 let updated=tx.execute("UPDATE review_sessions SET state='finalizing',version=version+1 WHERE id=?1 AND version=?2 AND state='running'",params![review,number(p,"expectedVersion")?])?;
                 if updated != 1 {
                     return Err(AppError::i18n(
@@ -657,7 +660,7 @@ impl Service {
                 let ws = string(p, "workspaceId")?;
                 let snaps = self.scoped_snapshots(ws, &strings(p, "snapshotIds")?)?;
                 let decision = id();
-                let tx = self.store.db.unchecked_transaction()?;
+                let tx = self.store.begin_immediate()?;
                 tx.execute(
                     "INSERT INTO scope_decisions VALUES (?1,?2,'skipped',NULL,?3)",
                     params![decision, ws, now()],
@@ -778,7 +781,7 @@ impl Service {
             }
             "reports.delete" => {
                 let report = string(p, "reportId")?;
-                let tx = self.store.db.unchecked_transaction()?;
+                let tx = self.store.begin_immediate()?;
                 let review: Option<String> = tx
                     .query_row("SELECT review_id FROM reports WHERE id=?1", [report], |r| {
                         r.get(0)
@@ -803,7 +806,7 @@ impl Service {
                 if ids.is_empty() || ids.len() > 500 {
                     return Err(invalid("reportIds"));
                 }
-                let tx = self.store.db.unchecked_transaction()?;
+                let tx = self.store.begin_immediate()?;
                 let mut deleted = 0usize;
                 let mut reviews: Vec<String> = Vec::new();
                 for report in &ids {
@@ -1051,15 +1054,12 @@ impl Service {
                     "搜索词长度应为 2–200",
                 ));
             }
+            let matcher = regex::RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(true)
+                .build()
+                .map_err(|_| invalid("query"))?;
             let review = string(p, "reviewId")?;
-            let mut paths = self.context_paths(repo, &scope, source)?;
-            if let Some(ref pref) = extra_prefix {
-                let single = vec![pref.clone()];
-                paths.retain(|item| path_matches_prefixes(item, &single));
-            }
-            paths.retain(|item| !excluded(&task, item));
-            let total = paths.len();
-            let candidates: &[Vec<u8>] = &paths[..paths.len().min(500)];
+            let scope_prefixes = scope_dir_prefixes(&scope);
 
             // 一次性查出当前审查已冻结的证据（按 raw_path 索引），避免未命中文件也写入 path_tokens 或 context_evidence。
             let mut existing_by_path =
@@ -1083,130 +1083,260 @@ impl Service {
             }
 
             let root = Git::paths(&self.store, repo)?.root;
-            // index/head 源一次性用 ls-tree + cat-file --batch 批量预览，彻底避免每文件拉起 3 个 Git 进程。
-            let mut batch_previews = std::collections::HashMap::<usize, Content>::new();
-            if source != "working" {
-                let tree_oid = string(&scope, "treeOid")?;
-                let entries = self.git()?.tree_entries(&root, tree_oid)?;
-                let mut batch_indices = Vec::new();
-                let mut batch_items = Vec::new();
-                for (idx, path) in candidates.iter().enumerate() {
-                    if existing_by_path.contains_key(path) {
-                        continue;
-                    }
-                    if let Some((oid, mode)) = entries.get(path) {
-                        batch_indices.push(idx);
-                        batch_items.push((oid.clone(), mode.clone()));
-                    }
-                }
-                if !batch_items.is_empty() {
-                    let previews = self.git()?.objects_batch_preview(&root, &batch_items)?;
-                    for (idx, item) in batch_indices.into_iter().zip(previews) {
-                        if let Some(content) = item {
-                            batch_previews.insert(idx, content);
-                        }
-                    }
-                }
-            }
-
             let mut matches = Vec::new();
-            let mut examined = 0;
-            for (idx, path) in candidates.iter().enumerate() {
-                examined += 1;
-                let (existing_key, content) =
-                    if let Some((path_key, hash, metadata)) = existing_by_path.get(path) {
-                        let bytes = self.store.read_blob(hash)?;
-                        let meta: Value = serde_json::from_str(metadata)?;
-                        let mode = meta["mode"].as_str().unwrap_or("unknown");
-                        let mut c = crate::git::preview(&bytes, None, mode);
-                        c.blob_id = Some(hash.clone());
-                        (Some(path_key.clone()), c)
-                    } else if source == "working" {
-                        match self.read_working(&root, path) {
-                            Ok(c) => (None, c),
-                            Err(e)
-                                if ["CONTENT_LIMIT", "UNSUPPORTED_CAPABILITY"]
-                                    .contains(&e.code.as_str()) =>
-                            {
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else if let Some(c) = batch_previews.remove(&idx) {
-                        (None, c)
-                    } else {
-                        continue;
-                    };
+            let mut examined = 0usize;
 
-                if content.truncated
-                    || content.binary
-                    || content.kind == "gitlink"
-                    || content.kind == "absent"
-                {
-                    continue;
-                }
-                if let Some(text) = &content.text {
-                    let lines: Vec<_> = text
-                        .lines()
-                        .enumerate()
-                        .filter(|(_, l)| l.contains(query))
-                        .take(5)
-                        .map(|(i, l)| {
-                            json!({"line": i + 1, "text": l.chars().take(300).collect::<String>()})
+            let complete = if source != "working" {
+                // index/head 源直接用 `git grep -l -I -z -F -i <treeOid>` 在 C 层多线程搜索整棵冻结树：
+                // 彻底消除 500 文件字母序截断与大小写敏感漏检，且在读入内容前严格按 exclusions 过滤隐私文件。
+                let tree_oid = string(&scope, "treeOid")?;
+                let grep_pathspecs: Vec<String> = if let Some(ref pref) = extra_prefix {
+                    if scope_prefixes.is_empty()
+                        || scope_prefixes
+                            .iter()
+                            .any(|sp| pref == sp || pref.starts_with(&format!("{sp}/")))
+                    {
+                        vec![pref.clone()]
+                    } else {
+                        scope_prefixes.clone()
+                    }
+                } else {
+                    scope_prefixes.clone()
+                };
+                let mut hit_paths =
+                    self.git()?
+                        .grep_tree_files(&root, tree_oid, query, &grep_pathspecs)?;
+                hit_paths.retain(|item| {
+                    safe_relative(item).is_ok()
+                        && (scope_prefixes.is_empty()
+                            || path_matches_prefixes(item, &scope_prefixes))
+                        && extra_prefix.as_ref().is_none_or(|pref| {
+                            path_matches_prefixes(item, std::slice::from_ref(pref))
                         })
+                        && !excluded(&task, item)
+                });
+                let total_hits = hit_paths.len();
+                let mut processed_hits = 0usize;
+                for chunk in hit_paths.chunks(40) {
+                    if matches.len() >= 20 {
+                        break;
+                    }
+                    let uncached: Vec<Vec<u8>> = chunk
+                        .iter()
+                        .filter(|path| !existing_by_path.contains_key(*path))
+                        .cloned()
                         .collect();
-                    if !lines.is_empty() {
-                        // 仅对命中文件冻结落盘并登记证据，未命中文件不污染 context_evidence。
-                        let (path_key, digest) = if let Some(key) = existing_key {
-                            (key, content.blob_id)
-                        } else {
-                            let key = self.store.token(repo, path)?;
-                            let stored = self.store.put_blob(
-                                text.as_bytes(),
-                                content.git_oid.clone(),
-                                &content.mode,
-                            )?;
-                            let hash = stored.blob_id.clone().ok_or_else(|| {
-                                AppError::i18n(
-                                    "STORAGE_ERROR",
-                                    "storage.missingContentDigest",
-                                    "内容摘要缺失",
-                                )
-                            })?;
-                            self.store.db.execute(
-                                "INSERT OR IGNORE INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                                params![
-                                    id(),
-                                    review,
-                                    repo,
-                                    key,
-                                    source,
-                                    hash,
-                                    json!({
-                                        "capturedAt": now(),
-                                        "path": String::from_utf8_lossy(path),
-                                        "mode": content.mode,
-                                        "source": evidence_source_label,
-                                        "notPartOfStagedChanges": task["context"]["reviewMode"] != "codebase",
-                                    })
-                                    .to_string(),
-                                ],
-                            )?;
-                            (key, Some(hash))
-                        };
-                        matches.push(json!({"pathKey": path_key, "path": String::from_utf8_lossy(path), "lines": lines, "digest": digest}));
+                    let mut batch_previews = std::collections::HashMap::<Vec<u8>, Content>::new();
+                    if !uncached.is_empty() {
+                        let entries = self
+                            .git()?
+                            .tree_entries_for_paths(&root, tree_oid, &uncached)?;
+                        let mut batch_paths = Vec::new();
+                        let mut batch_items = Vec::new();
+                        for path in &uncached {
+                            if let Some((oid, mode)) = entries.get(path) {
+                                batch_paths.push(path.clone());
+                                batch_items.push((oid.clone(), mode.clone()));
+                            }
+                        }
+                        if !batch_items.is_empty() {
+                            let previews =
+                                self.git()?.objects_batch_preview(&root, &batch_items)?;
+                            for (path, item) in batch_paths.into_iter().zip(previews) {
+                                if let Some(content) = item {
+                                    batch_previews.insert(path, content);
+                                }
+                            }
+                        }
+                    }
+                    for path in chunk {
+                        processed_hits += 1;
+                        examined += 1;
+                        let (existing_key, content) =
+                            if let Some((path_key, hash, metadata)) = existing_by_path.get(path) {
+                                let bytes = self.store.read_blob(hash)?;
+                                let meta: Value = serde_json::from_str(metadata)?;
+                                let mode = meta["mode"].as_str().unwrap_or("unknown");
+                                let mut c = crate::git::preview(&bytes, None, mode);
+                                c.blob_id = Some(hash.clone());
+                                (Some(path_key.clone()), c)
+                            } else if let Some(c) = batch_previews.remove(path) {
+                                (None, c)
+                            } else {
+                                continue;
+                            };
+                        if content.truncated
+                            || content.binary
+                            || content.kind == "gitlink"
+                            || content.kind == "absent"
+                        {
+                            continue;
+                        }
+                        if let Some(text) = &content.text {
+                            let lines: Vec<_> = text
+                                .lines()
+                                .enumerate()
+                                .filter(|(_, l)| matcher.is_match(l))
+                                .take(5)
+                                .map(|(i, l)| {
+                                    json!({"line": i + 1, "text": l.chars().take(300).collect::<String>()})
+                                })
+                                .collect();
+                            if !lines.is_empty() {
+                                let (path_key, digest) = if let Some(key) = existing_key {
+                                    (key, content.blob_id)
+                                } else {
+                                    let key = self.store.token(repo, path)?;
+                                    let stored = self.store.put_blob(
+                                        text.as_bytes(),
+                                        content.git_oid.clone(),
+                                        &content.mode,
+                                    )?;
+                                    let hash = stored.blob_id.clone().ok_or_else(|| {
+                                        AppError::i18n(
+                                            "STORAGE_ERROR",
+                                            "storage.missingContentDigest",
+                                            "内容摘要缺失",
+                                        )
+                                    })?;
+                                    self.store.db.execute(
+                                        "INSERT OR IGNORE INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                                        params![
+                                            id(),
+                                            review,
+                                            repo,
+                                            key,
+                                            source,
+                                            hash,
+                                            json!({
+                                                "capturedAt": now(),
+                                                "path": String::from_utf8_lossy(path),
+                                                "mode": content.mode,
+                                                "source": evidence_source_label,
+                                                "notPartOfStagedChanges": task["context"]["reviewMode"] != "codebase",
+                                            })
+                                            .to_string(),
+                                        ],
+                                    )?;
+                                    (key, Some(hash))
+                                };
+                                matches.push(json!({"pathKey": path_key, "path": String::from_utf8_lossy(path), "lines": lines, "digest": digest}));
+                            }
+                        }
+                        if matches.len() >= 20 {
+                            break;
+                        }
                     }
                 }
-                if matches.len() >= 20 {
-                    break;
+                processed_hits == total_hits
+            } else {
+                // working 源保留 cap-std 目录能力边界，提升扫描上限至 5000 文件 + 5 秒预算，并统一忽略大小写。
+                const WORKING_SEARCH_MAX_FILES: usize = 5_000;
+                const WORKING_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+                let mut paths = self.context_paths(repo, &scope, source)?;
+                if let Some(ref pref) = extra_prefix {
+                    let single = vec![pref.clone()];
+                    paths.retain(|item| path_matches_prefixes(item, &single));
                 }
-            }
+                paths.retain(|item| !excluded(&task, item));
+                let total = paths.len();
+                let candidates: &[Vec<u8>] = &paths[..paths.len().min(WORKING_SEARCH_MAX_FILES)];
+                let started = Instant::now();
+                for path in candidates {
+                    if examined > 0 && started.elapsed() > WORKING_SEARCH_TIMEOUT {
+                        break;
+                    }
+                    examined += 1;
+                    let (existing_key, content) =
+                        if let Some((path_key, hash, metadata)) = existing_by_path.get(path) {
+                            let bytes = self.store.read_blob(hash)?;
+                            let meta: Value = serde_json::from_str(metadata)?;
+                            let mode = meta["mode"].as_str().unwrap_or("unknown");
+                            let mut c = crate::git::preview(&bytes, None, mode);
+                            c.blob_id = Some(hash.clone());
+                            (Some(path_key.clone()), c)
+                        } else {
+                            match self.read_working(&root, path) {
+                                Ok(c) => (None, c),
+                                Err(e)
+                                    if ["CONTENT_LIMIT", "UNSUPPORTED_CAPABILITY"]
+                                        .contains(&e.code.as_str()) =>
+                                {
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        };
+                    if content.truncated
+                        || content.binary
+                        || content.kind == "gitlink"
+                        || content.kind == "absent"
+                    {
+                        continue;
+                    }
+                    if let Some(text) = &content.text {
+                        let lines: Vec<_> = text
+                            .lines()
+                            .enumerate()
+                            .filter(|(_, l)| matcher.is_match(l))
+                            .take(5)
+                            .map(|(i, l)| {
+                                json!({"line": i + 1, "text": l.chars().take(300).collect::<String>()})
+                            })
+                            .collect();
+                        if !lines.is_empty() {
+                            let (path_key, digest) = if let Some(key) = existing_key {
+                                (key, content.blob_id)
+                            } else {
+                                let key = self.store.token(repo, path)?;
+                                let stored = self.store.put_blob(
+                                    text.as_bytes(),
+                                    content.git_oid.clone(),
+                                    &content.mode,
+                                )?;
+                                let hash = stored.blob_id.clone().ok_or_else(|| {
+                                    AppError::i18n(
+                                        "STORAGE_ERROR",
+                                        "storage.missingContentDigest",
+                                        "内容摘要缺失",
+                                    )
+                                })?;
+                                self.store.db.execute(
+                                    "INSERT OR IGNORE INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                                    params![
+                                        id(),
+                                        review,
+                                        repo,
+                                        key,
+                                        source,
+                                        hash,
+                                        json!({
+                                            "capturedAt": now(),
+                                            "path": String::from_utf8_lossy(path),
+                                            "mode": content.mode,
+                                            "source": evidence_source_label,
+                                            "notPartOfStagedChanges": task["context"]["reviewMode"] != "codebase",
+                                        })
+                                        .to_string(),
+                                    ],
+                                )?;
+                                (key, Some(hash))
+                            };
+                            matches.push(json!({"pathKey": path_key, "path": String::from_utf8_lossy(path), "lines": lines, "digest": digest}));
+                        }
+                    }
+                    if matches.len() >= 20 {
+                        break;
+                    }
+                }
+                examined == total
+            };
             return Ok(json!({
                 "matches": matches,
                 "examinedFiles": examined,
-                "complete": examined == total,
+                "complete": complete,
                 "source": reported_source,
-                "limitation": "搜索受文件数和预览字节限制；命中内容已冻结，未证明模型已充分分析",
+                "limitation": "搜索受单次命中条数与预览字节限制；命中内容已冻结，未证明模型已充分分析",
             }));
         }
         let start_line = optional_line_number(p, "startLine")?;
@@ -1302,7 +1432,7 @@ impl Service {
                 )
             })?;
             self.store.db.execute(
-                "INSERT INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT OR IGNORE INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     id(),
                     review,
@@ -1482,7 +1612,7 @@ impl Service {
                 self.store
                     .put_blob(text.as_bytes(), content.git_oid.clone(), &content.mode)?;
             let hash = stored.blob_id.as_ref().unwrap();
-            self.store.db.execute("INSERT INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",params![id(),review,repo,key,source,hash,json!({"capturedAt":now(),"path":String::from_utf8_lossy(&path),"mode":content.mode,"source":evidence_source_label(scope, source),"notPartOfStagedChanges":true}).to_string()])?;
+            self.store.db.execute("INSERT OR IGNORE INTO context_evidence VALUES (?1,?2,?3,?4,?5,?6,?7)",params![id(),review,repo,key,source,hash,json!({"capturedAt":now(),"path":String::from_utf8_lossy(&path),"mode":content.mode,"source":evidence_source_label(scope, source),"notPartOfStagedChanges":true}).to_string()])?;
             content.blob_id = Some(hash.clone());
         }
         Ok(content)

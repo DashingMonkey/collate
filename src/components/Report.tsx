@@ -246,10 +246,20 @@ function DiagramViewport({
     return () => stage.removeEventListener('wheel', onWheel);
   }, [fullscreen, zoomByFactor]);
 
-  // 全屏灯箱支持快捷键：+ / - 缩放、0 重置适配。
+  // 全屏灯箱支持快捷键：+ / - 缩放、0 重置适配（跳过输入类控件）。
   useEffect(() => {
     if (!fullscreen) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if (event.key === '+' || event.key === '=') {
         event.preventDefault();
         zoomByFactor(DIAGRAM_ZOOM_STEP);

@@ -2611,3 +2611,185 @@ fn staged_review_labels_sibling_head_source_and_requires_git_at_create() {
         .unwrap_err();
     assert_eq!(err.code, "GIT_NOT_FOUND");
 }
+
+#[test]
+fn context_search_finds_case_insensitive_matches_beyond_500_files_and_respects_exclusions() {
+    let mut f = Fixture::new(true);
+    let pad_dir = f.repo.join("a_pad");
+    fs::create_dir_all(&pad_dir).unwrap();
+    for i in 0..520 {
+        fs::write(pad_dir.join(format!("pad_{i:04}.txt")), "filler line\n").unwrap();
+    }
+    let src_dir = f.repo.join("z_src");
+    fs::create_dir_all(src_dir.join("[id]")).unwrap();
+    fs::write(src_dir.join("auth.rs"), "pub fn verifyAuthToken() {}\n").unwrap();
+    fs::write(
+        src_dir.join("[id]/route.ts"),
+        "export function routeParamLookup() {}\n",
+    )
+    .unwrap();
+    fs::write(src_dir.join(".env"), "verifyAuthToken=supersecret\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    let snap = f.capture();
+    let profile_id = f.profile();
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap["id"]],
+            "intent": "check search",
+            "profileId": profile_id,
+            "policy": {"exclusions": ["**/*.env"]}
+        }),
+    );
+
+    // index 源通过 git grep 检索：应越过前 500 个字母序文件、忽略大小写命中 z_src/auth.rs，且绝不泄露 .env。
+    let idx_res = f.call(
+        "context.search",
+        json!({
+            "reviewId": review["reviewId"],
+            "repoId": f.rid,
+            "source": "index",
+            "query": "VERIFYAUTHTOKEN"
+        }),
+    );
+    let idx_paths: Vec<&str> = idx_res["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["path"].as_str())
+        .collect();
+    assert_eq!(idx_paths, vec!["z_src/auth.rs"]);
+    assert_eq!(idx_res["complete"], json!(true));
+
+    // working 源同样越过 500 文件限制并忽略大小写，且遵守 exclusions。
+    let work_res = f.call(
+        "context.search",
+        json!({
+            "reviewId": review["reviewId"],
+            "repoId": f.rid,
+            "source": "working",
+            "query": "verifyauthtoken"
+        }),
+    );
+    let work_paths: Vec<&str> = work_res["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["path"].as_str())
+        .collect();
+    assert_eq!(work_paths, vec!["z_src/auth.rs"]);
+
+    // 以 `-` 开头的字面量查询不得被 git grep 误解释为命令行选项。
+    let dash_res = f.call(
+        "context.search",
+        json!({
+            "reviewId": review["reviewId"],
+            "repoId": f.rid,
+            "source": "index",
+            "query": "--not-a-flag"
+        }),
+    );
+    assert_eq!(dash_res["matches"].as_array().unwrap().len(), 0);
+
+    // 含通配元字符（如 Next.js `[id]`）的目录前缀依托全局 `--literal-pathspecs` 应按字面路径命中。
+    let bracket_res = f.call(
+        "context.search",
+        json!({
+            "reviewId": review["reviewId"],
+            "repoId": f.rid,
+            "source": "index",
+            "prefix": "z_src/[id]",
+            "query": "routeparamlookup"
+        }),
+    );
+    let bracket_paths: Vec<&str> = bracket_res["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["path"].as_str())
+        .collect();
+    assert_eq!(bracket_paths, vec!["z_src/[id]/route.ts"]);
+    assert_eq!(bracket_res["complete"], json!(true));
+}
+
+#[test]
+fn file_diff_reads_target_when_old_rename_path_is_recreated_and_sorts_first() {
+    let mut f = Fixture::new(true);
+    fs::write(f.repo.join("a.txt"), "original line 1\noriginal line 2\n").unwrap();
+    git(&f.repo, &["add", "a.txt"]);
+    git(&f.repo, &["commit", "-m", "add a.txt"]);
+
+    // 重命名 a.txt -> z.txt，并在旧路径 a.txt 新建未跟踪文件，使 `git status -- z.txt a.txt` 返回两条且 a.txt 在前。
+    git(&f.repo, &["mv", "a.txt", "z.txt"]);
+    fs::write(
+        f.repo.join("z.txt"),
+        "original line 1\noriginal line 2\nadded line 3\n",
+    )
+    .unwrap();
+    git(&f.repo, &["add", "z.txt"]);
+    fs::write(f.repo.join("a.txt"), "brand new untracked at old path\n").unwrap();
+
+    let status = f.status();
+    let z_entry = status["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["displayPath"] == "z.txt")
+        .unwrap();
+    let diff = f.call(
+        "git.diff",
+        json!({
+            "repoId": f.rid,
+            "pathKey": z_entry["pathKey"],
+            "oldPathKey": z_entry["oldPathKey"],
+            "group": "index"
+        }),
+    );
+    assert_eq!(diff["path"], "z.txt");
+    assert_eq!(diff["oldPath"], "a.txt");
+    assert_eq!(diff["before"]["text"], "original line 1\noriginal line 2\n");
+    assert_eq!(
+        diff["after"]["text"],
+        "original line 1\noriginal line 2\nadded line 3\n"
+    );
+}
+
+#[test]
+fn concurrent_workers_share_wal_and_state_without_sqlite_busy() {
+    let mut f = Fixture::new(true);
+    f.staged("concurrent content\n");
+    let shared = f.service.shared();
+    let rid = f.rid.clone();
+    let ws = f.ws.clone();
+
+    let handles: Vec<_> = (0..6)
+        .map(|i| {
+            let shared = std::sync::Arc::clone(&shared);
+            let rid = rid.clone();
+            let ws = ws.clone();
+            std::thread::spawn(move || {
+                let mut worker = Service::from_shared(shared).unwrap();
+                let st = worker.handle("git.status", json!({"repoId": rid})).unwrap();
+                let rev = st["revision"].as_u64().unwrap();
+                assert!(rev >= 1);
+                let _ = worker
+                    .handle("repository.list", json!({"workspaceId": ws}))
+                    .unwrap();
+                if i == 0 {
+                    let _ = worker.handle("storage.gc", json!({})).unwrap();
+                }
+                rev
+            })
+        })
+        .collect();
+
+    let mut revs: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    revs.sort_unstable();
+    revs.dedup();
+    assert_eq!(
+        revs.len(),
+        6,
+        "each concurrent status call must get a unique revision"
+    );
+}

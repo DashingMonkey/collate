@@ -216,7 +216,7 @@ async fn check_updates_with_policy(
     let (version, notes, download_url) =
         if let Ok(meta) = serde_json::from_slice::<ReleaseMetadata>(&body) {
             if !semver_re().is_match(&meta.version)
-                || meta.notes.len() > 20_000
+                || meta.notes.chars().count() > 20_000
                 || meta.assets.len() > 10
             {
                 return Err(collate_error(
@@ -560,5 +560,27 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(current, json!({ "state": "current" }));
+    }
+
+    #[tokio::test]
+    async fn release_metadata_notes_limit_counts_unicode_chars_consistently() {
+        // 8,000 个中文字符约 24,000 UTF-8 字节，按字符数未超过 20,000 上限，应合法通过。
+        let chinese_notes = "更".repeat(8_000);
+        let body = serde_json::to_vec(&json!({
+            "version": "1.2.0",
+            "notes": chinese_notes,
+            "assets": [{
+                "platform": "darwin",
+                "arch": "arm64",
+                "url": "https://downloads.example.com/Collate-1.2.0.dmg"
+            }]
+        }))
+        .unwrap();
+        let url = spawn_once("200 OK", "", body).await;
+        let res = check_updates_with_policy(Some(&url), "1.1.0", "darwin", "arm64", true)
+            .await
+            .unwrap();
+        assert_eq!(res["state"], json!("available"));
+        assert_eq!(res["notes"].as_str().unwrap().chars().count(), 8_000);
     }
 }

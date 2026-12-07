@@ -485,34 +485,35 @@ fn open_external_url(raw: &str) -> Result<(), AppError> {
         ));
     }
     let href = parsed.as_str();
-    let status = {
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("open").arg(href).status()
+    #[cfg(windows)]
+    {
+        return win_shell::open_url(href);
+    }
+    #[cfg(not(windows))]
+    {
+        let status = {
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("open").arg(href).status()
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                Command::new("xdg-open").arg(href).status()
+            }
+        };
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(AppError::i18n(
+                "INTERNAL_ERROR",
+                "generic.operationFailed",
+                format!("打开外部链接失败（退出码 {:?}）", s.code()),
+            )),
+            Err(e) => Err(AppError::i18n(
+                "INTERNAL_ERROR",
+                "generic.operationFailed",
+                format!("打开外部链接失败: {e}"),
+            )),
         }
-        #[cfg(windows)]
-        {
-            Command::new("rundll32")
-                .args(["url.dll,FileProtocolHandler", href])
-                .status()
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            Command::new("xdg-open").arg(href).status()
-        }
-    };
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(AppError::i18n(
-            "INTERNAL_ERROR",
-            "generic.operationFailed",
-            format!("打开外部链接失败（退出码 {:?}）", s.code()),
-        )),
-        Err(e) => Err(AppError::i18n(
-            "INTERNAL_ERROR",
-            "generic.operationFailed",
-            format!("打开外部链接失败: {e}"),
-        )),
     }
 }
 
@@ -739,23 +740,16 @@ mod win_shell {
         }
     }
 
-    /// 通过 Win32 原生 `ShellExecuteExW`（参考 Electron `shell.openPath` / Chromium `ui/base/win/shell.cc`）
-    /// 打开目录，避免 `explorer.exe` 在成功把请求委派给已有 Shell 进程后仍以退出码 `1` 退出导致误报失败。
-    pub fn open_directory(path: &Path) -> Result<(), AppError> {
-        let normalized = path
-            .to_str()
-            .map(normalize_windows_shell_path)
-            .map(OsString::from)
-            .unwrap_or_else(|| path.as_os_str().to_os_string());
+    fn open_target_sta(target: OsString) -> Result<(), AppError> {
         match init_com_sta()? {
             ComInit::Initialized(guard) => {
-                let res = execute_open_raw(&normalized);
+                let res = execute_open_raw(&target);
                 drop(guard);
                 res
             }
             ComInit::ChangedMode => {
                 // 当前线程已按其他 COM 模型（如 MTA）初始化，切到干净的 STA 线程执行，避免 Shell 扩展失败。
-                std::thread::spawn(move || execute_open_sta(&normalized))
+                std::thread::spawn(move || execute_open_sta(&target))
                     .join()
                     .map_err(|_| {
                         collate_error(
@@ -766,6 +760,22 @@ mod win_shell {
                     })?
             }
         }
+    }
+
+    /// 通过 Win32 原生 `ShellExecuteExW`（参考 Electron `shell.openPath` / Chromium `ui/base/win/shell.cc`）
+    /// 打开目录，避免 `explorer.exe` 在成功把请求委派给已有 Shell 进程后仍以退出码 `1` 退出导致误报失败。
+    pub fn open_directory(path: &Path) -> Result<(), AppError> {
+        let normalized = path
+            .to_str()
+            .map(normalize_windows_shell_path)
+            .map(OsString::from)
+            .unwrap_or_else(|| path.as_os_str().to_os_string());
+        open_target_sta(normalized)
+    }
+
+    /// 复用原生 `ShellExecuteExW` 打开外部 http/https 链接，规避 `rundll32` 参数解析缺陷与安全软件误报。
+    pub fn open_url(url: &str) -> Result<(), AppError> {
+        open_target_sta(OsString::from(url))
     }
 }
 
@@ -910,9 +920,11 @@ mod macos_dock {
         _cmd: Sel,
         _sender: *mut AnyObject,
     ) {
-        if let Some(app) = DOCK_APP_HANDLE.get() {
-            spawn_new_empty_window(app);
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(app) = DOCK_APP_HANDLE.get() {
+                spawn_new_empty_window(app);
+            }
+        }));
     }
 
     unsafe extern "C-unwind" fn handle_dock_menu(
@@ -920,29 +932,32 @@ mod macos_dock {
         _cmd: Sel,
         _sender: *mut AnyObject,
     ) -> *mut AnyObject {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return std::ptr::null_mut();
-        };
-        let title = NSString::from_str(&desktop_t("menu.newWindow"));
-        let empty_key = NSString::from_str("");
-        let menu = NSMenu::new(mtm);
-        let item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &title,
-                Some(sel!(collateDockNewWindow:)),
-                &empty_key,
-            )
-        };
-        unsafe {
-            item.setTarget(this.as_ref());
-        }
-        menu.addItem(&item);
-        let ptr = Retained::as_ptr(&menu) as *mut AnyObject;
-        DOCK_MENU_CACHE.with(|cache| {
-            *cache.borrow_mut() = Some(menu);
-        });
-        ptr
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return std::ptr::null_mut();
+            };
+            let title = NSString::from_str(&desktop_t("menu.newWindow"));
+            let empty_key = NSString::from_str("");
+            let menu = NSMenu::new(mtm);
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &title,
+                    Some(sel!(collateDockNewWindow:)),
+                    &empty_key,
+                )
+            };
+            unsafe {
+                item.setTarget(this.as_ref());
+            }
+            menu.addItem(&item);
+            let ptr = Retained::as_ptr(&menu) as *mut AnyObject;
+            DOCK_MENU_CACHE.with(|cache| {
+                *cache.borrow_mut() = Some(menu);
+            });
+            ptr
+        }))
+        .unwrap_or(std::ptr::null_mut())
     }
 
     /// 在不替换 tao 原生 `AppDelegate` 的前提下，动态挂载 `applicationDockMenu:`，
@@ -1670,8 +1685,10 @@ async fn dispatch_rpc(
             Ok(Value::Null)
         }
         "app.openExternal" => {
-            let url = require_str(&params, "url")?;
-            open_external_url(url)?;
+            let url = require_str(&params, "url")?.to_string();
+            tokio::task::spawn_blocking(move || open_external_url(&url))
+                .await
+                .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))??;
             Ok(Value::Null)
         }
         "app.checkUpdates" => {
@@ -2090,9 +2107,14 @@ async fn dispatch_rpc(
             let Some(file) = picked else {
                 return Ok(json!(false));
             };
-            std::fs::write(file.path(), markdown.as_bytes()).map_err(|e| {
-                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-            })?;
+            let target_path = file.path().to_path_buf();
+            let bytes = markdown.as_bytes().to_vec();
+            tokio::task::spawn_blocking(move || std::fs::write(&target_path, &bytes))
+                .await
+                .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+                .map_err(|e| {
+                    AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+                })?;
             Ok(json!(true))
         }
         "profiles.list" => state.credentials.list().await,
@@ -2167,11 +2189,18 @@ async fn dispatch_rpc(
                     ));
                 };
                 let path = handle.path().to_string_lossy().to_string();
-                state.skills.import(source, Some(&path), None, None).await?
+                state
+                    .skills
+                    .import_with_git(source, Some(&path), None, None, None)
+                    .await?
             } else {
                 let url = params.get("url").and_then(Value::as_str);
                 let subpath = params.get("subpath").and_then(Value::as_str);
-                state.skills.import(source, None, url, subpath).await?
+                let git_bin = state.core.git_executable();
+                state
+                    .skills
+                    .import_with_git(source, None, url, subpath, git_bin.as_deref())
+                    .await?
             };
             state.events.emit_skills_changed();
             serde_json::to_value(skill).map_err(|e| {
@@ -2211,7 +2240,8 @@ async fn dispatch_rpc(
         }
         "skills.pull" => {
             let id = require_str(&params, "skillId")?;
-            let skill = state.skills.pull(id).await?;
+            let git_bin = state.core.git_executable();
+            let skill = state.skills.pull_with_git(id, git_bin.as_deref()).await?;
             state.events.emit_skills_changed();
             serde_json::to_value(skill).map_err(|e| {
                 AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())

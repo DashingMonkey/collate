@@ -17,6 +17,7 @@ use std::{
 };
 use url::Url;
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 const MASTER_KEY_FILE: &str = "vault.key";
 const MASTER_KEY_BYTES: usize = 32;
@@ -53,7 +54,145 @@ fn key_prefix_regex() -> &'static Regex {
 #[derive(Serialize, Deserialize)]
 struct MasterKeyEnvelope {
     v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alg: Option<String>,
     key: String,
+}
+
+impl Drop for MasterKeyEnvelope {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+#[cfg(windows)]
+mod win_dpapi {
+    use std::{ffi::c_void, ptr};
+    use zeroize::{Zeroize, Zeroizing};
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[repr(C)]
+    pub(super) struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    struct LocalBlobGuard {
+        ptr: *mut u8,
+        len: usize,
+        zeroize_on_drop: bool,
+    }
+
+    impl Drop for LocalBlobGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                if self.zeroize_on_drop && self.len > 0 {
+                    unsafe {
+                        std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
+                    }
+                }
+                unsafe {
+                    LocalFree(self.ptr.cast());
+                }
+            }
+        }
+    }
+
+    pub fn protect(plain: &[u8]) -> std::io::Result<Vec<u8>> {
+        let len = u32::try_from(plain.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "blob too large"))?;
+        let input = DataBlob {
+            cb_data: len,
+            pb_data: plain.as_ptr().cast_mut(),
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &raw const input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let guard = LocalBlobGuard {
+            ptr: output.pb_data,
+            len: output.cb_data as usize,
+            zeroize_on_drop: false,
+        };
+        let slice = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len) };
+        Ok(slice.to_vec())
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let len = u32::try_from(cipher.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "blob too large"))?;
+        let input = DataBlob {
+            cb_data: len,
+            pb_data: cipher.as_ptr().cast_mut(),
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &raw const input,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let guard = LocalBlobGuard {
+            ptr: output.pb_data,
+            len: output.cb_data as usize,
+            zeroize_on_drop: true,
+        };
+        let slice = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len) };
+        Ok(Zeroizing::new(slice.to_vec()))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,7 +209,7 @@ struct SecretEnvelope {
 
 #[derive(Clone)]
 struct CachedMasterKey {
-    key: [u8; MASTER_KEY_BYTES],
+    key: Zeroizing<[u8; MASTER_KEY_BYTES]>,
     stamp: FileStamp,
 }
 
@@ -229,13 +368,99 @@ fn envelope_aad(secret_ref: &str) -> Vec<u8> {
     format!("collate-credential-v1:{secret_ref}").into_bytes()
 }
 
-fn parse_master_key(raw: &[u8]) -> Option<[u8; MASTER_KEY_BYTES]> {
-    let parsed: MasterKeyEnvelope = serde_json::from_slice(raw).ok()?;
-    if parsed.v != 1 {
-        return None;
+enum ParsedMasterKey {
+    V1Plain(Zeroizing<[u8; MASTER_KEY_BYTES]>),
+    #[cfg(windows)]
+    V2Dpapi(Zeroizing<[u8; MASTER_KEY_BYTES]>),
+}
+
+impl ParsedMasterKey {
+    fn into_key(self) -> Zeroizing<[u8; MASTER_KEY_BYTES]> {
+        match self {
+            Self::V1Plain(k) => k,
+            #[cfg(windows)]
+            Self::V2Dpapi(k) => k,
+        }
     }
-    let bytes = B64.decode(parsed.key).ok()?;
-    bytes.try_into().ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MasterKeyParseError {
+    Corrupt,
+    DpapiUnreadable,
+}
+
+impl MasterKeyParseError {
+    fn into_app_error(self) -> AppError {
+        match self {
+            Self::Corrupt => collate_error("AUTH_REQUIRED", "credentials.masterKeyCorrupt", &[]),
+            Self::DpapiUnreadable => {
+                collate_error("AUTH_REQUIRED", "credentials.masterKeyUnreadable", &[])
+            }
+        }
+    }
+}
+
+fn parse_master_key(raw: &[u8]) -> Result<ParsedMasterKey, MasterKeyParseError> {
+    let parsed: MasterKeyEnvelope =
+        serde_json::from_slice(raw).map_err(|_| MasterKeyParseError::Corrupt)?;
+    let decoded = Zeroizing::new(
+        B64.decode(&parsed.key)
+            .map_err(|_| MasterKeyParseError::Corrupt)?,
+    );
+    if parsed.v == 1 && parsed.alg.is_none() {
+        let arr: [u8; MASTER_KEY_BYTES] = decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| MasterKeyParseError::Corrupt)?;
+        return Ok(ParsedMasterKey::V1Plain(Zeroizing::new(arr)));
+    }
+    if parsed.v == 2 && parsed.alg.as_deref() == Some("dpapi") {
+        #[cfg(windows)]
+        {
+            let plain =
+                win_dpapi::unprotect(&decoded).map_err(|_| MasterKeyParseError::DpapiUnreadable)?;
+            let arr: [u8; MASTER_KEY_BYTES] = plain
+                .as_slice()
+                .try_into()
+                .map_err(|_| MasterKeyParseError::Corrupt)?;
+            return Ok(ParsedMasterKey::V2Dpapi(Zeroizing::new(arr)));
+        }
+        #[cfg(not(windows))]
+        {
+            if !decoded.is_empty() {
+                return Err(MasterKeyParseError::DpapiUnreadable);
+            }
+        }
+    }
+    Err(MasterKeyParseError::Corrupt)
+}
+
+fn encode_master_key(key: &[u8; MASTER_KEY_BYTES]) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    #[cfg(windows)]
+    let payload = {
+        let protected = win_dpapi::protect(key).map_err(|e| {
+            collate_error(
+                "STORAGE_ERROR",
+                "credentials.masterKeyWriteFailed",
+                &[("code", &e.kind().to_string())],
+            )
+        })?;
+        MasterKeyEnvelope {
+            v: 2,
+            alg: Some("dpapi".to_string()),
+            key: B64.encode(protected),
+        }
+    };
+    #[cfg(not(windows))]
+    let payload = MasterKeyEnvelope {
+        v: 1,
+        alg: None,
+        key: B64.encode(key),
+    };
+    let encoded = serde_json::to_vec(&payload)
+        .map_err(|e| AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string()))?;
+    Ok(Zeroizing::new(encoded))
 }
 
 enum ParsedEnvelope {
@@ -339,36 +564,74 @@ impl CredentialVault {
     fn ensure_master_key(
         &self,
         create_if_missing: bool,
-    ) -> Result<[u8; MASTER_KEY_BYTES], AppError> {
+    ) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>, AppError> {
         let key_path = self.master_key_path();
         let mut cache = self.cached_master.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.as_ref() {
             if let Ok(meta) = fs::metadata(&key_path)
                 && file_stamp(&meta) == cached.stamp
             {
-                return Ok(cached.key);
+                return Ok(cached.key.clone());
             }
             *cache = None;
         }
         match fs::read(&key_path) {
             Ok(raw) => {
+                let raw = Zeroizing::new(raw);
                 // 回补旧版本遗留主密钥文件权限，不因只读文件系统阻断读取。
                 let _ = set_mode(&key_path, 0o600);
-                let key = parse_master_key(&raw).ok_or_else(|| {
-                    collate_error("AUTH_REQUIRED", "credentials.masterKeyCorrupt", &[])
-                })?;
-                let meta = fs::metadata(&key_path).map_err(|e| {
-                    collate_error(
-                        "STORAGE_ERROR",
-                        "credentials.masterKeyReadFailed",
-                        &[("code", &e.kind().to_string())],
-                    )
-                })?;
-                *cache = Some(CachedMasterKey {
-                    key,
-                    stamp: file_stamp(&meta),
-                });
-                return Ok(key);
+                match parse_master_key(&raw) {
+                    Ok(parsed) => {
+                        #[cfg(windows)]
+                        let needs_dpapi_upgrade = matches!(parsed, ParsedMasterKey::V1Plain(_));
+                        let key = parsed.into_key();
+                        // Windows 下检测到旧版 v1 明文 vault.key 时，原子升级为 DPAPI v2 封装（失败不阻断读取）。
+                        #[cfg(windows)]
+                        if needs_dpapi_upgrade && let Ok(upgraded) = encode_master_key(&key) {
+                            let temp = self
+                                .dir
+                                .join(format!("{MASTER_KEY_FILE}.{}.tmp", Uuid::new_v4()));
+                            let wrote = fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&temp)
+                                .and_then(|mut f| {
+                                    f.write_all(&upgraded)?;
+                                    f.sync_all()
+                                });
+                            if wrote.is_ok() {
+                                if fs::rename(&temp, &key_path).is_err() {
+                                    let _ = fs::remove_file(&temp);
+                                }
+                            } else {
+                                let _ = fs::remove_file(&temp);
+                            }
+                        }
+                        let meta = fs::metadata(&key_path).map_err(|e| {
+                            collate_error(
+                                "STORAGE_ERROR",
+                                "credentials.masterKeyReadFailed",
+                                &[("code", &e.kind().to_string())],
+                            )
+                        })?;
+                        *cache = Some(CachedMasterKey {
+                            key: key.clone(),
+                            stamp: file_stamp(&meta),
+                        });
+                        return Ok(key);
+                    }
+                    Err(MasterKeyParseError::DpapiUnreadable) if create_if_missing => {
+                        // 跨设备/跨账户/跨平台迁移来的 DPAPI 密文在本机永久无法解密；
+                        // 用户主动写入新 API Key 时归档旧密文并轮换本机新主密钥，避免无法重新保存。
+                        let backup = self.dir.join(format!("{MASTER_KEY_FILE}.unreadable.bak"));
+                        if fs::rename(&key_path, &backup).is_err() {
+                            return Err(MasterKeyParseError::DpapiUnreadable.into_app_error());
+                        }
+                    }
+                    Err(err) => {
+                        return Err(err.into_app_error());
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !create_if_missing {
@@ -389,15 +652,9 @@ impl CredentialVault {
         }
 
         self.ensure_secure_dir()?;
-        let mut fresh = [0u8; MASTER_KEY_BYTES];
-        rand::thread_rng().fill_bytes(&mut fresh);
-        let payload = MasterKeyEnvelope {
-            v: 1,
-            key: B64.encode(fresh),
-        };
-        let encoded = serde_json::to_vec(&payload).map_err(|e| {
-            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-        })?;
+        let mut fresh = Zeroizing::new([0u8; MASTER_KEY_BYTES]);
+        rand::thread_rng().fill_bytes(&mut *fresh);
+        let encoded = encode_master_key(&fresh)?;
 
         let open_res = {
             let mut opts = fs::OpenOptions::new();
@@ -435,22 +692,22 @@ impl CredentialVault {
                     )
                 })?;
                 *cache = Some(CachedMasterKey {
-                    key: fresh,
+                    key: fresh.clone(),
                     stamp: file_stamp(&meta),
                 });
                 Ok(fresh)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let raw = fs::read(&key_path).map_err(|err| {
+                let raw = Zeroizing::new(fs::read(&key_path).map_err(|err| {
                     collate_error(
                         "STORAGE_ERROR",
                         "credentials.masterKeyReadFailed",
                         &[("code", &err.kind().to_string())],
                     )
-                })?;
-                let key = parse_master_key(&raw).ok_or_else(|| {
-                    collate_error("AUTH_REQUIRED", "credentials.masterKeyCorrupt", &[])
-                })?;
+                })?);
+                let key = parse_master_key(&raw)
+                    .map_err(MasterKeyParseError::into_app_error)?
+                    .into_key();
                 let meta = fs::metadata(&key_path).map_err(|err| {
                     collate_error(
                         "STORAGE_ERROR",
@@ -459,7 +716,7 @@ impl CredentialVault {
                     )
                 })?;
                 *cache = Some(CachedMasterKey {
-                    key,
+                    key: key.clone(),
                     stamp: file_stamp(&meta),
                 });
                 Ok(key)
@@ -474,7 +731,7 @@ impl CredentialVault {
 
     pub fn write(&self, secret_ref: &str, raw_key: &str) -> Result<(), AppError> {
         let id = assert_secret_ref(secret_ref)?;
-        let normalized = normalize_api_key(raw_key)?;
+        let normalized = Zeroizing::new(normalize_api_key(raw_key)?);
         if normalized.is_empty() {
             return Err(collate_error(
                 "INVALID_ARGUMENT",
@@ -485,10 +742,10 @@ impl CredentialVault {
         let master = self.ensure_master_key(true)?;
         let mut iv = [0u8; GCM_IV_BYTES];
         rand::thread_rng().fill_bytes(&mut iv);
-        let cipher = Aes256Gcm::new_from_slice(&master)
+        let cipher = Aes256Gcm::new_from_slice(&*master)
             .map_err(|_| collate_error("STORAGE_ERROR", "generic.operationFailed", &[]))?;
         let aad = envelope_aad(id);
-        let mut buf = normalized.as_bytes().to_vec();
+        let mut buf = Zeroizing::new(normalized.as_bytes().to_vec());
         let tag = cipher
             .encrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut buf)
             .map_err(|_| collate_error("STORAGE_ERROR", "generic.operationFailed", &[]))?;
@@ -498,7 +755,7 @@ impl CredentialVault {
             alg: "aes-256-gcm".to_string(),
             iv: B64.encode(iv),
             tag: B64.encode(tag),
-            ciphertext: B64.encode(&buf),
+            ciphertext: B64.encode(&*buf),
             hint: mask_api_key(&normalized),
             updated_at: Utc::now().to_rfc3339(),
         };
@@ -544,10 +801,11 @@ impl CredentialVault {
         let tag = B64
             .decode(&env.tag)
             .map_err(|_| collate_error("AUTH_REQUIRED", "credentials.secretDecryptFailed", &[]))?;
-        let mut buf = B64
-            .decode(&env.ciphertext)
-            .map_err(|_| collate_error("AUTH_REQUIRED", "credentials.secretDecryptFailed", &[]))?;
-        let cipher = Aes256Gcm::new_from_slice(&master)
+        let mut buf =
+            Zeroizing::new(B64.decode(&env.ciphertext).map_err(|_| {
+                collate_error("AUTH_REQUIRED", "credentials.secretDecryptFailed", &[])
+            })?);
+        let cipher = Aes256Gcm::new_from_slice(&*master)
             .map_err(|_| collate_error("AUTH_REQUIRED", "credentials.secretDecryptFailed", &[]))?;
         let aad = envelope_aad(id);
         cipher
@@ -558,8 +816,10 @@ impl CredentialVault {
                 aes_gcm::Tag::from_slice(&tag),
             )
             .map_err(|_| collate_error("AUTH_REQUIRED", "credentials.secretDecryptFailed", &[]))?;
-        let plain = String::from_utf8(buf)
-            .map_err(|_| collate_error("AUTH_REQUIRED", "credentials.secretDecryptFailed", &[]))?;
+        let plain =
+            Zeroizing::new(String::from_utf8(std::mem::take(&mut *buf)).map_err(|_| {
+                collate_error("AUTH_REQUIRED", "credentials.secretDecryptFailed", &[])
+            })?);
         normalize_api_key(&plain)
     }
 
@@ -618,10 +878,20 @@ impl CredentialVault {
                 hint: None,
             }),
             ParsedEnvelope::V1(env) => match self.decrypt_envelope(id, &env) {
-                Ok(plain) if !plain.is_empty() => Ok(SecretInspection {
-                    status: "ok",
-                    hint: Some(env.hint),
-                }),
+                Ok(plain) => {
+                    let plain = Zeroizing::new(plain);
+                    if !plain.is_empty() {
+                        Ok(SecretInspection {
+                            status: "ok",
+                            hint: Some(env.hint),
+                        })
+                    } else {
+                        Ok(SecretInspection {
+                            status: "corrupt",
+                            hint: Some(env.hint),
+                        })
+                    }
+                }
                 _ => Ok(SecretInspection {
                     status: "corrupt",
                     hint: Some(env.hint),
@@ -1084,6 +1354,54 @@ mod tests {
         let removed = vault.gc(std::slice::from_ref(&r1)).unwrap();
         assert_eq!(removed, 1);
         assert_eq!(vault.inspect(&r2).unwrap().status, "missing");
+    }
+
+    #[test]
+    fn unreadable_dpapi_master_key_reports_clear_error_and_recovers_on_write() {
+        let dir = tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        fs::create_dir_all(&secrets_dir).unwrap();
+        let vault = CredentialVault::new(secrets_dir.clone());
+        let r1 = Uuid::new_v4().to_string();
+        vault.write(&r1, "sk-old-machine-12345678").unwrap();
+
+        // 模拟从另一台 Windows 设备/账户迁移来的 DPAPI v2 vault.key（当前环境无法解密）。
+        let foreign_dpapi = serde_json::to_vec(&json!({
+            "v": 2,
+            "alg": "dpapi",
+            "key": B64.encode(b"foreign-dpapi-ciphertext-payload"),
+        }))
+        .unwrap();
+        fs::write(secrets_dir.join(MASTER_KEY_FILE), &foreign_dpapi).unwrap();
+
+        let err = vault.read(&r1).unwrap_err();
+        assert_eq!(err.code, "AUTH_REQUIRED");
+        assert_eq!(
+            err.i18n_key.as_deref(),
+            Some("credentials.masterKeyUnreadable")
+        );
+        assert_eq!(vault.inspect(&r1).unwrap().status, "corrupt");
+
+        // 用户主动写入新 API Key 时，应归档旧 DPAPI 密文并轮换本机主密钥，不再卡死在报错里。
+        let r2 = Uuid::new_v4().to_string();
+        vault.write(&r2, "sk-fresh-reconfigured-9999").unwrap();
+        assert_eq!(vault.read(&r2).unwrap(), "sk-fresh-reconfigured-9999");
+        assert_eq!(
+            fs::read(secrets_dir.join(format!("{MASTER_KEY_FILE}.unreadable.bak"))).unwrap(),
+            foreign_dpapi
+        );
+
+        // 真正损坏的 JSON/base64 仍明确报 masterKeyCorrupt，不走 DPAPI 归档分支。
+        fs::write(
+            secrets_dir.join(MASTER_KEY_FILE),
+            br#"{"v":1,"key":"!!!not-base64!!!"}"#,
+        )
+        .unwrap();
+        let corrupt_err = vault.read(&r2).unwrap_err();
+        assert_eq!(
+            corrupt_err.i18n_key.as_deref(),
+            Some("credentials.masterKeyCorrupt")
+        );
     }
 
     #[test]

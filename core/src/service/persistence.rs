@@ -226,7 +226,9 @@ impl Service {
                         None,
                     )
                 } else {
-                    let status = git.status(&self.store, repo, &self.session, 0)?;
+                    let index_lock = self.repo_index_lock(repo);
+                    let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let status = git.status(&self.store, repo, self.session(), 0)?;
                     let tree = status.expected.index_tree_oid.clone().ok_or_else(|| {
                         AppError::i18n(
                             "INDEX_CONFLICT",
@@ -314,16 +316,19 @@ impl Service {
                     });
                 }
             }
-            if let Some(expected) = expected_check
-                && (expected.head_oid != git.head(&paths.root)
+            if let Some(expected) = expected_check {
+                let index_lock = self.repo_index_lock(repo);
+                let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if expected.head_oid != git.head(&paths.root)
                     || tree != git.tree(&paths.root)?
-                    || expected.branch_ref != git.branch(&paths.root))
-            {
-                return Err(AppError::i18n(
-                    "STATE_CHANGED",
-                    "snapshot.changedDuringCapture",
-                    "快照捕获期间暂存区或 HEAD 改变",
-                ));
+                    || expected.branch_ref != git.branch(&paths.root)
+                {
+                    return Err(AppError::i18n(
+                        "STATE_CHANGED",
+                        "snapshot.changedDuringCapture",
+                        "快照捕获期间暂存区或 HEAD 改变",
+                    ));
+                }
             }
             snapshots.push(Snapshot {
                 id: id(),
@@ -346,6 +351,8 @@ impl Service {
             if snapshot.target_kind.as_deref() == Some("commit") {
                 continue;
             }
+            let index_lock = self.repo_index_lock(&snapshot.repo_id);
+            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
             let paths = git.validate_identity(&self.store, &snapshot.repo_id)?;
             if snapshot.head_oid != git.head(&paths.root)
                 || snapshot.index_tree_oid != git.tree(&paths.root)?
@@ -358,7 +365,7 @@ impl Service {
                 ));
             }
         }
-        let tx = self.store.db.unchecked_transaction()?;
+        let tx = self.store.begin_immediate()?;
         for s in &snapshots {
             let manifest = encode(s)?;
             tx.execute("INSERT INTO snapshots (id,repo_id,repository_name,head_oid,index_tree_oid,object_format,branch_name,manifest_digest,completeness,limitations_json,captured_at,manifest_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'complete','[]',?9,?10)",params![s.id,s.repo_id,s.repository_display_name,s.head_oid,s.index_tree_oid,s.object_format,s.branch_ref,digest(manifest.as_bytes()),s.captured_at,manifest])?;
@@ -475,7 +482,7 @@ impl Service {
             }
             json!({ "prompt": prompt })
         };
-        let tx = self.store.db.unchecked_transaction()?;
+        let tx = self.store.begin_immediate()?;
         let prior:Option<(String,u32)>=tx.query_row("SELECT rule_version_id,version FROM rule_bindings WHERE repo_id IS ?1 AND rule_kind=?2",params![repo,kind],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if prior.as_ref().map(|p| p.1).unwrap_or(0) != expected {
             return Err(AppError::i18n(
@@ -531,7 +538,7 @@ impl Service {
             ));
         }
         let rule = self.rule(Some(repo), "message")?;
-        let tx = self.store.db.unchecked_transaction()?;
+        let tx = self.store.begin_immediate()?;
         let existing = self.draft(repo)?;
         if existing.as_ref().map(|d| d.edit_version).unwrap_or(0) != expected {
             return Err(AppError::i18n(

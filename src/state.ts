@@ -211,7 +211,28 @@ interface State {
 }
 let persistTimer: ReturnType<typeof setTimeout> | undefined;
 let persistence = Promise.resolve();
-const draftSaves = new Map<string, Promise<MessageDraft>>();
+const draftSaveQueues = new Map<string, Promise<void>>();
+const REFRESH_REPO_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const count = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
+}
 
 /** Git 整体不可用（未安装/版本过低）时不按仓库逐条报错，只在状态栏提示。 */
 const GIT_UNAVAILABLE_CODES = new Set(['GIT_NOT_FOUND', 'GIT_VERSION_TOO_OLD']);
@@ -257,7 +278,16 @@ const TOAST_QUIET_MS = 1200;
 const announcedFeatures = new Set<string>();
 const schedulePersist = () => {
   clearTimeout(persistTimer);
-  persistTimer = setTimeout(() => void useApp.getState().persist().catch(useApp.getState().setError), 350);
+  persistTimer = setTimeout(() => {
+    persistTimer = undefined;
+    void useApp.getState().persist().catch(useApp.getState().setError);
+  }, 350);
+};
+/** 切换或清空 activeId 之前立即刷盘待触发的防抖持久化，避免旧工作空间修改落丢。 */
+const flushPendingPersist = () => {
+  if (persistTimer !== undefined) {
+    void useApp.getState().persist().catch(useApp.getState().setError);
+  }
 };
 const persistShellPatch = (patch: Record<string, unknown>) => {
   const save = async () => {
@@ -353,6 +383,7 @@ export const useApp = create<State>((set, get) => ({
   ui: () =>
     resolveWorkspaceUi(get().workspaceUi[get().activeId] as (WorkspaceUI & { width?: number }) | undefined),
   setUi: (patch) => {
+    if (!get().activeId) return;
     set((s) => ({
       workspaceUi: {
         ...s.workspaceUi,
@@ -625,6 +656,7 @@ export const useApp = create<State>((set, get) => ({
   persistShell: (patch) => persistShellPatch(patch),
   persist: () => {
     clearTimeout(persistTimer);
+    persistTimer = undefined;
     const { activeId, workspaceUi, drafts, repoLists, repositories } = get();
     // 空白窗口不覆写任何工作空间 UI 或草稿；多窗口下按当前 activeId 作用域提交局部补丁，杜绝互踩。
     if (!activeId) return persistence;
@@ -820,18 +852,16 @@ export const useApp = create<State>((set, get) => ({
     // 审查期间仅需同步任务列表兜底时，跳过每仓 git.status / getDraft / operations.list。
     if (options?.skipRepoDetails) return;
 
-    // 只刷新指定仓库时（暂存/取消暂存之后），不必等其它仓库的状态。
+    // 只刷新指定仓库时（暂存/取消暂存之后），不必等其它仓库的状态；多仓时限制并发度，避免 3×N IPC 洪峰。
     const targets = repoId ? repositories.filter((item) => item.id === repoId) : repositories;
-    let details = await Promise.all(
-      targets.map(async (repository) => {
-        const [status, draft, operations] = await Promise.all([
-          window.collate.git.status({ repoId: repository.id }),
-          call(window.collate.messages.getDraft({ repoId: repository.id })),
-          call(window.collate.operations.list({ repoId: repository.id })),
-        ]);
-        return { repository, status, draft, operations };
-      }),
-    );
+    let details = await mapWithConcurrency(targets, REFRESH_REPO_CONCURRENCY, async (repository) => {
+      const [status, draft, operations] = await Promise.all([
+        window.collate.git.status({ repoId: repository.id }),
+        call(window.collate.messages.getDraft({ repoId: repository.id })),
+        call(window.collate.operations.list({ repoId: repository.id })),
+      ]);
+      return { repository, status, draft, operations };
+    });
     if (get().activeId !== workspaceId) return;
 
     // 竞态兜底：若某仓库恰好在 repository.list 与 git.status 之间从磁盘被删除，
@@ -944,6 +974,7 @@ export const useApp = create<State>((set, get) => ({
     set({ workspaces });
     // 目标目录已在另一个窗口打开：Rust 侧已将其置顶，当前非空窗口保持原工作空间不变。
     if (result.focusedExisting) return;
+    flushPendingPersist();
     const activeId = result.workspaceId;
     const cached = get().repoLists[activeId];
     set({
@@ -978,6 +1009,7 @@ export const useApp = create<State>((set, get) => ({
     const claim = await call(window.collate.workspace.activate({ workspaceId: activeId }));
     // 目标工作空间已在另一窗口打开：Rust 侧已置顶该窗口（若本窗口为空白窗口也已安排关闭）。
     if (claim.closedCurrentWindow || claim.focusedExisting) return;
+    flushPendingPersist();
     // 切换立即生效：命中缓存直接呈现上次的仓库列表（状态按 repoId 全局保留，零重载感），
     // 首次访问则先显示 loading，仓库列表与状态在后台填充。
     const cached = get().repoLists[activeId];
@@ -1011,6 +1043,7 @@ export const useApp = create<State>((set, get) => ({
       if (next) {
         await get().activate(next.id);
       } else {
+        flushPendingPersist();
         set({ activeId: '', repositories: [], reposLoading: false, statusErrors: {} });
       }
     }
@@ -1113,34 +1146,40 @@ export const useApp = create<State>((set, get) => ({
     if (stillVisible) {
       set({ workspaces });
     } else {
+      flushPendingPersist();
       set({ workspaces, activeId: '', repositories: [], reposLoading: false, statusErrors: {} });
     }
   },
   setOpenedWorkspaces: (openedWorkspaces) => set({ openedWorkspaces }),
-  saveDraft: async (repoId) => {
-    if (draftSaves.has(repoId)) await draftSaves.get(repoId);
-    const state = get(),
-      draft = state.drafts[repoId];
-    if (!draft) throw new Error(i18n.t('workbench:composer.enterMessageError'));
-    const promise = call(
-      window.collate.messages.save({
-        workspaceId: state.activeId,
-        repoId,
-        text: draft.text,
-        expectedEditVersion: draft.version,
-      }),
-    );
-    draftSaves.set(repoId, promise);
-    try {
-      const saved = await promise;
+  saveDraft: (repoId) => {
+    const prev = draftSaveQueues.get(repoId) ?? Promise.resolve();
+    const task = prev.then(async () => {
+      const state = get();
+      const draft = state.drafts[repoId];
+      if (!draft) throw new Error(i18n.t('workbench:composer.enterMessageError'));
+      const saved = await call(
+        window.collate.messages.save({
+          workspaceId: state.activeId,
+          repoId,
+          text: draft.text,
+          expectedEditVersion: draft.version,
+        }),
+      );
       set((s) => ({
         drafts: { ...s.drafts, [repoId]: { ...s.drafts[repoId], version: saved.editVersion } },
       }));
       await get().persist();
       return saved;
-    } finally {
-      if (draftSaves.get(repoId) === promise) draftSaves.delete(repoId);
-    }
+    });
+    const tail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    const cleanup = tail.then(() => {
+      if (draftSaveQueues.get(repoId) === cleanup) draftSaveQueues.delete(repoId);
+    });
+    draftSaveQueues.set(repoId, cleanup);
+    return task;
   },
 }));
 

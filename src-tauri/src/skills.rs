@@ -1,6 +1,6 @@
 use crate::i18n::collate_error;
 use chrono::Utc;
-use collate_core::error::AppError;
+use collate_core::{error::AppError, git::GIT_STRIPPED_ENV_VARS};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     fs,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -666,30 +666,78 @@ fn safe_name(name: &str) -> String {
     }
 }
 
+fn is_regular_file_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+fn is_real_dir_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 fn find_skill_dir(root: &Path) -> Option<PathBuf> {
-    if root.join("SKILL.md").is_file() {
+    if is_regular_file_no_symlink(&root.join("SKILL.md")) {
         return Some(root.to_path_buf());
     }
     let entries = fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
         let child = entry.path();
-        if !child.is_dir() {
+        if !is_real_dir_no_symlink(&child) {
             continue;
         }
-        if child.join("SKILL.md").is_file() {
+        if is_regular_file_no_symlink(&child.join("SKILL.md")) {
             return Some(child);
         }
         let nested = child.join("skills");
-        if let Ok(sub) = fs::read_dir(&nested) {
+        if is_real_dir_no_symlink(&nested)
+            && let Ok(sub) = fs::read_dir(&nested)
+        {
             for s in sub.flatten() {
                 let sp = s.path();
-                if sp.is_dir() && sp.join("SKILL.md").is_file() {
+                if is_real_dir_no_symlink(&sp) && is_regular_file_no_symlink(&sp.join("SKILL.md")) {
                     return Some(sp);
                 }
             }
         }
     }
     None
+}
+
+/// 规范化可能尚未存在的路径：显式拒绝 `..`，对最近已存在的祖先执行 `canonicalize`，再拼接剩余正常段。
+fn canonicalize_soft(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must be absolute without parent traversal",
+        ));
+    }
+    if path.exists() {
+        return fs::canonicalize(path);
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            let mut resolved = fs::canonicalize(cur)?;
+            for seg in missing.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = cur.file_name() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no existing ancestor",
+            ));
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no existing ancestor",
+            ));
+        };
+        cur = parent;
+    }
 }
 
 /// 校验子路径严格落在仓库根目录内，阻止 `..`、绝对路径、反斜杠或符号链接逃逸。
@@ -940,7 +988,25 @@ pub fn extract_zip_safe(
     Ok(())
 }
 
-async fn git_clone(url: &str, target: &Path, git_ref: Option<&str>) -> Result<(), AppError> {
+fn apply_hardened_git_env(cmd: &mut Command) {
+    for key in GIT_STRIPPED_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "60")
+        .env("LC_ALL", "C");
+}
+
+async fn git_clone(
+    git_bin: Option<&Path>,
+    url: &str,
+    target: &Path,
+    git_ref: Option<&str>,
+) -> Result<(), AppError> {
     validate_git_clone_url(url)?;
     if let Some(r) = git_ref
         && (r.starts_with('-') || r.chars().any(char::is_whitespace))
@@ -951,8 +1017,21 @@ async fn git_clone(url: &str, target: &Path, git_ref: Option<&str>) -> Result<()
             &[],
         ));
     }
-    let mut cmd = Command::new("git");
-    cmd.args(["clone", "--depth", "1"]);
+    let mut cmd = match git_bin {
+        Some(bin) => Command::new(bin),
+        None => Command::new("git"),
+    };
+    apply_hardened_git_env(&mut cmd);
+    // 禁用 fsmonitor 与 symlinks：防止不可信远端技能仓库通过钩子 RCE 或符号链接逃逸读取宿主文件。
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.symlinks=false",
+        "clone",
+        "--depth",
+        "1",
+    ]);
     if let Some(r) = git_ref {
         cmd.args(["--branch", r]);
     }
@@ -992,9 +1071,14 @@ async fn git_clone(url: &str, target: &Path, git_ref: Option<&str>) -> Result<()
     }
 }
 
-async fn git_head_short(repo_dir: &Path) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
+async fn git_head_short(git_bin: Option<&Path>, repo_dir: &Path) -> Option<String> {
+    let mut cmd = match git_bin {
+        Some(bin) => Command::new(bin),
+        None => Command::new("git"),
+    };
+    apply_hardened_git_env(&mut cmd);
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .arg("-C")
         .arg(repo_dir)
         .args(["rev-parse", "--short", "HEAD"]);
     #[cfg(windows)]
@@ -1077,13 +1161,23 @@ impl SkillStore {
         }
     }
 
-    /// 注册表里的目录必须位于 skills_root 内；防止被篡改的注册表读写任意路径。
+    /// 注册表里的目录必须严格位于 skills_root 内：拒绝 `..`、符号链接逃逸与根目录本身，防止被篡改的注册表读写/删除任意路径。
     fn validated_dir(&self, rec: &SkillRecord) -> Result<PathBuf, AppError> {
         let dir = PathBuf::from(&rec.dir);
-        if !dir.is_absolute() || !dir.starts_with(&self.skills_root) {
+        if !dir.is_absolute()
+            || dir.components().any(|c| matches!(c, Component::ParentDir))
+            || fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink())
+        {
             return Err(collate_error("STORAGE_ERROR", "skills.invalidDir", &[]));
         }
-        Ok(dir)
+        let resolved_root = canonicalize_soft(&self.skills_root)
+            .map_err(|_| collate_error("STORAGE_ERROR", "skills.invalidDir", &[]))?;
+        let resolved_dir = canonicalize_soft(&dir)
+            .map_err(|_| collate_error("STORAGE_ERROR", "skills.invalidDir", &[]))?;
+        if !resolved_dir.starts_with(&resolved_root) || resolved_dir == resolved_root {
+            return Err(collate_error("STORAGE_ERROR", "skills.invalidDir", &[]));
+        }
+        Ok(resolved_dir)
     }
 
     fn read_registry(&self) -> Result<Vec<SkillRecord>, AppError> {
@@ -1301,12 +1395,24 @@ impl SkillStore {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub async fn import(
         &self,
         source: &str,
         path: Option<&str>,
         url: Option<&str>,
         subpath: Option<&str>,
+    ) -> Result<Skill, AppError> {
+        self.import_with_git(source, path, url, subpath, None).await
+    }
+
+    pub async fn import_with_git(
+        &self,
+        source: &str,
+        path: Option<&str>,
+        url: Option<&str>,
+        subpath: Option<&str>,
+        git_bin: Option<&Path>,
     ) -> Result<Skill, AppError> {
         if matches!(source, "builtin" | "custom") {
             return Err(collate_error(
@@ -1360,8 +1466,14 @@ impl SkillStore {
                 let parsed = parse_git_skill_url(raw_url, subpath)?;
                 origin = Some(parsed.display_url.clone());
                 let clone_dir = staging.join("repo");
-                git_clone(&parsed.git_url, &clone_dir, parsed.git_ref.as_deref()).await?;
-                commit_sha = git_head_short(&clone_dir).await;
+                git_clone(
+                    git_bin,
+                    &parsed.git_url,
+                    &clone_dir,
+                    parsed.git_ref.as_deref(),
+                )
+                .await?;
+                commit_sha = git_head_short(git_bin, &clone_dir).await;
                 let base = resolve_skill_subpath(&clone_dir, parsed.subpath.as_deref())?;
                 if let Some(found) = find_skill_dir(&base) {
                     let dest = staging.join("skill");
@@ -1383,7 +1495,15 @@ impl SkillStore {
 
             let skill_src = located
                 .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.skillMdNotFound", &[]))?;
-            let md = fs::read_to_string(skill_src.join("SKILL.md")).map_err(|e| {
+            let skill_md = skill_src.join("SKILL.md");
+            if !is_regular_file_no_symlink(&skill_md) {
+                return Err(collate_error(
+                    "INVALID_ARGUMENT",
+                    "skills.skillMdNotFound",
+                    &[],
+                ));
+            }
+            let md = fs::read_to_string(&skill_md).map_err(|e| {
                 AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
             })?;
             let fm = parse_frontmatter(&md);
@@ -1542,7 +1662,16 @@ impl SkillStore {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub async fn pull(&self, skill_id: &str) -> Result<Skill, AppError> {
+        self.pull_with_git(skill_id, None).await
+    }
+
+    pub async fn pull_with_git(
+        &self,
+        skill_id: &str,
+        git_bin: Option<&Path>,
+    ) -> Result<Skill, AppError> {
         let resolved = {
             let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
             let recs = self.read_registry()?;
@@ -1577,13 +1706,27 @@ impl SkillStore {
 
         let work: Result<Skill, AppError> = async {
             let clone_dir = staging.join("repo");
-            git_clone(&resolved.git_url, &clone_dir, resolved.git_ref.as_deref()).await?;
-            let commit_sha = git_head_short(&clone_dir).await;
+            git_clone(
+                git_bin,
+                &resolved.git_url,
+                &clone_dir,
+                resolved.git_ref.as_deref(),
+            )
+            .await?;
+            let commit_sha = git_head_short(git_bin, &clone_dir).await;
             let base = resolve_skill_subpath(&clone_dir, resolved.subpath.as_deref())?;
             let located = find_skill_dir(&base).ok_or_else(|| {
                 collate_error("INVALID_ARGUMENT", "skills.upstreamSkillMdNotFound", &[])
             })?;
-            let md = fs::read_to_string(located.join("SKILL.md")).map_err(|e| {
+            let skill_md = located.join("SKILL.md");
+            if !is_regular_file_no_symlink(&skill_md) {
+                return Err(collate_error(
+                    "INVALID_ARGUMENT",
+                    "skills.upstreamSkillMdNotFound",
+                    &[],
+                ));
+            }
+            let md = fs::read_to_string(&skill_md).map_err(|e| {
                 AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
             })?;
             let fm = parse_frontmatter(&md);
@@ -1862,6 +2005,61 @@ mod tests {
         let err = store.read(&created.id).unwrap_err();
         assert_eq!(err.code, "STORAGE_ERROR");
         assert_eq!(err.i18n_key.as_deref(), Some("skills.invalidDir"));
+
+        // 词法前缀欺骗（含 .. 穿越）与指向 skills_root 自身必须被拒绝。
+        let traversal = data_root
+            .join("skills")
+            .join("..")
+            .join("..")
+            .join("outside");
+        values[0]["dir"] = serde_json::json!(traversal.to_string_lossy());
+        fs::write(
+            data_root.join("skills.json"),
+            serde_json::to_string(&values).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.read(&created.id).unwrap_err().i18n_key.as_deref(),
+            Some("skills.invalidDir")
+        );
+
+        values[0]["dir"] = serde_json::json!(data_root.join("skills").to_string_lossy());
+        fs::write(
+            data_root.join("skills.json"),
+            serde_json::to_string(&values).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.remove(&created.id).unwrap_err().i18n_key.as_deref(),
+            Some("skills.invalidDir")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = dir.path().join("secret-outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("SKILL.md"), "secret").unwrap();
+            let link_dir = data_root.join("skills").join("escaped-link");
+            symlink(&outside, &link_dir).unwrap();
+            values[0]["dir"] = serde_json::json!(link_dir.to_string_lossy());
+            fs::write(
+                data_root.join("skills.json"),
+                serde_json::to_string(&values).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                store.read(&created.id).unwrap_err().i18n_key.as_deref(),
+                Some("skills.invalidDir")
+            );
+            // find_skill_dir 也不得跟随符号链接目录或符号链接 SKILL.md。
+            let probe = dir.path().join("probe");
+            fs::create_dir_all(&probe).unwrap();
+            symlink(&outside, probe.join("linked-dir")).unwrap();
+            assert!(find_skill_dir(&probe).is_none());
+            symlink(outside.join("SKILL.md"), probe.join("SKILL.md")).unwrap();
+            assert!(find_skill_dir(&probe).is_none());
+        }
     }
 
     #[test]

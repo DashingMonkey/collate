@@ -213,6 +213,7 @@
     "invalidSecretRef": "Invalid credential reference",
     "dirPermissionFailed": "Unable to prepare local credentials directory ({{code}}); check user data directory permissions or disk state",
     "masterKeyCorrupt": "Local credential master key is corrupted; reconfigure your API keys",
+    "masterKeyUnreadable": "Local credential master key was protected on another device or user account and cannot be decrypted here; re-save your API keys in Settings",
     "masterKeyReadFailed": "Unable to read local credential master key ({{code}}); check permissions or disk state",
     "masterKeyMissing": "Local credential master key is missing; re-save this provider's API Key",
     "masterKeyWriteFailed": "Unable to write local credential master key ({{code}}); check permissions or disk state",

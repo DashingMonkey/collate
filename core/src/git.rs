@@ -4,6 +4,7 @@ use crate::{
     store::Store,
     util::*,
 };
+use regex::Regex;
 use rusqlite::OptionalExtension;
 use std::{
     collections::HashMap,
@@ -12,9 +13,28 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
+
+/// 跨 Core 与桌面端（如 `skills.rs`）共享的隔离环境变量清单，防止宿主机 IDE/环境污染 Git 子进程。
+pub const GIT_STRIPPED_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+];
 
 pub const MAX_BLOB: usize = 16 * 1024 * 1024;
 pub const PREVIEW_BYTES: usize = 192 * 1024;
@@ -67,6 +87,7 @@ struct ParsedBranch {
     behind: i32,
 }
 
+#[derive(Clone)]
 pub struct Git {
     pub executable: PathBuf,
     pub version: String,
@@ -171,12 +192,12 @@ impl Git {
                 executable: candidate.canonicalize()?,
                 version: String::new(),
             };
-            if let Ok(out) = git.run(
-                Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
-                &["--version"],
-                None,
-                false,
-            ) {
+            let probe_dir = if cfg!(windows) {
+                std::env::temp_dir()
+            } else {
+                PathBuf::from("/")
+            };
+            if let Ok(out) = git.run(&probe_dir, &["--version"], None, false) {
                 let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if out.success && version.starts_with("git version ") {
                     if git_version_supported(&version) {
@@ -254,22 +275,7 @@ impl Git {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // Never inherit an IDE's alternate index or repository routing into another repo.
-        for key in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_COMMON_DIR",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_CONFIG_COUNT",
-            "GIT_CONFIG_PARAMETERS",
-            "GIT_AUTHOR_NAME",
-            "GIT_AUTHOR_EMAIL",
-            "GIT_AUTHOR_DATE",
-            "GIT_COMMITTER_NAME",
-            "GIT_COMMITTER_EMAIL",
-            "GIT_COMMITTER_DATE",
-        ] {
+        for key in GIT_STRIPPED_ENV_VARS {
             command.env_remove(key);
         }
         command
@@ -325,8 +331,12 @@ impl Git {
                 // Hooks and transports inherit pipes: terminate the whole group, including
                 // descendants that outlive Git, before returning an uncertain write result.
                 #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                if let Ok(pid) = i32::try_from(child.id())
+                    && pid > 0
+                {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -954,28 +964,80 @@ impl Git {
     ) -> Result<HashMap<Vec<u8>, (String, String)>> {
         valid_oid(tree)?;
         let bytes = self.bytes(root, &["ls-tree", "-r", "-z", tree, "--"])?;
-        let mut map = HashMap::new();
-        for record in bytes.split(|c| *c == 0) {
+        Ok(parse_ls_tree_z(&bytes))
+    }
+    /// 仅针对指定路径集合读取提交树条目，避免大仓库 `context.search` 命中少量文件时遍历整棵树。
+    pub fn tree_entries_for_paths(
+        &self,
+        root: &Path,
+        tree: &str,
+        paths: &[Vec<u8>],
+    ) -> Result<HashMap<Vec<u8>, (String, String)>> {
+        valid_oid(tree)?;
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut args: Vec<OsString> = vec![
+            "ls-tree".into(),
+            "-r".into(),
+            "-z".into(),
+            tree.into(),
+            "--".into(),
+        ];
+        for path in paths {
+            safe_relative(path)?;
+            args.push(os(path));
+        }
+        let bytes = self.bytes(root, &args)?;
+        Ok(parse_ls_tree_z(&bytes))
+    }
+    /// 在冻结提交树上通过 `git grep -l -I -z -F -i` 多线程检索包含字面量 `query` 的文件路径列表。
+    /// 只返回路径名不输出行内容，避免超常见关键词触发 32 MiB stdout 上限，也不受 500 文件截断限制。
+    pub fn grep_tree_files(
+        &self,
+        root: &Path,
+        tree: &str,
+        query: &str,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        valid_oid(tree)?;
+        let mut args: Vec<OsString> = vec![
+            "grep".into(),
+            "-l".into(),
+            "-I".into(),
+            "-z".into(),
+            "-F".into(),
+            "-i".into(),
+            "-e".into(),
+            OsString::from(query),
+            OsString::from(tree),
+            "--".into(),
+        ];
+        for spec in pathspecs {
+            args.push(OsString::from(spec));
+        }
+        let out = self.run(root, &args, None, false)?;
+        if !out.success {
+            // git grep 未命中任何文件时退出码为 1 且 stderr 为空，属于正常空结果。
+            if out.stdout.is_empty() && out.stderr.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            return Err(git_error(&out.stderr));
+        }
+        let prefix = format!("{tree}:");
+        let prefix_bytes = prefix.as_bytes();
+        let mut matched = Vec::new();
+        for record in out.stdout.split(|b| *b == 0) {
             if record.is_empty() {
                 continue;
             }
-            let Some(tab) = record.iter().position(|c| *c == b'\t') else {
-                continue;
-            };
-            let meta = String::from_utf8_lossy(&record[..tab]);
-            let mut fields = meta.split(' ');
-            let mode = fields.next().unwrap_or_default();
-            let kind = fields.next().unwrap_or_default();
-            let oid = fields.next().unwrap_or_default();
-            if kind != "blob" || mode.is_empty() || oid.is_empty() {
-                continue;
+            if let Some(rel) = record.strip_prefix(prefix_bytes)
+                && !rel.is_empty()
+            {
+                matched.push(rel.to_vec());
             }
-            map.insert(
-                record[tab + 1..].to_vec(),
-                (oid.to_string(), mode.to_string()),
-            );
         }
-        Ok(map)
+        Ok(matched)
     }
     /// 批量读取提交树中多个 blob 的文本预览（不落盘），跳过超出预览上限、非 blob 或二进制条目。
     pub fn objects_batch_preview(
@@ -1259,13 +1321,14 @@ impl Git {
         {
             args.push(os(&old));
         }
-        let scoped = parse_scoped_status(&self.bytes(&paths.root, &args)?)?.ok_or_else(|| {
-            AppError::i18n(
-                "STATE_CHANGED",
-                "git.fileStateChanged",
-                "文件状态已变化，请刷新",
-            )
-        })?;
+        let scoped =
+            parse_scoped_status(&self.bytes(&paths.root, &args)?, &path)?.ok_or_else(|| {
+                AppError::i18n(
+                    "STATE_CHANGED",
+                    "git.fileStateChanged",
+                    "文件状态已变化，请刷新",
+                )
+            })?;
         if group != "untracked" && scoped.conflict {
             return Err(AppError::i18n(
                 "INDEX_CONFLICT",
@@ -1463,6 +1526,31 @@ impl Git {
     }
 }
 
+fn parse_ls_tree_z(bytes: &[u8]) -> HashMap<Vec<u8>, (String, String)> {
+    let mut map = HashMap::new();
+    for record in bytes.split(|c| *c == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|c| *c == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&record[..tab]);
+        let mut fields = meta.split(' ');
+        let mode = fields.next().unwrap_or_default();
+        let kind = fields.next().unwrap_or_default();
+        let oid = fields.next().unwrap_or_default();
+        if kind != "blob" || mode.is_empty() || oid.is_empty() {
+            continue;
+        }
+        map.insert(
+            record[tab + 1..].to_vec(),
+            (oid.to_string(), mode.to_string()),
+        );
+    }
+    map
+}
+
 pub fn valid_oid(oid: &str) -> Result<()> {
     if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(AppError::i18n(
@@ -1473,6 +1561,41 @@ pub fn valid_oid(oid: &str) -> Result<()> {
     }
     Ok(())
 }
+fn url_creds_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^\s/@'\x22]+)@").unwrap())
+}
+
+fn auth_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(\bAuthorization\s*:\s*)(?:Bearer|Basic|Token)\s+[^\s'\x22,;]+").unwrap()
+    })
+}
+
+fn bearer_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(\bBearer\s+)[^\s'\x22,;]+").unwrap())
+}
+
+fn access_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(\b(?:x-access-token|access_token|oauth2|private_token|token)\s*[:=]\s*)[^\s&'\x22,;/@]+",
+        )
+        .unwrap()
+    })
+}
+
+pub fn redact_git_stderr(stderr: &str) -> String {
+    let s = url_creds_re().replace_all(stderr, "${1}[redacted]@");
+    let s = auth_header_re().replace_all(&s, "${1}[redacted]");
+    let s = bearer_token_re().replace_all(&s, "${1}[redacted]");
+    let s = access_token_re().replace_all(&s, "${1}[redacted]");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn git_error(stderr: &str) -> AppError {
     let code = if stderr.contains("index.lock") {
         "LOCK_BUSY"
@@ -1490,18 +1613,8 @@ pub fn git_error(stderr: &str) -> AppError {
     } else {
         "GIT_ERROR"
     };
-    // Do not expose credential-bearing URLs from Git diagnostics to renderer/logs.
-    let message = stderr
-        .split_whitespace()
-        .map(|word| {
-            if word.contains("://") || word.contains('@') {
-                "[redacted]"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    // 精准脱敏 URL 凭据与常见 Token/Header，不误伤 HEAD@{1}、@scope/pkg 或 hook 里的邮箱。
+    let message = redact_git_stderr(stderr);
     if message.is_empty() {
         AppError::i18n(code, "git.commandFailed", "Git 操作失败")
     } else {
@@ -1541,55 +1654,101 @@ struct ScopedStatus {
     conflict: bool,
 }
 
-fn parse_scoped_status(bytes: &[u8]) -> Result<Option<ScopedStatus>> {
-    let mut parts = bytes.split(|c| *c == 0).filter(|p| !p.is_empty());
-    let Some(line) = parts.next() else {
-        return Ok(None);
-    };
-    if line.is_empty() || line[0] == b'#' {
-        return Ok(None);
-    }
-    let field = |index: usize| line.split(|c| *c == b' ').nth(index).unwrap_or_default();
+fn parse_scoped_status(bytes: &[u8], target_path: &[u8]) -> Result<Option<ScopedStatus>> {
+    let parts: Vec<&[u8]> = bytes.split(|c| *c == 0).collect();
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let oid = |b: &[u8]| {
         let value = text(b);
         value.bytes().any(|c| c != b'0').then_some(value)
     };
-    match line[0] {
-        b'?' => Ok(Some(ScopedStatus {
-            head_mode: "000000".into(),
-            index_mode: "000000".into(),
-            head_oid: None,
-            index_oid: None,
-            old: None,
-            conflict: false,
-        })),
-        b'1' | b'2' => {
-            // 重命名/复制记录的旧路径是紧跟其后的一段 NUL 分隔文本。
-            let old = if line[0] == b'2' {
-                parts.next().map(Vec::from)
-            } else {
-                None
-            };
-            Ok(Some(ScopedStatus {
-                head_mode: text(field(3)),
-                index_mode: text(field(4)),
-                head_oid: oid(field(6)),
-                index_oid: oid(field(7)),
-                old,
-                conflict: false,
-            }))
+    let mut i = 0usize;
+    let mut rename_fallback: Option<ScopedStatus> = None;
+    while i < parts.len() {
+        let line = parts[i];
+        i += 1;
+        if line.is_empty() || line[0] == b'#' {
+            continue;
         }
-        b'u' => Ok(Some(ScopedStatus {
-            head_mode: "000000".into(),
-            index_mode: "000000".into(),
-            head_oid: None,
-            index_oid: None,
-            old: None,
-            conflict: true,
-        })),
-        _ => Ok(None),
+        if line.len() < 3 || line[1] != b' ' {
+            continue;
+        }
+        let (path, status) = match line[0] {
+            b'?' => (
+                &line[2..],
+                ScopedStatus {
+                    head_mode: "000000".into(),
+                    index_mode: "000000".into(),
+                    head_oid: None,
+                    index_oid: None,
+                    old: None,
+                    conflict: false,
+                },
+            ),
+            b'1' => {
+                let fields: Vec<&[u8]> = line.splitn(9, |c| *c == b' ').collect();
+                if fields.len() != 9 {
+                    continue;
+                }
+                (
+                    fields[8],
+                    ScopedStatus {
+                        head_mode: text(fields[3]),
+                        index_mode: text(fields[4]),
+                        head_oid: oid(fields[6]),
+                        index_oid: oid(fields[7]),
+                        old: None,
+                        conflict: false,
+                    },
+                )
+            }
+            b'2' => {
+                let fields: Vec<&[u8]> = line.splitn(10, |c| *c == b' ').collect();
+                let old = parts.get(i).copied();
+                if old.is_some() {
+                    i += 1;
+                }
+                if fields.len() != 10 {
+                    continue;
+                }
+                (
+                    fields[9],
+                    ScopedStatus {
+                        head_mode: text(fields[3]),
+                        index_mode: text(fields[4]),
+                        head_oid: oid(fields[6]),
+                        index_oid: oid(fields[7]),
+                        old: old.map(Vec::from),
+                        conflict: false,
+                    },
+                )
+            }
+            b'u' => {
+                let fields: Vec<&[u8]> = line.splitn(11, |c| *c == b' ').collect();
+                if fields.len() != 11 {
+                    continue;
+                }
+                (
+                    fields[10],
+                    ScopedStatus {
+                        head_mode: "000000".into(),
+                        index_mode: "000000".into(),
+                        head_oid: None,
+                        index_oid: None,
+                        old: None,
+                        conflict: true,
+                    },
+                )
+            }
+            _ => continue,
+        };
+        if path == target_path {
+            return Ok(Some(status));
+        }
+        if rename_fallback.is_none() && status.old.as_deref() == Some(target_path) {
+            rename_fallback = Some(status);
+        }
     }
+    Ok(rename_fallback)
 }
 pub fn parse_status(store: &Store, repo: &str, bytes: &[u8]) -> Result<Vec<ChangeEntry>> {
     let (_, entries) = parse_status_v2(store, repo, bytes)?;
@@ -1974,5 +2133,65 @@ mod regression_tests {
         }
         thread::sleep(Duration::from_millis(1200));
         assert!(!temp.path().join("escaped").exists());
+    }
+
+    #[test]
+    fn parse_scoped_status_matches_exact_target_across_multiple_records() {
+        // 旧路径 a.txt 字典序排在新路径 z.txt 之前（如低相似度重命名或旧路径重建）。
+        let raw = concat!(
+            "? a.txt\0",
+            "1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 ",
+            "1111111111111111111111111111111111111111 z.txt\0",
+        );
+        let scoped = parse_scoped_status(raw.as_bytes(), b"z.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.head_mode, "000000");
+        assert_eq!(scoped.index_mode, "100644");
+        assert_eq!(scoped.head_oid, None);
+        assert_eq!(
+            scoped.index_oid.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+
+        // 重命名且旧路径被重建为未跟踪文件时，仍应精确命中 z.txt 的重命名记录并保留 old 路径。
+        let renamed = concat!(
+            "? a.txt\0",
+            "2 R. N... 100644 100644 100644 ",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb R100 dir/z file.txt\0",
+            "a.txt\0",
+        );
+        let scoped2 = parse_scoped_status(renamed.as_bytes(), b"dir/z file.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scoped2.head_oid.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            scoped2.index_oid.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(scoped2.old.as_deref(), Some(b"a.txt".as_slice()));
+    }
+
+    #[test]
+    fn redact_git_stderr_protects_secrets_without_mangling_refs_or_scopes() {
+        let msg = redact_git_stderr(
+            "fatal: Authentication failed for 'https://alice:s3cr3t@github.com/org/repo.git' \
+             Authorization: Bearer eyJabc.def.ghi x-access-token:ghs_secret123 \
+             ref HEAD@{1} in @scope/pkg by dev@example.com",
+        );
+        assert!(!msg.contains("s3cr3t"), "{msg}");
+        assert!(!msg.contains("eyJabc"), "{msg}");
+        assert!(!msg.contains("ghs_secret123"), "{msg}");
+        assert!(
+            msg.contains("https://[redacted]@github.com/org/repo.git"),
+            "{msg}"
+        );
+        assert!(msg.contains("HEAD@{1}"), "{msg}");
+        assert!(msg.contains("@scope/pkg"), "{msg}");
+        assert!(msg.contains("dev@example.com"), "{msg}");
     }
 }

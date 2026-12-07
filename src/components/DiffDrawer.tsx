@@ -145,6 +145,15 @@ export function DiffDrawer({
     else void finishAnimations(active).then(done);
   }, [isOpen, hasDisplayed, origin]);
 
+  // 仅在组件真正卸载时取消在途动画，不在上方 useLayoutEffect 的 cleanup 里取消，以保持开合中途打断的实时位置读取。
+  useEffect(() => {
+    return () => {
+      genRef.current += 1;
+      cancelAnimations(animsRef.current);
+      animsRef.current = [];
+    };
+  }, []);
+
   if (!displayed) return null;
   return (
     <div

@@ -131,12 +131,18 @@ pub fn link_beneath_dir(dir: &cap_std::fs::Dir, bytes: &[u8]) -> Result<PathBuf>
 }
 
 /// 跨 Core 与桌面端共用的无正则通配符路径排除匹配器（忽略大小写）。
+/// 支持 `*`（单段内任意字符）、`?`（单段内单个字符）与 `**`（零层或多层目录），
+/// 并保留 `[...]` 字面语义以防路径中含方括号被误当字符类。
 pub fn excluded_by_patterns(patterns: &[String], path: &[u8]) -> bool {
     // 大小写折叠：排除规则是隐私边界，避免大小写不敏感文件系统上 .ENV 绕过 .env*。
     let normalized_path = String::from_utf8_lossy(path)
         .replace('\\', "/")
         .to_lowercase();
-    let name = normalized_path.trim_start_matches("./");
+    let name = normalized_path.trim_start_matches("./").trim_matches('/');
+    if name.is_empty() {
+        return false;
+    }
+    let path_segs: Vec<&str> = name.split('/').filter(|s| !s.is_empty()).collect();
     patterns.iter().any(|p| {
         let normalized = p.trim().replace('\\', "/").to_lowercase();
         let pattern = normalized.trim_start_matches("./").trim_matches('/');
@@ -144,25 +150,57 @@ pub fn excluded_by_patterns(patterns: &[String], path: &[u8]) -> bool {
             return false;
         }
         if !pattern.contains('/') {
-            return name
-                .split('/')
-                .any(|part| wildcard_match(pattern.as_bytes(), part.as_bytes()));
+            if pattern == "**" {
+                return true;
+            }
+            return path_segs
+                .iter()
+                .any(|part| segment_wildcard_match(pattern, part));
         }
-        name.match_indices('/')
-            .map(|(i, _)| &name[..i])
-            .chain(std::iter::once(name))
-            .any(|prefix| wildcard_match(pattern.as_bytes(), prefix.as_bytes()))
+        let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+        if pat_segs.is_empty() {
+            return false;
+        }
+        // 逐级前缀匹配：保持 `docs/internal`、`dir/*` 对其子树目录的排除语义。
+        (1..=path_segs.len()).any(|prefix_len| segments_match(&pat_segs, &path_segs[..prefix_len]))
     })
 }
 
-fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t, mut star, mut retry) = (0, 0, None, 0);
-    while t < text.len() {
-        if p < pattern.len() && pattern[p] == b'*' {
+fn segments_match(pat_segs: &[&str], path_segs: &[&str]) -> bool {
+    let (m, n) = (pat_segs.len(), path_segs.len());
+    // dp[j] 表示 pat_segs[..i] 是否匹配 path_segs[..j]
+    let mut prev = vec![false; n + 1];
+    prev[0] = true;
+    for &p in pat_segs.iter().take(m) {
+        let mut curr = vec![false; n + 1];
+        if p == "**" {
+            // `**` 匹配 0 个或多个完整路径段（使 `**/*.env` 也能匹配根目录 `.env`）。
+            curr[0] = prev[0];
+            for j in 1..=n {
+                curr[j] = prev[j] || curr[j - 1];
+            }
+        } else {
+            for j in 1..=n {
+                if prev[j - 1] && segment_wildcard_match(p, path_segs[j - 1]) {
+                    curr[j] = true;
+                }
+            }
+        }
+        prev = curr;
+    }
+    prev[n]
+}
+
+fn segment_wildcard_match(pattern: &str, text: &str) -> bool {
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let t_chars: Vec<char> = text.chars().collect();
+    let (mut p, mut t, mut star, mut retry) = (0usize, 0usize, None, 0usize);
+    while t < t_chars.len() {
+        if p < p_chars.len() && p_chars[p] == '*' {
             star = Some(p);
             p += 1;
             retry = t;
-        } else if p < pattern.len() && pattern[p] == text[t] {
+        } else if p < p_chars.len() && (p_chars[p] == '?' || p_chars[p] == t_chars[t]) {
             p += 1;
             t += 1;
         } else if let Some(s) = star {
@@ -173,10 +211,10 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == b'*' {
+    while p < p_chars.len() && p_chars[p] == '*' {
         p += 1;
     }
-    p == pattern.len()
+    p == p_chars.len()
 }
 
 #[cfg(test)]
@@ -210,5 +248,32 @@ mod tests {
             strip_windows_verbatim(r"D:\MySpace\gitee"),
             r"D:\MySpace\gitee"
         );
+    }
+
+    #[test]
+    fn excluded_by_patterns_supports_globstar_and_question_mark() {
+        let globstar = vec!["**/*.env".to_string()];
+        assert!(excluded_by_patterns(&globstar, b".env"));
+        assert!(excluded_by_patterns(&globstar, b".ENV"));
+        assert!(excluded_by_patterns(&globstar, b"a/.env"));
+        assert!(excluded_by_patterns(&globstar, b"a/b/c/.env"));
+        assert!(!excluded_by_patterns(&globstar, b"a/b/env.ts"));
+
+        let nested = vec!["src/**/secret?.json".to_string()];
+        assert!(excluded_by_patterns(&nested, b"src/secret1.json"));
+        assert!(excluded_by_patterns(&nested, b"src/a/b/secretA.json"));
+        assert!(!excluded_by_patterns(&nested, b"src/a/b/secret12.json"));
+        assert!(!excluded_by_patterns(&nested, b"other/secret1.json"));
+
+        // 方括号继续按字面量匹配，不被误当作字符类。
+        let literal_bracket = vec!["dir/[private]".to_string()];
+        assert!(excluded_by_patterns(
+            &literal_bracket,
+            b"dir/[private]/a.txt"
+        ));
+        assert!(!excluded_by_patterns(
+            &literal_bracket,
+            b"dir/private/a.txt"
+        ));
     }
 }

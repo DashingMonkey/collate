@@ -11,6 +11,10 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,13 +22,73 @@ mod operations;
 mod persistence;
 mod reviews;
 
+struct HistoryState {
+    entries: HashMap<String, HistoryCursor>,
+    seq: u64,
+}
+
+/// 跨并发工作连接共享的只读/细粒度协调状态：
+/// - `git` 用 `RwLock` 保护，所有读操作与 Git 子进程并发无阻塞，仅 `git.configure` 短暂写锁；
+/// - `repo_index_locks` 按仓库粒度串行化会接触 `.git/index`（含 `git write-tree`）的操作，防止同仓并发撞上 `.git/index.lock`；
+/// - `repo_sync_locks` 按仓库粒度串行化网络同步（`push`/`fetch`/`pull`），不阻塞同仓的 `status`/`diff` 与其他仓库的一切操作；
+/// - 严格加锁顺序：`repo_sync_lock` 永远先于 `repo_index_lock`（杜绝死锁）；
+/// - `histories` 仅在存取分页游标时微秒级持锁，绝不跨 `git log` 子进程。
+pub struct SharedCoreState {
+    pub root: PathBuf,
+    pub session: String,
+    git: RwLock<(Option<Git>, Option<AppError>)>,
+    revision: AtomicU32,
+    histories: Mutex<HistoryState>,
+    repo_index_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    repo_sync_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl SharedCoreState {
+    pub fn git_executable(&self) -> Option<PathBuf> {
+        self.git
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .as_ref()
+            .map(|g| g.executable.clone())
+    }
+
+    pub(crate) fn repo_index_lock(&self, repo_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .repo_index_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(repo_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    pub(crate) fn repo_sync_lock(&self, repo_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .repo_sync_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(repo_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+}
+
 pub struct Service {
     pub store: Store,
-    pub git: Option<Git>,
-    pub git_error: Option<AppError>,
-    pub session: String,
-    revision: u32,
-    histories: HashMap<String, (String, Vec<String>, usize, u32)>,
+    shared: Arc<SharedCoreState>,
+}
+
+struct HistoryCursor {
+    repo: String,
+    tips: Vec<String>,
+    offset: usize,
+    generation: u32,
+    seq: u64,
 }
 pub fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v.get(key)
@@ -68,14 +132,19 @@ impl Service {
             Ok(g) => (Some(g), None),
             Err(e) => (None, Some(e)),
         };
-        let service = Self {
-            store,
-            git,
-            git_error,
+        let shared = Arc::new(SharedCoreState {
+            root: root.to_path_buf(),
             session: id(),
-            revision: 0,
-            histories: HashMap::new(),
-        };
+            git: RwLock::new((git, git_error)),
+            revision: AtomicU32::new(0),
+            histories: Mutex::new(HistoryState {
+                entries: HashMap::new(),
+                seq: 0,
+            }),
+            repo_index_locks: Mutex::new(HashMap::new()),
+            repo_sync_locks: Mutex::new(HashMap::new()),
+        });
+        let service = Self { store, shared };
         service.seed_rules()?;
         if service.store.setting("consistencyMode")?.is_null() {
             service
@@ -86,12 +155,49 @@ impl Service {
         let _ = service.store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS);
         Ok(service)
     }
-    pub fn git(&self) -> Result<&Git> {
-        self.git.as_ref().ok_or_else(|| {
-            self.git_error
+    /// 基于已初始化的共享核心状态打开并发工作实例（独立 SQLite WAL 连接，共享 Git 配置、游标与按仓写锁）。
+    pub fn from_shared(shared: Arc<SharedCoreState>) -> Result<Self> {
+        let store = Store::open_worker(&shared.root)?;
+        Ok(Self { store, shared })
+    }
+    pub fn shared(&self) -> Arc<SharedCoreState> {
+        Arc::clone(&self.shared)
+    }
+    pub fn open_worker(&self) -> Result<Self> {
+        Self::from_shared(self.shared())
+    }
+    pub fn session(&self) -> &str {
+        &self.shared.session
+    }
+    pub(crate) fn repo_index_lock(&self, repo_id: &str) -> Arc<Mutex<()>> {
+        self.shared.repo_index_lock(repo_id)
+    }
+    pub(crate) fn repo_sync_lock(&self, repo_id: &str) -> Arc<Mutex<()>> {
+        self.shared.repo_sync_lock(repo_id)
+    }
+    pub fn git(&self) -> Result<Git> {
+        let guard = self.shared.git.read().unwrap_or_else(|e| e.into_inner());
+        guard.0.clone().ok_or_else(|| {
+            guard
+                .1
                 .clone()
                 .unwrap_or_else(|| AppError::i18n("GIT_NOT_FOUND", "git.unavailable", "Git 不可用"))
         })
+    }
+    fn git_optional(&self) -> Option<Git> {
+        self.shared
+            .git
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone()
+    }
+    fn git_snapshot(&self) -> (Option<Git>, Option<AppError>) {
+        self.shared
+            .git
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn handle(&mut self, method: &str, p: Value) -> Result<Value> {
         if !p.is_object() {
@@ -107,12 +213,15 @@ impl Service {
                     ));
                 }
                 Ok(
-                    json!({"protocolMajor":1,"protocolMinor":0,"coreSessionId":self.session,"coreBuildId":env!("CARGO_PKG_VERSION"),"dbSchemaVersion":SCHEMA_VERSION,"platform":std::env::consts::OS,"supportedMethods":METHODS,"limits":{"maxFrameBytes":1048576,"maxResponseFrameBytes":33554432,"maxChunkBytes":196608,"maxPageSize":100}}),
+                    json!({"protocolMajor":1,"protocolMinor":0,"coreSessionId":self.session(),"coreBuildId":env!("CARGO_PKG_VERSION"),"dbSchemaVersion":SCHEMA_VERSION,"platform":std::env::consts::OS,"supportedMethods":METHODS,"limits":{"maxFrameBytes":1048576,"maxResponseFrameBytes":33554432,"maxChunkBytes":196608,"maxPageSize":100}}),
                 )
             }
-            "app.capabilities" => Ok(
-                json!({"git":self.git.as_ref().map(|g|json!({"path":display_path(&g.executable),"version":g.version})),"gitError":self.git_error,"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION")}),
-            ),
+            "app.capabilities" => {
+                let (git, git_error) = self.git_snapshot();
+                Ok(
+                    json!({"git":git.as_ref().map(|g|json!({"path":display_path(&g.executable),"version":g.version})),"gitError":git_error,"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION")}),
+                )
+            }
             "settings.get" => self.store.setting(string(&p, "key")?),
             "settings.set" => {
                 let key = string(&p, "key")?;
@@ -129,16 +238,11 @@ impl Service {
             "git.configure" => {
                 let custom = optional_string(&p, "path").filter(|s| !s.is_empty());
                 self.store.set_setting("gitPath", &json!(custom))?;
-                match Git::locate(custom) {
-                    Ok(g) => {
-                        self.git = Some(g);
-                        self.git_error = None;
-                    }
-                    Err(e) => {
-                        self.git = None;
-                        self.git_error = Some(e);
-                    }
-                }
+                let next = match Git::locate(custom) {
+                    Ok(g) => (Some(g), None),
+                    Err(e) => (None, Some(e)),
+                };
+                *self.shared.git.write().unwrap_or_else(|e| e.into_inner()) = next;
                 self.handle("app.capabilities", json!({}))
             }
             "workspace.open" => self.open_workspace(string(&p, "path")?),
@@ -166,13 +270,15 @@ impl Service {
                 value(self.read_working(&root, &path)?)
             }
             "git.status" => {
-                self.revision = self.revision.wrapping_add(1);
-                value(self.git()?.status(
-                    &self.store,
-                    string(&p, "repoId")?,
-                    &self.session,
-                    self.revision,
-                )?)
+                let repo = string(&p, "repoId")?;
+                let lock = self.repo_index_lock(repo);
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let rev = self
+                    .shared
+                    .revision
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
+                value(self.git()?.status(&self.store, repo, self.session(), rev)?)
             }
             "git.diff" => {
                 let group = string(&p, "group")?;
@@ -317,7 +423,7 @@ impl Service {
             .file_name()
             .unwrap_or(root.as_os_str())
             .to_string_lossy();
-        self.store.db.execute("INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(root_identity) DO UPDATE SET display_name=excluded.display_name,root_display_path=excluded.root_display_path,forgotten_at=NULL,availability='available',updated_at=excluded.updated_at",params![ws,name,display_path(&root),raw_path,identity,t])?;
+        let ws: String = self.store.db.query_row("INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(root_identity) DO UPDATE SET display_name=excluded.display_name,root_display_path=excluded.root_display_path,forgotten_at=NULL,availability='available',updated_at=excluded.updated_at RETURNING id",params![ws,name,display_path(&root),raw_path,identity,t],|r|r.get(0))?;
         let discovery = self.discover(&ws);
         Ok(json!({"workspaceId":ws,"discovery":discovery.as_ref().ok(),"error":discovery.err()}))
     }
@@ -356,8 +462,8 @@ impl Service {
             unsupported.push("submodule");
         }
         let t = now();
-        self.store.db.execute(
-            "INSERT INTO repositories VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(worktree_identity) DO UPDATE SET display_name=excluded.display_name,root_display_path=excluded.root_display_path,git_dir_bytes=excluded.git_dir_bytes,common_dir_identity=excluded.common_dir_identity,common_dir_bytes=excluded.common_dir_bytes,capabilities_json=excluded.capabilities_json,updated_at=excluded.updated_at",
+        let repo: String = self.store.db.query_row(
+            "INSERT INTO repositories VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(worktree_identity) DO UPDATE SET display_name=excluded.display_name,root_display_path=excluded.root_display_path,git_dir_bytes=excluded.git_dir_bytes,common_dir_identity=excluded.common_dir_identity,common_dir_bytes=excluded.common_dir_bytes,capabilities_json=excluded.capabilities_json,updated_at=excluded.updated_at RETURNING id",
             params![
                 repo,
                 paths.root.file_name().unwrap_or_default().to_string_lossy(),
@@ -371,6 +477,7 @@ impl Service {
                 json!({"unsupportedFeatures":unsupported}).to_string(),
                 t
             ],
+            |r| r.get(0),
         )?;
         let sort_order = i64::try_from(sort_order)
             .map_err(|e| AppError::new("INVALID_ARGUMENT", e.to_string()))?;
@@ -471,7 +578,7 @@ impl Service {
             }
         }
 
-        let Some(git) = &self.git else {
+        let Some(git) = self.git_optional() else {
             return Ok(());
         };
         let mut candidates = Vec::new();
@@ -503,7 +610,7 @@ impl Service {
             if known_roots.contains(&raw_bytes) {
                 continue;
             }
-            if let Ok(Some(_)) = self.register_repository(ws, git, &ws_dir, &canon, next_order) {
+            if let Ok(Some(_)) = self.register_repository(ws, &git, &ws_dir, &canon, next_order) {
                 known_roots.insert(raw_bytes);
                 next_order += 1;
             }
@@ -582,7 +689,7 @@ impl Service {
                 break;
             }
             if dir == root || dir.join(".git").exists() {
-                match self.register_repository(ws, git, &root, &dir, found.len()) {
+                match self.register_repository(ws, &git, &root, &dir, found.len()) {
                     Ok(Some(repo)) => {
                         if !found.contains(&repo) {
                             found.push(repo);
@@ -724,7 +831,7 @@ impl Service {
                 },
             )
             .collect();
-        if let Some(git) = &self.git {
+        if let Some(git) = self.git_optional() {
             let mut groups = std::collections::HashMap::<PathBuf, Vec<(usize, Vec<u8>)>>::new();
             for (index, (raw_rel, ..)) in pending.iter().enumerate() {
                 let path = root.join(os(raw_rel));
@@ -787,21 +894,28 @@ impl Service {
         let root = Git::paths(&self.store, &repo)?.root;
         let generation = number(p, "generation")?;
         let (query, tips, offset) = if let Some(cursor) = optional_string(p, "cursor") {
-            let (owner, tips, offset, query_generation) =
-                self.histories.remove(cursor).ok_or_else(|| {
-                    AppError::i18n(
-                        "STATE_CHANGED",
-                        "git.historyCursorExpired",
-                        "历史游标已失效，请刷新",
-                    )
-                })?;
-            if owner != repo || query_generation != generation {
+            let entry = {
+                let mut guard = self
+                    .shared
+                    .histories
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.entries.remove(cursor)
+            }
+            .ok_or_else(|| {
+                AppError::i18n(
+                    "STATE_CHANGED",
+                    "git.historyCursorExpired",
+                    "历史游标已失效，请刷新",
+                )
+            })?;
+            if entry.repo != repo || entry.generation != generation {
                 return Err(invalid_i18n(
                     "git.historyCursorMismatch",
                     "历史游标不属于此查询",
                 ));
             }
-            (id(), tips, offset)
+            (id(), entry.tips, entry.offset)
         } else {
             let tips = if p["scope"] == "all" {
                 let refs = self.git()?.text(
@@ -872,11 +986,35 @@ impl Service {
         }
         let next = if commits.len() > 100 {
             commits.truncate(100);
-            if self.histories.len() >= 128 {
-                self.histories.clear();
+            let mut guard = self
+                .shared
+                .histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while guard.entries.len() >= 128 {
+                if let Some(oldest_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.entries.remove(&oldest_key);
+                } else {
+                    break;
+                }
             }
-            self.histories
-                .insert(query.clone(), (repo, tips, offset + 100, generation));
+            guard.seq = guard.seq.wrapping_add(1);
+            let seq = guard.seq;
+            guard.entries.insert(
+                query.clone(),
+                HistoryCursor {
+                    repo,
+                    tips,
+                    offset: offset + 100,
+                    generation,
+                    seq,
+                },
+            );
             Some(query)
         } else {
             None

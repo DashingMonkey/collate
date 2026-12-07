@@ -3,7 +3,7 @@ use crate::{
     model::Content,
     util::*,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -19,9 +19,9 @@ pub struct Store {
 }
 
 /// 当前数据库结构版本，写入 `PRAGMA user_version`。
-/// 1.0.0 从未写入 user_version，老库读到 0；首个带版本号的 schema 即 v1，
-/// 因此 v1 也包含本批为内容回收补的索引。
-pub const SCHEMA_VERSION: i64 = 1;
+/// 1.0.0 从未写入 user_version，老库读到 0；
+/// v1 为内容回收补索引；v2 放宽 `blob_metadata_immutable` 允许 `put_blob` 刷新 `created_at`。
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// 操作日志与终态会话的保留天数；对齐 Git 默认的 `gc.reflogExpire`（90 天）。
 pub const GC_RETENTION_DAYS: u32 = 90;
@@ -61,7 +61,7 @@ impl Store {
         let db_path = root.join("state.sqlite3");
         let mut db = Connection::open(&db_path)?;
         restrict_file_mode(&db_path);
-        db.busy_timeout(Duration::from_secs(5))?;
+        db.busy_timeout(Duration::from_secs(10))?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
@@ -104,6 +104,24 @@ impl Store {
             root: root.to_path_buf(),
         })
     }
+    /// 打开共享同一状态库的并发工作连接（不重复建表、迁移或执行启动恢复）。
+    pub fn open_worker(root: &Path) -> Result<Self> {
+        let db_path = root.join("state.sqlite3");
+        let db = Connection::open(&db_path)?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        Ok(Self {
+            db,
+            root: root.to_path_buf(),
+        })
+    }
+    /// 在多连接 WAL 模式下以 `BEGIN IMMEDIATE` 开启写事务，避免读升级写时绕过 `busy_timeout` 直接报 `SQLITE_BUSY`。
+    pub fn begin_immediate(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.db,
+            TransactionBehavior::Immediate,
+        )?)
+    }
     pub fn get_json<T: DeserializeOwned>(&self, sql: &str, key: &str) -> Result<T> {
         let raw: String = self
             .db
@@ -144,22 +162,28 @@ impl Store {
         }
         let key = id();
         self.db.execute(
-            "INSERT INTO path_tokens VALUES (?1,?2,?3)",
+            "INSERT OR IGNORE INTO path_tokens VALUES (?1,?2,?3)",
             params![key, owner, bytes],
         )?;
-        Ok(key)
+        let resolved: String = self.db.query_row(
+            "SELECT id FROM path_tokens WHERE owner_id=?1 AND raw_path=?2",
+            params![owner, bytes],
+            |r| r.get(0),
+        )?;
+        Ok(resolved)
     }
     /// 在单个事务内批量查询或创建 path_tokens，避免 synchronous=FULL 下每条路径单独刷盘。
     pub fn tokens(&self, owner: &str, paths: &[&[u8]]) -> Result<Vec<String>> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = self.db.unchecked_transaction()?;
+        let tx = self.begin_immediate()?;
         let mut resolved = std::collections::HashMap::<&[u8], String>::with_capacity(paths.len());
         {
             let mut select_stmt =
                 tx.prepare_cached("SELECT id FROM path_tokens WHERE owner_id=?1 AND raw_path=?2")?;
-            let mut insert_stmt = tx.prepare_cached("INSERT INTO path_tokens VALUES (?1,?2,?3)")?;
+            let mut insert_stmt =
+                tx.prepare_cached("INSERT OR IGNORE INTO path_tokens VALUES (?1,?2,?3)")?;
             for &bytes in paths {
                 if resolved.contains_key(bytes) {
                     continue;
@@ -172,7 +196,7 @@ impl Store {
                     None => {
                         let k = id();
                         insert_stmt.execute(params![&k, owner, bytes])?;
-                        k
+                        select_stmt.query_row(params![owner, bytes], |r| r.get(0))?
                     }
                 };
                 resolved.insert(bytes, key);
@@ -225,8 +249,11 @@ impl Store {
         let binary = bytes.contains(&0) || std::str::from_utf8(bytes).is_err();
         let byte_len = i64::try_from(bytes.len())
             .map_err(|e| AppError::new("INVALID_ARGUMENT", e.to_string()))?;
+        // 复用已有对象时刷新 created_at（对齐 Git loose object freshening），确保重新进入 GC 保护宽限期。
         self.db.execute(
-            "INSERT OR IGNORE INTO blobs VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO blobs (digest, byte_length, storage_relpath, binary, encoding, created_at) \
+             VALUES (?1,?2,?3,?4,?5,?6) \
+             ON CONFLICT(digest) DO UPDATE SET created_at = excluded.created_at",
             params![
                 hash,
                 byte_len,
@@ -294,7 +321,7 @@ impl Store {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let grace = (now - chrono::Duration::seconds(i64::from(grace_seconds)))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let tx = self.db.unchecked_transaction()?;
+        let tx = self.begin_immediate()?;
         let operations = tx.execute(
             "DELETE FROM git_operations WHERE state IN ('completed','committed','rejected_before_commit','failed','commit_failed','committed_push_failed','commit_outcome_unknown','push_outcome_unknown','committed_unverified','cancelled') AND updated_at < ?1",
             [&cutoff],
@@ -400,6 +427,20 @@ fn migrate(db: &mut Connection, from: i64) -> Result<()> {
              CREATE INDEX IF NOT EXISTS context_evidence_digest ON context_evidence(digest);",
         )?;
     }
+    if from < 2 {
+        // v2：允许 put_blob 复用既有内容对象时刷新 created_at 以续期 GC 保护窗口，
+        // 同时继续禁止修改 digest/byte_length/storage_relpath/binary/encoding。
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS blob_metadata_immutable;
+             CREATE TRIGGER blob_metadata_immutable BEFORE UPDATE ON blobs
+             WHEN NEW.digest IS NOT OLD.digest
+               OR NEW.byte_length IS NOT OLD.byte_length
+               OR NEW.storage_relpath IS NOT OLD.storage_relpath
+               OR NEW.binary IS NOT OLD.binary
+               OR NEW.encoding IS NOT OLD.encoding
+             BEGIN SELECT RAISE(ABORT,'blob metadata is immutable'); END;",
+        )?;
+    }
     tx.commit()?;
     db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -485,5 +526,44 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.code, "STORAGE_VERSION_TOO_NEW");
+    }
+
+    #[test]
+    fn put_blob_freshens_created_at_to_protect_reused_blob_from_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let first = store.put_blob(b"reused content", None, "100644").unwrap();
+        let hash = first.blob_id.unwrap();
+        // 将已有 blob 回退到 2 小时前（模拟曾被回收但尚未 GC 的历史对象）。
+        let old_ts = "2000-01-01T00:00:00.000Z";
+        store
+            .db
+            .execute(
+                "UPDATE blobs SET created_at=?1 WHERE digest=?2",
+                params![old_ts, &hash],
+            )
+            .unwrap();
+        // 非法篡改非 created_at 元数据仍须被触发器拦截。
+        assert!(
+            store
+                .db
+                .execute("UPDATE blobs SET byte_length=999 WHERE digest=?1", [&hash],)
+                .is_err()
+        );
+        // 复用同一内容：created_at 应刷新至当前时间，紧接着执行 gc 不得误删。
+        let reused = store.put_blob(b"reused content", None, "100644").unwrap();
+        assert_eq!(reused.blob_id.as_deref(), Some(hash.as_str()));
+        let refreshed_ts: String = store
+            .db
+            .query_row(
+                "SELECT created_at FROM blobs WHERE digest=?1",
+                [&hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(refreshed_ts, old_ts);
+        let stats = store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS).unwrap();
+        assert_eq!(stats.blobs, 0);
+        assert_eq!(store.read_blob(&hash).unwrap(), b"reused content");
     }
 }

@@ -50,6 +50,50 @@ const MAX_CONSECUTIVE_INVALID_TOOL_ROUNDS: usize = 3;
 pub const MAX_LEAD_SOFT_ROUNDS: usize = 200;
 const MESSAGE_STREAM_THROTTLE_MS: u64 = 40;
 const MAX_RESUMABLE_CHECKPOINTS: usize = 24;
+const MAX_RESUMABLE_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
+
+/// 仅对确定性边界/权限错误缓存失败结果（防并发重试风暴）；
+/// 瞬态或基础设施错误（如锁超时、存储/I/O 抖动、取消）不得固化进 OnceCell，确保同批次兄弟模型与断点续跑可重试。
+fn is_cacheable_tool_error(code: &str) -> bool {
+    matches!(
+        code,
+        "FORBIDDEN_PATH"
+            | "EXCLUDED_CONTENT"
+            | "CONTENT_LIMIT"
+            | "UNSUPPORTED_CAPABILITY"
+            | "INVALID_ARGUMENT"
+            | "NOT_FOUND"
+            | "EMPTY_REPOSITORY"
+    )
+}
+
+fn push_unique_limitation(limitations: &Mutex<Vec<String>>, msg: String) {
+    let mut guard = limitations.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|existing| existing == &msg) {
+        guard.push(msg);
+    }
+}
+
+fn estimate_json_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(s) => s.len() + 24,
+        Value::Array(arr) => 24 + arr.iter().map(estimate_json_bytes).sum::<usize>(),
+        Value::Object(map) => {
+            24 + map
+                .iter()
+                .map(|(k, v)| k.len() + 24 + estimate_json_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn estimate_cached_result_bytes(res: &CachedToolResult) -> usize {
+    res.status.len()
+        + res.file_path.as_ref().map_or(0, String::len)
+        + res.error_code.as_ref().map_or(0, String::len)
+        + estimate_json_bytes(&res.content)
+}
 
 fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
@@ -323,6 +367,44 @@ struct ReviewCheckpoint {
     orchestration_state: Option<ReviewOrchestrationState>,
     pending_batch: Option<PendingTurnBatch>,
     flags: ReviewLoopFlags,
+}
+
+impl ReviewCheckpoint {
+    fn estimated_bytes(&self) -> usize {
+        let mut total = self.first_turn_json.len() + self.requirement.len();
+        for msg in &self.messages {
+            total += msg.content.as_ref().map_or(0, String::len);
+            total += msg.reasoning_content.as_ref().map_or(0, String::len);
+            if let Some(calls) = &msg.tool_calls {
+                for tc in calls {
+                    total += tc.id.len() + tc.function.name.len() + tc.function.arguments.len();
+                }
+            }
+            if let Some(extra) = &msg.extra_content {
+                total += estimate_json_bytes(extra);
+            }
+        }
+        for snap in &self.snapshots {
+            total += 256 + snap.files.len() * 256;
+            for f in &snap.files {
+                total += f.before.text.as_ref().map_or(0, String::len);
+                total += f.after.text.as_ref().map_or(0, String::len);
+            }
+        }
+        if let Ok(guard) = self.diff_cache.lock() {
+            for cell in guard.values() {
+                if let Some(res) = cell.get() {
+                    total += estimate_cached_result_bytes(res);
+                }
+            }
+        }
+        for cell in self.context_cache.values() {
+            if let Some(res) = cell.get() {
+                total += estimate_cached_result_bytes(res);
+            }
+        }
+        total
+    }
 }
 
 struct ReviewLoopInput {
@@ -821,8 +903,8 @@ impl ReviewRuntime {
                         .or_insert_with(|| Arc::new(OnceCell::new())),
                 )
             };
-            let resolved = cell
-                .get_or_init(|| async {
+            let resolved = match cell
+                .get_or_try_init(|| async {
                     match self
                         .core
                         .call(
@@ -849,7 +931,7 @@ impl ReviewRuntime {
                                 &before,
                                 &after,
                             );
-                            CachedToolResult {
+                            Ok(CachedToolResult {
                                 status: "completed".to_string(),
                                 file_path: Some(file.display_path.clone()),
                                 error_code: None,
@@ -862,34 +944,45 @@ impl ReviewRuntime {
                                     "truncated": before.truncated || after.truncated,
                                     "patch": patch,
                                 }),
+                            })
+                        }
+                        Err(e) => {
+                            let failed = CachedToolResult {
+                                status: "failed".to_string(),
+                                file_path: None,
+                                error_code: Some(e.code.clone()),
+                                content: json!({ "error": { "code": e.code, "message": e.message } }),
+                            };
+                            if is_cacheable_tool_error(&e.code) {
+                                Ok(failed)
+                            } else {
+                                Err(failed)
                             }
                         }
-                        Err(e) => CachedToolResult {
-                            status: "failed".to_string(),
-                            file_path: None,
-                            error_code: Some(e.code.clone()),
-                            content: json!({ "error": { "code": e.code, "message": e.message } }),
-                        },
                     }
                 })
-                .await;
+                .await
+            {
+                Ok(v) => v.clone(),
+                Err(v) => v,
+            };
 
-            // 同批次多模型共享只读 diff_cache，但每个模型独立记录自己的已读 diff 与失败限制。
+            // 同批次多模型共享只读 diff_cache，但每个模型独立记录自己的已读 diff 与去重后的失败限制。
             if resolved.status == "completed" {
                 self.fetched_diffs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(diff_key.clone());
             } else if let Some(ref code) = resolved.error_code {
-                self.limitations
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .push(ai_t(
+                push_unique_limitation(
+                    &self.limitations,
+                    ai_t(
                         "desktop",
                         "reportAudit.limitationDiffReadFailed",
                         &[("path", &file.display_path), ("code", code)],
                         self.ai_locale,
-                    ));
+                    ),
+                );
             }
 
             return ToolExecutionOutcome {
@@ -1068,69 +1161,83 @@ impl ReviewRuntime {
         };
         let core_method = ctx_call.core_method();
         let repo_id_owned = ctx_call.repo_id().to_string();
-        let resolved = cell
-            .get_or_init(|| async {
+        let resolved = match cell
+            .get_or_try_init(|| async {
                 let mut req = core_payload.clone();
                 if let Some(obj) = req.as_object_mut() {
                     obj.insert("reviewId".to_string(), json!(self.review_id));
                 }
                 match self.core.call(core_method, req).await {
                     Ok(result) => {
-                        let mut file_path = None;
-                        if core_method == "context.read"
-                            && let Some(fp) = result.get("path").and_then(Value::as_str)
+                        let file_path = if core_method == "context.read"
                             && result.get("kind").and_then(Value::as_str) != Some("absent")
                         {
-                            file_path = Some(fp.to_string());
-                            let repo_name = self
-                                .repo_names
-                                .get(&repo_id_owned)
-                                .cloned()
-                                .unwrap_or_default();
-                            self.read_files
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(
-                                    format!("{repo_id_owned}:{fp}"),
-                                    ReadFileRecord {
-                                        repo_id: repo_id_owned.clone(),
-                                        repo_name,
-                                        path: fp.to_string(),
-                                    },
-                                );
-                        }
-                        CachedToolResult {
+                            result.get("path").and_then(Value::as_str).map(String::from)
+                        } else {
+                            None
+                        };
+                        Ok(CachedToolResult {
                             status: "completed".to_string(),
                             content: result,
                             file_path,
                             error_code: None,
-                        }
+                        })
                     }
                     Err(e) => {
-                        self.limitations
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner())
-                            .push(ai_t(
-                                "desktop",
-                                "reportAudit.limitationContextReadFailed",
-                                &[("code", &e.code)],
-                                self.ai_locale,
-                            ));
                         let msg = if e.code == "FORBIDDEN_PATH" {
                             ai_t("errors", "executor.pathOutOfTaskScope", &[], self.ai_locale)
                         } else {
                             e.message.clone()
                         };
-                        CachedToolResult {
+                        let cacheable = is_cacheable_tool_error(&e.code);
+                        let failed = CachedToolResult {
                             status: "failed".to_string(),
                             content: json!({ "error": { "code": e.code, "message": msg } }),
                             file_path: None,
                             error_code: Some(e.code),
-                        }
+                        };
+                        if cacheable { Ok(failed) } else { Err(failed) }
                     }
                 }
             })
-            .await;
+            .await
+        {
+            Ok(v) => v.clone(),
+            Err(v) => v,
+        };
+
+        // 统一在 OnceCell 外部记录已读文件与去重限制，确保缓存命中与断点续跑行为完全一致。
+        if resolved.status == "completed"
+            && core_method == "context.read"
+            && let Some(ref fp) = resolved.file_path
+        {
+            let repo_name = self
+                .repo_names
+                .get(&repo_id_owned)
+                .cloned()
+                .unwrap_or_default();
+            self.read_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    format!("{repo_id_owned}:{fp}"),
+                    ReadFileRecord {
+                        repo_id: repo_id_owned.clone(),
+                        repo_name,
+                        path: fp.clone(),
+                    },
+                );
+        } else if let Some(ref code) = resolved.error_code {
+            push_unique_limitation(
+                &self.limitations,
+                ai_t(
+                    "desktop",
+                    "reportAudit.limitationContextReadFailed",
+                    &[("code", code)],
+                    self.ai_locale,
+                ),
+            );
+        }
 
         let source_tag = if is_codebase {
             if resolved_source == "working" {
@@ -1247,7 +1354,13 @@ impl Executor {
         cp.saved_at = Instant::now();
         let mut guard = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(keep_id.clone(), cp);
-        while guard.len() > MAX_RESUMABLE_CHECKPOINTS {
+        loop {
+            let total_bytes: usize = guard.values().map(ReviewCheckpoint::estimated_bytes).sum();
+            let over_count = guard.len() > MAX_RESUMABLE_CHECKPOINTS;
+            let over_bytes = total_bytes > MAX_RESUMABLE_CHECKPOINT_BYTES && guard.len() > 1;
+            if !over_count && !over_bytes {
+                break;
+            }
             let oldest = guard
                 .iter()
                 .filter(|(k, _)| k.as_str() != keep_id.as_str())
@@ -6442,5 +6555,108 @@ mod tests {
             "the genuinely oldest existing checkpoint should be evicted"
         );
         assert!(guard["restored-task"].saved_at >= base);
+    }
+
+    #[test]
+    fn save_checkpoint_evicts_oldest_when_total_bytes_exceed_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let executor = Executor::new(
+            core,
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        let make_heavy_cp = |id: &str, saved_at: Instant, payload_bytes: usize| ReviewCheckpoint {
+            saved_at,
+            task_id: id.to_string(),
+            workspace_id: "ws-1".to_string(),
+            batch_id: None,
+            profile_id: "prof-1".to_string(),
+            model: "test-model".to_string(),
+            repositories: Vec::new(),
+            snapshots: Vec::new(),
+            review_mode: ReviewMode::Staged,
+            ai_locale: Locale::ZhCn,
+            custom_skill: None,
+            requirement: String::new(),
+            first_turn_json: "x".repeat(payload_bytes),
+            coverage: Coverage {
+                complete: true,
+                provided: Vec::new(),
+                omitted: Vec::new(),
+                limitations: Vec::new(),
+            },
+            review_target: Value::Null,
+            repo_names: HashMap::new(),
+            repo_sources: HashMap::new(),
+            total_scope_files: 0,
+            total_excluded_files: 0,
+            active_tools: Vec::new(),
+            effective_max_tool_calls: None,
+            tools_enabled: true,
+            diff_cache: Arc::new(Mutex::new(HashMap::new())),
+            context_cache: HashMap::new(),
+            messages: Vec::new(),
+            seen_tool_calls: HashSet::new(),
+            fetched_diffs: HashSet::new(),
+            read_files: HashMap::new(),
+            limitations: Vec::new(),
+            usage_total: Map::new(),
+            total_calls: 0,
+            elapsed_ms: 10,
+            orchestration: None,
+            orchestration_state: None,
+            pending_batch: None,
+            flags: ReviewLoopFlags::default(),
+        };
+
+        let base = Instant::now();
+        {
+            let mut guard = executor.checkpoints.lock().unwrap();
+            // 放入两个各占 30 MiB 的断点（总计 60 MiB，低于 64 MiB 上限）。
+            guard.insert(
+                "old-1".to_string(),
+                make_heavy_cp(
+                    "old-1",
+                    base.checked_sub(Duration::from_secs(20)).unwrap_or(base),
+                    30 * 1024 * 1024,
+                ),
+            );
+            guard.insert(
+                "old-2".to_string(),
+                make_heavy_cp(
+                    "old-2",
+                    base.checked_sub(Duration::from_secs(10)).unwrap_or(base),
+                    30 * 1024 * 1024,
+                ),
+            );
+        }
+
+        // 再保存一个 30 MiB 的新断点，总计 90 MiB > 64 MiB，最旧的 old-1 必须被淘汰。
+        executor.save_checkpoint(make_heavy_cp("fresh", base, 30 * 1024 * 1024));
+        let guard = executor.checkpoints.lock().unwrap();
+        assert!(!guard.contains_key("old-1"));
+        assert!(guard.contains_key("old-2"));
+        assert!(guard.contains_key("fresh"));
+    }
+
+    #[test]
+    fn classifies_transient_vs_cacheable_tool_errors() {
+        assert!(is_cacheable_tool_error("FORBIDDEN_PATH"));
+        assert!(is_cacheable_tool_error("EXCLUDED_CONTENT"));
+        assert!(is_cacheable_tool_error("CONTENT_LIMIT"));
+        assert!(!is_cacheable_tool_error("INTERNAL_ERROR"));
+        assert!(!is_cacheable_tool_error("LOCK_BUSY"));
+        assert!(!is_cacheable_tool_error("GIT_TIMEOUT"));
+        assert!(!is_cacheable_tool_error("STORAGE_ERROR"));
     }
 }

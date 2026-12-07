@@ -609,7 +609,7 @@ impl SubagentCoordinator {
     pub async fn spawn_batch(
         &self,
         tool_calls: &[ToolCall],
-    ) -> Result<Vec<ToolExecutionOutcome>, BatchAbort> {
+    ) -> Result<Vec<ToolExecutionOutcome>, Box<BatchAbort>> {
         let max_conc = self.opts.max_concurrent_subagents.min(MAX_TOTAL_SUBAGENTS);
         let mut slots = Vec::with_capacity(tool_calls.len());
         {
@@ -725,14 +725,14 @@ impl SubagentCoordinator {
     pub async fn resume_batch(
         &self,
         pending: PendingSubagentBatch,
-    ) -> Result<Vec<ToolExecutionOutcome>, BatchAbort> {
+    ) -> Result<Vec<ToolExecutionOutcome>, Box<BatchAbort>> {
         self.run_prepared_batch(pending.slots).await
     }
 
     async fn run_prepared_batch(
         &self,
         mut slots: Vec<BatchSlotState>,
-    ) -> Result<Vec<ToolExecutionOutcome>, BatchAbort> {
+    ) -> Result<Vec<ToolExecutionOutcome>, Box<BatchAbort>> {
         let sub_budget = compute_subagent_tool_budget(self.opts.effective_lead_budget);
         let max_conc = self.opts.max_concurrent_subagents.min(MAX_TOTAL_SUBAGENTS);
 
@@ -1068,10 +1068,10 @@ impl SubagentCoordinator {
             } else {
                 abort_error.unwrap_or_else(|| collate_error("CANCELLED", "core.cancelled", &[]))
             };
-            return Err(BatchAbort {
+            return Err(Box::new(BatchAbort {
                 error: final_err,
                 pending: PendingSubagentBatch { slots },
-            });
+            }));
         }
 
         {

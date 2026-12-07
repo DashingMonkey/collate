@@ -802,16 +802,33 @@ export function RepositoryHistory({
     };
   }, [hover]);
 
+  const MAX_DETAIL_CACHE_ENTRIES = 200;
+
+  function setDetailCache(oid: string, entry: DetailEntry) {
+    const cache = detailCache.current;
+    if (cache.has(oid)) cache.delete(oid);
+    cache.set(oid, entry);
+    while (cache.size > MAX_DETAIL_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+
   function ensureDetail(oid: string) {
-    if (detailCache.current.has(oid)) return;
-    detailCache.current.set(oid, { loading: true });
+    const existing = detailCache.current.get(oid);
+    if (existing) {
+      setDetailCache(oid, existing);
+      return;
+    }
+    setDetailCache(oid, { loading: true });
     void call(window.collate.git.commitDetail({ repoId, commitOid: oid }))
       .then((data) => {
-        detailCache.current.set(oid, { loading: false, data });
+        setDetailCache(oid, { loading: false, data });
         if (hoverOidRef.current === oid) bumpDetail();
       })
       .catch((e) => {
-        detailCache.current.set(oid, {
+        setDetailCache(oid, {
           loading: false,
           error: formatAppError(e, i18n.t),
         });
