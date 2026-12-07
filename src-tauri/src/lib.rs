@@ -27,10 +27,11 @@ use crate::{
 };
 use collate_core::error::AppError;
 use serde_json::{Value, json};
+#[cfg(not(windows))]
+use std::process::Command;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -487,7 +488,7 @@ fn open_external_url(raw: &str) -> Result<(), AppError> {
     let href = parsed.as_str();
     #[cfg(windows)]
     {
-        return win_shell::open_url(href);
+        win_shell::open_url(href)
     }
     #[cfg(not(windows))]
     {
