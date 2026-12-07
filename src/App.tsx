@@ -1,4 +1,13 @@
-import { Activity, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -78,6 +87,8 @@ import { previewIdentity } from './components/Preview';
 import { DiffDrawer } from './components/DiffDrawer';
 import {
   ACTIVE_REVIEW_STATES,
+  COMPOSER_DEFAULT_HEIGHT,
+  COMPOSER_MIN_HEIGHT,
   MAX_MULTI_REVIEW_MODELS,
   POLL_BASE_MS,
   POLL_REVIEW_MS,
@@ -87,6 +98,7 @@ import {
   batchReusableSnapshotIds,
   buildChangeGroups,
   buildPushFailContext,
+  clampComposerHeight,
   clearCommittedDrafts,
   consumeSettledSessionTasks,
   countSelectedDirectoryFiles,
@@ -116,6 +128,7 @@ import {
   resolveBatchToolbarTabs,
   resolveBatchVisibleTasks,
   resolveCompletionSwitch,
+  resolveComposerMaxHeight,
   resolveShiftAnchor,
   sanitizeSelectedModels,
   settleSessionBatchTask,
@@ -123,6 +136,7 @@ import {
   showTitlebarBrand,
   showToolbarReviewButton,
   splitDisplayPath,
+  stepComposerHeight,
   syncBatchTrackerTasks,
   syncDocumentAppearance,
   toggleDirectoryPrefix,
@@ -1471,6 +1485,10 @@ function CommitComposer({
   submit,
   editRule,
   platform,
+  panelRef,
+  panelScrollRef,
+  composerHeight,
+  onComposerHeightChange,
 }: {
   repositories: Repository[];
   activeRepoId: string;
@@ -1478,6 +1496,10 @@ function CommitComposer({
   submit: (repos: Repository[], push: boolean) => Promise<void>;
   editRule: (repo: Repository) => void;
   platform: string;
+  panelRef: RefObject<HTMLDivElement | null>;
+  panelScrollRef: RefObject<HTMLDivElement | null>;
+  composerHeight: number;
+  onComposerHeightChange: (height: number) => void;
 }) {
   const { t } = useTranslation('workbench');
   const statuses = useApp((s) => s.statuses);
@@ -1492,10 +1514,76 @@ function CommitComposer({
   const generating = Boolean(activeDraft?.generating);
   const cancelling = Boolean(activeDraft?.cancelling);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const sashRef = useRef<HTMLDivElement | null>(null);
   const composerTabsRef = useRef<HTMLDivElement>(null);
   const composerIndRef = useRef<HTMLSpanElement>(null);
   const prevComposerTabRef = useRef<HTMLButtonElement | null>(null);
+  const preferredHeightRef = useRef(composerHeight);
+  preferredHeightRef.current = composerHeight;
+  const draggingRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const readyRepos = repositories.filter((repo) => {
+    const st = statuses[repo.id];
+    const d = drafts[repo.id];
+    return Boolean(
+      st &&
+      !st.indexConflict &&
+      st.entries.some(isStaged) &&
+      d?.text.trim() &&
+      !d.generating &&
+      !busyMap[repo.id] &&
+      !closing,
+    );
+  });
+  const hasBatchBar = readyRepos.length >= 2;
+
+  const syncEffectiveHeight = useCallback(
+    (desired: number) => {
+      const textareaEl = textareaRef.current;
+      if (!textareaEl) return;
+      const panelEl = panelRef.current;
+      const scrollEl = panelScrollRef.current;
+      if (!panelEl || !scrollEl || panelEl.getBoundingClientRect().height <= 0) {
+        const fallback = Math.max(COMPOSER_MIN_HEIGHT, Math.round(desired));
+        textareaEl.style.height = `${fallback}px`;
+        sashRef.current?.setAttribute('aria-valuemin', String(COMPOSER_MIN_HEIGHT));
+        sashRef.current?.setAttribute('aria-valuenow', String(fallback));
+        return;
+      }
+      const maxH = resolveComposerMaxHeight({
+        scrollHeight: scrollEl.getBoundingClientRect().height,
+        textareaHeight: textareaEl.getBoundingClientRect().height,
+      });
+      const { heightPx } = clampComposerHeight({ desiredPx: desired, maxPx: maxH });
+      textareaEl.style.height = `${heightPx}px`;
+      if (sashRef.current) {
+        sashRef.current.setAttribute('aria-valuemin', String(COMPOSER_MIN_HEIGHT));
+        sashRef.current.setAttribute('aria-valuemax', String(maxH));
+        sashRef.current.setAttribute('aria-valuenow', String(heightPx));
+      }
+    },
+    [panelRef, panelScrollRef],
+  );
+
+  useLayoutEffect(() => {
+    if (draggingRef.current) return;
+    syncEffectiveHeight(composerHeight);
+  }, [composerHeight, hasBatchBar, repoIdsKey, syncEffectiveHeight]);
+
+  useEffect(() => {
+    const panelEl = panelRef.current;
+    if (!panelEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (draggingRef.current) return;
+      syncEffectiveHeight(preferredHeightRef.current);
+    });
+    ro.observe(panelEl);
+    return () => ro.disconnect();
+  }, [panelRef, syncEffectiveHeight]);
+
+  useEffect(() => () => dragCleanupRef.current?.(), []);
 
   useLayoutEffect(() => {
     const bar = composerTabsRef.current;
@@ -1554,19 +1642,80 @@ function CommitComposer({
   const elapsedSeconds =
     generating && draft.genStartedAt ? Math.max(0, Math.floor((nowMs - draft.genStartedAt) / 1000)) : 0;
 
-  const readyRepos = repositories.filter((repo) => {
-    const st = statuses[repo.id];
-    const d = drafts[repo.id];
-    return Boolean(
-      st &&
-      !st.indexConflict &&
-      st.entries.some(isStaged) &&
-      d?.text.trim() &&
-      !d.generating &&
-      !busyMap[repo.id] &&
-      !closing,
-    );
-  });
+  function startComposerResize(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || draggingRef.current) return;
+    const textareaEl = textareaRef.current;
+    const scrollEl = panelScrollRef.current;
+    if (!textareaEl || !scrollEl) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const activePointerId = event.pointerId;
+    const startY = event.clientY;
+    const startHeight = textareaEl.getBoundingClientRect().height;
+    const maxH = resolveComposerMaxHeight({
+      scrollHeight: scrollEl.getBoundingClientRect().height,
+      textareaHeight: startHeight,
+    });
+    let current = Math.round(startHeight);
+    let moved = false;
+    let finished = false;
+    draggingRef.current = true;
+    const dragLock = beginResizeDrag('row');
+    handle.classList.add('dragging');
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== activePointerId) return;
+      moveEvent.preventDefault();
+      const raw = startHeight + (startY - moveEvent.clientY);
+      const clamped = clampComposerHeight({ desiredPx: raw, maxPx: maxH });
+      if (Math.abs(moveEvent.clientY - startY) >= 1) moved = true;
+      current = clamped.heightPx;
+      dragLock.setCursor(clamped.boundary === 'min' ? 'row-n' : clamped.boundary === 'max' ? 'row-s' : 'row');
+      textareaEl.style.height = `${current}px`;
+      handle.setAttribute('aria-valuemin', String(COMPOSER_MIN_HEIGHT));
+      handle.setAttribute('aria-valuemax', String(maxH));
+      handle.setAttribute('aria-valuenow', String(current));
+    };
+    const finish = (commit: boolean) => {
+      if (finished) return;
+      finished = true;
+      draggingRef.current = false;
+      dragCleanupRef.current = null;
+      dragLock.end();
+      handle.classList.remove('dragging');
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onPointerEnd);
+      document.removeEventListener('pointercancel', onPointerEnd);
+      handle.removeEventListener('lostpointercapture', onPointerEnd);
+      if (typeof handle.hasPointerCapture === 'function' && handle.hasPointerCapture(activePointerId)) {
+        try {
+          handle.releasePointerCapture(activePointerId);
+        } catch {
+          /* 忽略已失效指针的释放异常 */
+        }
+      }
+      if (commit) {
+        const changed = moved && current !== Math.round(startHeight);
+        if (changed) onComposerHeightChange(current);
+        syncEffectiveHeight(changed ? current : preferredHeightRef.current);
+      }
+    };
+    const onPointerEnd = (endEvent: PointerEvent) => {
+      if (endEvent.pointerId !== activePointerId) return;
+      finish(true);
+    };
+    dragCleanupRef.current = () => finish(false);
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onPointerEnd);
+    document.addEventListener('pointercancel', onPointerEnd);
+    handle.addEventListener('lostpointercapture', onPointerEnd);
+    if (typeof handle.setPointerCapture === 'function') {
+      try {
+        handle.setPointerCapture(activePointerId);
+      } catch {
+        finish(false);
+      }
+    }
+  }
 
   function cancelGenerate(repoId: string) {
     const current = useApp.getState().drafts[repoId];
@@ -1667,138 +1816,190 @@ function CommitComposer({
   }
 
   return (
-    <section className="composer message-card" aria-label={t('composer.ariaLabel')}>
+    <>
       <div
-        ref={composerTabsRef}
-        className="composer-repos has-indicator"
-        role="tablist"
-        aria-label={t('composer.selectRepoAria')}
-      >
-        <span ref={composerIndRef} className="repo-tab-indicator" aria-hidden="true" />
-        {repositories.map((repo) => {
-          const cnt = statuses[repo.id]?.entries.filter(isStaged).length ?? 0;
-          const hasText = Boolean(drafts[repo.id]?.text.trim());
-          const dotClass = cnt > 0 ? (hasText ? 'ready' : 'need') : '';
-          const isCurrent = repo.id === activeRepo.id;
-          return (
-            <button
-              key={repo.id}
-              role="tab"
-              aria-selected={isCurrent}
-              className={`repo-tab ${isCurrent ? 'active' : ''}`}
-              title={t('composer.repoTabTitle', { name: repo.displayName, count: cnt })}
-              onClick={() => onSelectRepo(repo.id)}
-            >
-              <span className={`rt-dot ${dotClass}`} />
-              <span>{repo.displayName}</span>
-              {cnt > 0 && <span className="rt-cnt">{cnt}</span>}
-            </button>
-          );
-        })}
-      </div>
-
-      <div className={`composer-box ${generating ? 'generating' : ''}`}>
-        <textarea
-          ref={textareaRef}
-          aria-label={t('composer.textareaAria', { name: activeRepo.displayName })}
-          rows={3}
-          value={draft.text}
-          readOnly={generating}
-          placeholder={t('composer.textareaPlaceholder', { name: activeRepo.displayName })}
-          onChange={(e) => {
-            if (!generating) useApp.getState().edit(activeRepo.id, e.target.value);
-          }}
-          spellCheck={false}
-          onKeyDown={(event) => {
-            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && canCommit) {
-              event.preventDefault();
-              void submit([activeRepo], false);
+        ref={sashRef}
+        className="composer-sash"
+        role="separator"
+        tabIndex={0}
+        aria-orientation="horizontal"
+        aria-label={t('composer.resizeHeightAria')}
+        aria-valuemin={COMPOSER_MIN_HEIGHT}
+        aria-valuenow={Math.max(COMPOSER_MIN_HEIGHT, Math.round(composerHeight))}
+        title={t('composer.resizeHeightTitle')}
+        onPointerDown={startComposerResize}
+        onDoubleClick={() => {
+          syncEffectiveHeight(COMPOSER_DEFAULT_HEIGHT);
+          if (preferredHeightRef.current !== COMPOSER_DEFAULT_HEIGHT) {
+            onComposerHeightChange(COMPOSER_DEFAULT_HEIGHT);
+          }
+        }}
+        onKeyDown={(event) => {
+          if (
+            event.key === 'ArrowUp' ||
+            event.key === 'ArrowDown' ||
+            event.key === 'Home' ||
+            event.key === 'End'
+          ) {
+            event.preventDefault();
+            const textareaEl = textareaRef.current;
+            const scrollEl = panelScrollRef.current;
+            const currentPx = Math.round(
+              textareaEl?.getBoundingClientRect().height ?? preferredHeightRef.current,
+            );
+            const maxH =
+              textareaEl && scrollEl
+                ? resolveComposerMaxHeight({
+                    scrollHeight: scrollEl.getBoundingClientRect().height,
+                    textareaHeight: currentPx,
+                  })
+                : Math.max(COMPOSER_MIN_HEIGHT, currentPx);
+            const next = stepComposerHeight({
+              currentPx,
+              maxPx: maxH,
+              key: event.key,
+              stepPx: event.shiftKey ? 40 : 16,
+            });
+            if (next !== currentPx) {
+              syncEffectiveHeight(next);
+              onComposerHeightChange(next);
             }
-          }}
-        />
-        <div className="message-tools">
-          {generating ? (
-            <button
-              className="tool-chip stop"
-              data-testid="stop-generate-btn"
-              disabled={cancelling}
-              title={t('composer.stopGenerateTitle')}
-              onClick={() => cancelGenerate(activeRepo.id)}
-            >
-              {cancelling ? <span className="mini-spinner" /> : <Square size={10} fill="currentColor" />}
-              {cancelling ? t('composer.stoppingGenerate') : t('composer.stopGenerate')}
-            </button>
-          ) : (
-            <button
-              className="tool-chip ai"
-              data-testid="generate-message-btn"
-              disabled={!staged || !profileId || repoBusy || closing}
-              onClick={() => void generate(activeRepo.id)}
-            >
-              <Sparkles size={12} />
-              {t('composer.generate')}
-            </button>
-          )}
-          <button
-            className="tool-chip"
-            data-testid="open-rules-btn"
-            disabled={generating}
-            onClick={() => editRule(activeRepo)}
-          >
-            <Settings2 size={12} />
-            {t('composer.rules')}
-          </button>
-          {!generating && draft.previousText !== undefined && (
-            <button
-              className="tool-chip restore"
-              data-testid="restore-draft-btn"
-              title={t('composer.restoreDraftTitle')}
-              onClick={() => {
-                useApp.getState().restorePreviousDraft(activeRepo.id);
-                useApp.getState().notify('info', i18n.t('workbench:composer.restoredDraftToast'));
-              }}
-            >
-              <RotateCcw size={11} />
-              {t('composer.restoreDraft')}
-            </button>
-          )}
-          {generating && !cancelling && (
-            <span className="composer-gen-status" aria-live="polite">
-              <span className="mini-spinner" />
-              {draft.genPhase === 'streaming'
-                ? t('composer.streamingProgress', { seconds: elapsedSeconds, chars: draft.text.length })
-                : t('composer.preparingProgress', { seconds: elapsedSeconds })}
-            </span>
-          )}
-          <span className="spacer" />
-          <span className="composer-kbd">{platform === 'darwin' ? '⌘↵' : 'Ctrl+↵'}</span>
-        </div>
-      </div>
-
-      <footer>
-        <button
-          className="btn primary"
-          disabled={!canCommit}
-          onClick={() => void submit([activeRepo], false)}
+          }
+        }}
+      />
+      <section className="composer message-card" aria-label={t('composer.ariaLabel')}>
+        <div
+          ref={composerTabsRef}
+          className="composer-repos has-indicator"
+          role="tablist"
+          aria-label={t('composer.selectRepoAria')}
         >
-          <GitCommitHorizontal size={14} />
-          {t('composer.commit')}
-        </button>
-        <button className="btn" disabled={!canCommit} onClick={() => void submit([activeRepo], true)}>
-          <Upload size={14} />
-          {t('composer.commitAndPush')}
-        </button>
-      </footer>
-
-      {readyRepos.length >= 2 && (
-        <div className="batch-commit-bar">
-          <span>{t('composer.readyReposCount', { count: readyRepos.length })}</span>
-          <button className="text-button" disabled={closing} onClick={() => void submit(readyRepos, false)}>
-            {t('composer.batchCommit', { count: readyRepos.length })}
-          </button>
+          <span ref={composerIndRef} className="repo-tab-indicator" aria-hidden="true" />
+          {repositories.map((repo) => {
+            const cnt = statuses[repo.id]?.entries.filter(isStaged).length ?? 0;
+            const hasText = Boolean(drafts[repo.id]?.text.trim());
+            const dotClass = cnt > 0 ? (hasText ? 'ready' : 'need') : '';
+            const isCurrent = repo.id === activeRepo.id;
+            return (
+              <button
+                key={repo.id}
+                role="tab"
+                aria-selected={isCurrent}
+                className={`repo-tab ${isCurrent ? 'active' : ''}`}
+                title={t('composer.repoTabTitle', { name: repo.displayName, count: cnt })}
+                onClick={() => onSelectRepo(repo.id)}
+              >
+                <span className={`rt-dot ${dotClass}`} />
+                <span>{repo.displayName}</span>
+                {cnt > 0 && <span className="rt-cnt">{cnt}</span>}
+              </button>
+            );
+          })}
         </div>
-      )}
-    </section>
+
+        <div className={`composer-box ${generating ? 'generating' : ''}`}>
+          <textarea
+            ref={textareaRef}
+            aria-label={t('composer.textareaAria', { name: activeRepo.displayName })}
+            rows={3}
+            value={draft.text}
+            readOnly={generating}
+            placeholder={t('composer.textareaPlaceholder', { name: activeRepo.displayName })}
+            onChange={(e) => {
+              if (!generating) useApp.getState().edit(activeRepo.id, e.target.value);
+            }}
+            spellCheck={false}
+            onKeyDown={(event) => {
+              if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && canCommit) {
+                event.preventDefault();
+                void submit([activeRepo], false);
+              }
+            }}
+          />
+          <div className="message-tools">
+            {generating ? (
+              <button
+                className="tool-chip stop"
+                data-testid="stop-generate-btn"
+                disabled={cancelling}
+                title={t('composer.stopGenerateTitle')}
+                onClick={() => cancelGenerate(activeRepo.id)}
+              >
+                {cancelling ? <span className="mini-spinner" /> : <Square size={10} fill="currentColor" />}
+                {cancelling ? t('composer.stoppingGenerate') : t('composer.stopGenerate')}
+              </button>
+            ) : (
+              <button
+                className="tool-chip ai"
+                data-testid="generate-message-btn"
+                disabled={!staged || !profileId || repoBusy || closing}
+                onClick={() => void generate(activeRepo.id)}
+              >
+                <Sparkles size={12} />
+                {t('composer.generate')}
+              </button>
+            )}
+            <button
+              className="tool-chip"
+              data-testid="open-rules-btn"
+              disabled={generating}
+              onClick={() => editRule(activeRepo)}
+            >
+              <Settings2 size={12} />
+              {t('composer.rules')}
+            </button>
+            {!generating && draft.previousText !== undefined && (
+              <button
+                className="tool-chip restore"
+                data-testid="restore-draft-btn"
+                title={t('composer.restoreDraftTitle')}
+                onClick={() => {
+                  useApp.getState().restorePreviousDraft(activeRepo.id);
+                  useApp.getState().notify('info', i18n.t('workbench:composer.restoredDraftToast'));
+                }}
+              >
+                <RotateCcw size={11} />
+                {t('composer.restoreDraft')}
+              </button>
+            )}
+            {generating && !cancelling && (
+              <span className="composer-gen-status" aria-live="polite">
+                <span className="mini-spinner" />
+                {draft.genPhase === 'streaming'
+                  ? t('composer.streamingProgress', { seconds: elapsedSeconds, chars: draft.text.length })
+                  : t('composer.preparingProgress', { seconds: elapsedSeconds })}
+              </span>
+            )}
+            <span className="spacer" />
+            <span className="composer-kbd">{platform === 'darwin' ? '⌘↵' : 'Ctrl+↵'}</span>
+          </div>
+        </div>
+
+        <footer>
+          <button
+            className="btn primary"
+            disabled={!canCommit}
+            onClick={() => void submit([activeRepo], false)}
+          >
+            <GitCommitHorizontal size={14} />
+            {t('composer.commit')}
+          </button>
+          <button className="btn" disabled={!canCommit} onClick={() => void submit([activeRepo], true)}>
+            <Upload size={14} />
+            {t('composer.commitAndPush')}
+          </button>
+        </footer>
+
+        {readyRepos.length >= 2 && (
+          <div className="batch-commit-bar">
+            <span>{t('composer.readyReposCount', { count: readyRepos.length })}</span>
+            <button className="text-button" disabled={closing} onClick={() => void submit(readyRepos, false)}>
+              {t('composer.batchCommit', { count: readyRepos.length })}
+            </button>
+          </div>
+        )}
+      </section>
+    </>
   );
 }
 
@@ -4821,6 +5022,10 @@ export default function App() {
                 submit={submit}
                 editRule={setRuleRepo}
                 platform={platform}
+                panelRef={panelInnerRef}
+                panelScrollRef={panelScrollRef}
+                composerHeight={ui.composerHeight}
+                onComposerHeightChange={(composerHeight) => useApp.getState().setUi({ composerHeight })}
               />
             )}
 

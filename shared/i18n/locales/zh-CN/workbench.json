@@ -133,6 +133,8 @@
   },
   "composer": {
     "ariaLabel": "提交消息编辑区",
+    "resizeHeightAria": "调整提交消息框高度",
+    "resizeHeightTitle": "上下拖动调整高度 · 双击恢复默认",
     "selectRepoAria": "选择提交仓库",
     "repoTabTitle": "{{name}} · {{count}} 个已暂存",
     "textareaAria": "{{name}} 提交消息",

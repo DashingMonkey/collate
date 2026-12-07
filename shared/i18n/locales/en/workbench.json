@@ -133,6 +133,8 @@
   },
   "composer": {
     "ariaLabel": "Commit message editor",
+    "resizeHeightAria": "Resize commit message editor height",
+    "resizeHeightTitle": "Drag to resize · Double-click to reset",
     "selectRepoAria": "Select repository to commit",
     "repoTabTitle": "{{name}} · {{count}} staged",
     "textareaAria": "Commit message for {{name}}",

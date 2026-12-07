@@ -12,6 +12,8 @@ import type {
 } from '../shared/types';
 import {
   ACCENT_THEMES,
+  COMPOSER_DEFAULT_HEIGHT,
+  COMPOSER_MIN_HEIGHT,
   HISTORY_AUTO_LOAD_LIMIT,
   MAX_MULTI_REVIEW_MODELS,
   POLL_BASE_MS,
@@ -25,6 +27,7 @@ import {
   buildChangeGroups,
   buildPushFailContext,
   clampCommitPopoverTop,
+  clampComposerHeight,
   clampDiffDrawerRatio,
   clearCommittedDrafts,
   consumeSettledSessionTasks,
@@ -73,6 +76,7 @@ import {
   resolveBatchToolbarTabs,
   resolveBatchVisibleTasks,
   resolveCompletionSwitch,
+  resolveComposerMaxHeight,
   resolveHistoryExpandedRepos,
   resolveShiftAnchor,
   resolveTheme,
@@ -85,6 +89,7 @@ import {
   showToolbarReviewButton,
   snapshotFileGlyph,
   splitDisplayPath,
+  stepComposerHeight,
   stepDiffDrawerRatio,
   toggleDirectoryPrefix,
   toggleSelectedModel,
@@ -2731,5 +2736,44 @@ describe('multi-model independent review selection and batch task helpers', () =
     // 切到另一批次或删除报告时自动裁剪不在 allowed 内的旧项
     expect(touchReportKeepAlive(kept, 'x1', new Set(['x1']), 3)).toEqual(['x1']);
     expect(touchReportKeepAlive(kept, null, null, 3)).toEqual([]);
+  });
+
+  it('resolves, clamps, and keyboard-steps bottom composer textarea height with scroll floor guard', () => {
+    // 共享可用高度 = 300 + 76 = 376，扣除文件区保底 140 => 上限 236
+    expect(resolveComposerMaxHeight({ scrollHeight: 300, textareaHeight: 76 })).toBe(236);
+    // 极矮窗口下保底不低于最小输入框高度 68
+    expect(resolveComposerMaxHeight({ scrollHeight: 80, textareaHeight: 76 })).toBe(COMPOSER_MIN_HEIGHT);
+    expect(resolveComposerMaxHeight({ scrollHeight: Number.NaN, textareaHeight: 76 })).toBe(
+      COMPOSER_MIN_HEIGHT,
+    );
+
+    // 边界判定：触底返回 min（切 n-resize），触顶返回 max（切 s-resize），中段返回 none（row-resize）
+    expect(clampComposerHeight({ desiredPx: 50, maxPx: 260 })).toEqual({
+      heightPx: COMPOSER_MIN_HEIGHT,
+      boundary: 'min',
+    });
+    expect(clampComposerHeight({ desiredPx: 290, maxPx: 260 })).toEqual({
+      heightPx: 260,
+      boundary: 'max',
+    });
+    expect(clampComposerHeight({ desiredPx: 140.4, maxPx: 260 })).toEqual({
+      heightPx: 140,
+      boundary: 'none',
+    });
+    // 上下限重合（极矮窗口无法再拖动）时不给出误导性的单向边界光标
+    expect(clampComposerHeight({ desiredPx: 100, maxPx: COMPOSER_MIN_HEIGHT })).toEqual({
+      heightPx: COMPOSER_MIN_HEIGHT,
+      boundary: 'none',
+    });
+
+    // 键盘微调：ArrowUp 增高（顶边上移）、ArrowDown 收缩（顶边下移）、Home/End 直达极值
+    expect(
+      stepComposerHeight({ currentPx: COMPOSER_DEFAULT_HEIGHT, maxPx: 240, key: 'ArrowUp', stepPx: 16 }),
+    ).toBe(92);
+    expect(
+      stepComposerHeight({ currentPx: COMPOSER_DEFAULT_HEIGHT, maxPx: 240, key: 'ArrowDown', stepPx: 16 }),
+    ).toBe(COMPOSER_MIN_HEIGHT);
+    expect(stepComposerHeight({ currentPx: 150, maxPx: 240, key: 'Home' })).toBe(COMPOSER_MIN_HEIGHT);
+    expect(stepComposerHeight({ currentPx: 150, maxPx: 240, key: 'End' })).toBe(240);
   });
 });

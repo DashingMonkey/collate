@@ -279,12 +279,16 @@ describe('motion helpers', () => {
 
       const lock2 = beginResizeDrag('row');
       expect(dataset.resizing).toBe('row');
+      lock2.setCursor('row-n');
+      expect(dataset.resizing).toBe('row-n');
+      lock2.setCursor('row-s');
+      expect(dataset.resizing).toBe('row-s');
 
       // 先释放 lock1（以及重复调用 end），因 lock2 仍在活动中不应提前清除标记
       lock1.end();
       lock1.end();
       lock1.setCursor('col-e');
-      expect(dataset.resizing).toBe('row');
+      expect(dataset.resizing).toBe('row-s');
 
       lock2.end();
       expect(dataset.resizing).toBeUndefined();

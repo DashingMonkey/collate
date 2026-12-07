@@ -28,6 +28,8 @@ import {
 import { i18n, setRendererLocale } from './i18n';
 import { createToast, dropToast, pushToast, type Toast, type ToastKind, type ToastOptions } from './toast';
 import {
+  COMPOSER_DEFAULT_HEIGHT,
+  COMPOSER_MIN_HEIGHT,
   resolveAccent,
   resolveTheme,
   sanitizeSelectedModels,
@@ -54,6 +56,7 @@ export interface WorkspaceUI {
   collapsed: boolean;
   leftWidth: number;
   rightWidth: number;
+  composerHeight: number;
   showIgnored: boolean;
   skillId: string;
 }
@@ -77,6 +80,7 @@ export const defaultWorkspaceUi: WorkspaceUI = {
   collapsed: false,
   leftWidth: 332,
   rightWidth: 340,
+  composerHeight: COMPOSER_DEFAULT_HEIGHT,
   showIgnored: false,
   skillId: '',
 };
@@ -103,6 +107,10 @@ export function resolveWorkspaceUi(
     collapsed: saved?.collapsed ?? defaultWorkspaceUi.collapsed,
     leftWidth: saved?.leftWidth ?? legacy ?? defaultWorkspaceUi.leftWidth,
     rightWidth: saved?.rightWidth ?? defaultWorkspaceUi.rightWidth,
+    composerHeight:
+      typeof saved?.composerHeight === 'number' && Number.isFinite(saved.composerHeight)
+        ? Math.max(COMPOSER_MIN_HEIGHT, Math.round(saved.composerHeight))
+        : defaultWorkspaceUi.composerHeight,
     showIgnored: saved?.showIgnored ?? defaultWorkspaceUi.showIgnored,
     skillId: legacyBuiltinMulti ? '' : (saved?.skillId ?? defaultWorkspaceUi.skillId),
   };

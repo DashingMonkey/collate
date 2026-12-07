@@ -703,9 +703,39 @@
 }
 
 /* ---------- 底部停靠提交编辑区（Docked Multi-Repo Composer） ---------- */
+.composer-sash {
+  height: 8px;
+  margin: -4px 0;
+  flex: none;
+  cursor: row-resize;
+  position: relative;
+  z-index: 12;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  outline: none;
+}
+.composer-sash:focus-visible {
+  outline: none;
+}
+.composer-sash::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 2px;
+  background: transparent;
+  transition: background-color 0.12s ease;
+}
+.composer-sash:hover::after,
+.composer-sash:focus-visible::after,
+.composer-sash.dragging::after {
+  background: var(--primary);
+}
 .composer {
   flex: none;
-  max-height: 52%;
+  overflow-x: hidden;
   overflow-y: auto;
   border-top: 1px solid var(--line-mid);
   background: var(--surface);
@@ -825,7 +855,7 @@
   display: block;
   width: 100%;
   min-height: 68px;
-  max-height: 150px;
+  resize: none;
   border: 0;
   background: transparent;
   padding: 8px 10px 4px;

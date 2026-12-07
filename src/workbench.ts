@@ -1903,6 +1903,75 @@ export function stepDiffDrawerRatio(params: {
   }).ratio;
 }
 
+export const COMPOSER_DEFAULT_HEIGHT = 76;
+export const COMPOSER_MIN_HEIGHT = 68;
+export const COMPOSER_MIN_SCROLL_HEIGHT = 140;
+
+/**
+ * 计算底部停靠提交消息输入框的最大可用高度：
+ * 用当前文件列表可视高度与输入框高度之和，扣掉文件区保底高度，避免挤压文件列表或产生嵌套滚动条。
+ */
+export function resolveComposerMaxHeight(params: {
+  scrollHeight: number;
+  textareaHeight: number;
+  minHeight?: number;
+  minScrollHeight?: number;
+}): number {
+  const {
+    scrollHeight,
+    textareaHeight,
+    minHeight = COMPOSER_MIN_HEIGHT,
+    minScrollHeight = COMPOSER_MIN_SCROLL_HEIGHT,
+  } = params;
+  if (!Number.isFinite(scrollHeight) || !Number.isFinite(textareaHeight)) {
+    return minHeight;
+  }
+  const sharedBudget = Math.max(0, scrollHeight) + Math.max(0, textareaHeight);
+  return Math.max(minHeight, Math.floor(sharedBudget - minScrollHeight));
+}
+
+/** 将提交消息输入框的期望高度夹紧在 `[minPx, maxPx]` 内，并返回触达边界状态用于单向光标反馈。 */
+export function clampComposerHeight(params: { desiredPx: number; maxPx: number; minPx?: number }): {
+  heightPx: number;
+  boundary: 'none' | 'min' | 'max';
+} {
+  const { desiredPx, maxPx, minPx = COMPOSER_MIN_HEIGHT } = params;
+  const safeMin = Math.max(1, Math.round(minPx));
+  const safeMax = Number.isFinite(maxPx) ? Math.max(safeMin, Math.floor(maxPx)) : safeMin;
+  if (safeMax <= safeMin) {
+    return { heightPx: safeMin, boundary: 'none' };
+  }
+  if (!Number.isFinite(desiredPx) || desiredPx <= safeMin) {
+    return { heightPx: safeMin, boundary: 'min' };
+  }
+  if (desiredPx >= safeMax) {
+    return { heightPx: safeMax, boundary: 'max' };
+  }
+  return { heightPx: Math.round(desiredPx), boundary: 'none' };
+}
+
+/** 键盘微调底部提交消息输入框高度：上箭头增高（顶边上移）、下箭头收缩（顶边下移），Home/End 直达极值。 */
+export function stepComposerHeight(params: {
+  currentPx: number;
+  maxPx: number;
+  key: 'ArrowUp' | 'ArrowDown' | 'Home' | 'End';
+  stepPx?: number;
+  minPx?: number;
+}): number {
+  const { currentPx, maxPx, key, stepPx = 16, minPx = COMPOSER_MIN_HEIGHT } = params;
+  const safeMin = Math.max(1, Math.round(minPx));
+  const safeMax = Number.isFinite(maxPx) ? Math.max(safeMin, Math.floor(maxPx)) : safeMin;
+  if (key === 'Home') return safeMin;
+  if (key === 'End') return safeMax;
+  const base = Number.isFinite(currentPx) ? currentPx : safeMin;
+  const delta = key === 'ArrowUp' ? stepPx : -stepPx;
+  return clampComposerHeight({
+    desiredPx: base + delta,
+    maxPx: safeMax,
+    minPx: safeMin,
+  }).heightPx;
+}
+
 /** 维护同批次报告的 LRU 保活 ID 列表：仅保留仍属于当前批次的已访问报告，上限外淘汰最久未看的项。 */
 export function touchReportKeepAlive(
   current: readonly string[],

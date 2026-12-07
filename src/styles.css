@@ -252,6 +252,14 @@ body {
 :root[data-resizing='row'] * {
   cursor: row-resize !important;
 }
+:root[data-resizing='row-n'],
+:root[data-resizing='row-n'] * {
+  cursor: n-resize !important;
+}
+:root[data-resizing='row-s'],
+:root[data-resizing='row-s'] * {
+  cursor: s-resize !important;
+}
 button,
 input,
 textarea,

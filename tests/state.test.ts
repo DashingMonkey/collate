@@ -41,7 +41,7 @@ Object.defineProperty(globalThis, 'window', {
   value: { collate: mockCollate },
 });
 
-const { useApp } = await import('../src/state');
+const { defaultWorkspaceUi, resolveWorkspaceUi, useApp } = await import('../src/state');
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -296,6 +296,15 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
     useApp.setState({ activeId: '', workspaceUi: {} });
     useApp.getState().setUi({ collapsed: true });
     expect(useApp.getState().workspaceUi).toEqual({});
+  });
+
+  it('resolveWorkspaceUi 安全读取并钳制 composerHeight 持久化高度', () => {
+    expect(resolveWorkspaceUi(undefined).composerHeight).toBe(defaultWorkspaceUi.composerHeight);
+    expect(resolveWorkspaceUi({ composerHeight: 184.6 }).composerHeight).toBe(185);
+    expect(resolveWorkspaceUi({ composerHeight: 20 }).composerHeight).toBe(68);
+    expect(resolveWorkspaceUi({ composerHeight: Number.NaN }).composerHeight).toBe(
+      defaultWorkspaceUi.composerHeight,
+    );
   });
 
   it('refresh 在多仓库工作空间下将单仓并发数限制在 4 以内', async () => {
