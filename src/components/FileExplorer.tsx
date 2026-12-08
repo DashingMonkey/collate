@@ -1,10 +1,12 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
@@ -247,6 +249,7 @@ export function FileExplorer({
   onHasExpandedChange,
 }: FileExplorerProps) {
   const { t } = useTranslation(['workbench', 'common']);
+  const treeId = useId();
   const [childrenByKey, setChildrenByKey] = useState<Record<string, FileNode[]>>({});
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set());
@@ -794,6 +797,16 @@ export function FileExplorer({
     [reviewRepos],
   );
 
+  const scrollRowIntoView = useCallback((pathKey: string) => {
+    const escapedKey =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(pathKey)
+        : pathKey.replace(/["\\]/g, '\\$&');
+    listRef.current
+      ?.querySelector<HTMLElement>(`[data-explorer-key="${escapedKey}"]`)
+      ?.scrollIntoView({ block: 'nearest' });
+  }, []);
+
   const handleTreeKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLDivElement>) => {
       if (e.key === 'Escape') {
@@ -821,13 +834,7 @@ export function FileExplorer({
         if (e.shiftKey && nextRow.reviewable) {
           applyRowMultiSelect(nextRow, { shift: true, toggle: false });
         }
-        const escapedKey =
-          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-            ? CSS.escape(nextRow.node.pathKey)
-            : nextRow.node.pathKey.replace(/["\\]/g, '\\$&');
-        listRef.current
-          ?.querySelector<HTMLElement>(`[data-explorer-key="${escapedKey}"]`)
-          ?.scrollIntoView({ block: 'nearest' });
+        scrollRowIntoView(nextRow.node.pathKey);
         return;
       }
       const curRow = curIdx >= 0 ? visibleRows[curIdx] : null;
@@ -837,7 +844,9 @@ export function FileExplorer({
         if (!expandedKeys.has(curRow.node.pathKey)) {
           toggleDirectory(curRow.node);
         } else if (visibleRows[curIdx + 1]?.parentKey === curRow.node.pathKey) {
-          setFocusedKey(visibleRows[curIdx + 1].node.pathKey);
+          const childKey = visibleRows[curIdx + 1].node.pathKey;
+          setFocusedKey(childKey);
+          scrollRowIntoView(childKey);
         }
         return;
       }
@@ -847,6 +856,7 @@ export function FileExplorer({
           toggleDirectory(curRow.node);
         } else if (curRow.parentKey) {
           setFocusedKey(curRow.parentKey);
+          scrollRowIntoView(curRow.parentKey);
         }
         return;
       }
@@ -876,10 +886,36 @@ export function FileExplorer({
       toggleDirectory,
       previewFile,
       applyRowMultiSelect,
+      scrollRowIntoView,
     ],
   );
 
   const rootNodes = childrenByKey[ROOT_KEY];
+  const rowsRendered = isSearchMode
+    ? !(isSearchStale || (searchLoading && searchItems.length === 0) || searchError) && visibleRows.length > 0
+    : !(rootLoading && !rootNodes) &&
+      !rootError &&
+      Boolean(rootNodes && rootNodes.length > 0) &&
+      visibleRows.length > 0;
+  const focusedRowIndex =
+    rowsRendered && focusedKey ? visibleRows.findIndex((r) => r.node.pathKey === focusedKey) : -1;
+  const activeDescendantId = focusedRowIndex >= 0 ? `${treeId}-row-${focusedRowIndex}` : undefined;
+
+  const handleTreeFocus = useCallback(
+    (e: ReactFocusEvent<HTMLDivElement>) => {
+      if (e.target !== e.currentTarget || !rowsRendered) return;
+      if (!e.currentTarget.matches(':focus-visible')) return;
+      const nextKey =
+        focusedKey && rowByKey.has(focusedKey)
+          ? focusedKey
+          : activePreviewKey && rowByKey.has(activePreviewKey)
+            ? activePreviewKey
+            : visibleRows[0].node.pathKey;
+      if (nextKey !== focusedKey) setFocusedKey(nextKey);
+      scrollRowIntoView(nextKey);
+    },
+    [rowsRendered, focusedKey, rowByKey, activePreviewKey, visibleRows, scrollRowIntoView],
+  );
   const hasAnySelection = selectedMap.size > 0;
   const showRootHead = !isSearchMode && rootScopeTargets.length > 0;
   const isWorkspaceRootHead = !singleRootRepo && rootScopeTargets.length > 0;
@@ -960,11 +996,15 @@ export function FileExplorer({
 
       <div
         ref={listRef}
-        className={`explorer-tree-scroll ${hasAnySelection ? 'is-selecting' : ''}`}
+        className={['explorer-tree-scroll', hasAnySelection ? 'is-selecting' : '', menu ? 'has-menu' : '']
+          .filter(Boolean)
+          .join(' ')}
         role={isSearchMode ? 'listbox' : 'tree'}
         aria-multiselectable="true"
         aria-label={t('workbench:explorer.treeAria')}
+        aria-activedescendant={activeDescendantId}
         tabIndex={0}
+        onFocus={handleTreeFocus}
         onKeyDown={handleTreeKeyDown}
       >
         {isSearchMode ? (
@@ -979,7 +1019,7 @@ export function FileExplorer({
             <div className="side-empty">{t('workbench:explorer.noSearchResults')}</div>
           ) : (
             <>
-              {visibleRows.map((row) => renderRow(row))}
+              {visibleRows.map((row, idx) => renderRow(row, idx))}
               {searchTruncated && (
                 <div className="explorer-truncated-note">
                   {t('workbench:explorer.searchTruncated', { count: visibleRows.length })}
@@ -1006,7 +1046,7 @@ export function FileExplorer({
         ) : rootNodes.length === 0 ? (
           <div className="side-empty">{t('workbench:explorer.emptyDir')}</div>
         ) : (
-          visibleRows.map((row) => renderRow(row))
+          visibleRows.map((row, idx) => renderRow(row, idx))
         )}
       </div>
 
@@ -1236,7 +1276,7 @@ export function FileExplorer({
     </div>
   );
 
-  function renderRow(row: ExplorerRow) {
+  function renderRow(row: ExplorerRow, index: number) {
     const { node, normPath, depth, repoRoot, repoBranch, reviewable, coverage, gitDeco } = row;
     const expanded = node.directory && !node.symlink && expandedKeys.has(node.pathKey);
     const loading = node.directory && loadingKeys.has(node.pathKey);
@@ -1262,6 +1302,7 @@ export function FileExplorer({
     return (
       <div key={node.pathKey} className="explorer-node-wrap">
         <div
+          id={`${treeId}-row-${index}`}
           className={[
             'explorer-row',
             isPreviewing ? 'selected' : '',

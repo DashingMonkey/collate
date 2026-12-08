@@ -284,6 +284,10 @@
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  outline: none;
+}
+.resizer:focus-visible {
+  outline: none;
 }
 .resizer::after {
   content: '';
@@ -1032,6 +1036,9 @@
   -webkit-user-select: none;
   outline: none;
 }
+.history-pane-sash:focus-visible {
+  outline: none;
+}
 .history-pane-sash::after {
   content: '';
   position: absolute;
@@ -1390,7 +1397,8 @@
   padding: 2px 6px 7px;
   user-select: none;
 }
-.report-history-list {
+.report-history-list,
+.report-history-list:focus-visible {
   outline: none;
 }
 .report-history-item.multi-selected {
@@ -3650,6 +3658,9 @@
 .diff-backdrop:hover:not(:disabled) {
   background: var(--backdrop);
 }
+.diff-backdrop:focus-visible {
+  outline: none;
+}
 .diff-float {
   position: absolute;
   top: 8px;
@@ -3853,6 +3864,10 @@
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  outline: none;
+}
+.diff-resizer:focus-visible {
+  outline: none;
 }
 .diff-resizer::after {
   content: '';
@@ -4566,6 +4581,13 @@
   padding: 4px 6px 10px;
   outline: none;
 }
+.explorer-tree-scroll:focus-visible {
+  outline: none;
+}
+.explorer-tree-scroll:focus-visible:not(:has(.explorer-row.focused)) {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -2px;
+}
 .explorer-node-wrap {
   position: relative;
 }
@@ -4583,8 +4605,13 @@
 .explorer-row:hover {
   background: var(--hover);
 }
-.explorer-row.focused:not(.selected):not(.multi-selected) {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+.explorer-tree-scroll:focus-within .explorer-row.focused,
+.explorer-tree-scroll.has-menu .explorer-row.focused {
+  outline: 1px solid color-mix(in srgb, var(--accent) 72%, transparent);
+  outline-offset: -1px;
+}
+.explorer-tree-scroll:focus-visible .explorer-row.focused {
+  outline-color: var(--accent);
 }
 .explorer-row.selected {
   background: var(--accentbg);
@@ -4662,7 +4689,8 @@
     border-color 0.12s ease;
 }
 .explorer-row:hover .explorer-check,
-.explorer-row.focused .explorer-check,
+.explorer-tree-scroll:focus-within .explorer-row.focused .explorer-check,
+.explorer-tree-scroll.has-menu .explorer-row.focused .explorer-check,
 .explorer-row.multi-selected .explorer-check,
 .explorer-tree-scroll.is-selecting .explorer-check,
 .explorer-check.state-selected,
@@ -4843,7 +4871,8 @@
   transition: opacity 0.1s ease;
 }
 .explorer-row:hover .explorer-row-acts,
-.explorer-row.focused .explorer-row-acts,
+.explorer-tree-scroll:focus-within .explorer-row.focused .explorer-row-acts,
+.explorer-tree-scroll.has-menu .explorer-row.focused .explorer-row-acts,
 .explorer-row.in-scope .explorer-row-acts,
 .explorer-row-acts:focus-within {
   opacity: 1;
