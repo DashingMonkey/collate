@@ -140,6 +140,7 @@ interface State {
   systemLocale: ResolvedLocale;
   resolvedLocale: ResolvedLocale;
   aiLanguage: AiLanguagePreference;
+  soundEnabled: boolean;
   workspaceUi: Record<string, WorkspaceUI>;
   drafts: Record<string, EditorDraft>;
   tasks: Record<string, Task[]>;
@@ -182,6 +183,7 @@ interface State {
         | 'accent'
         | 'locale'
         | 'aiLanguage'
+        | 'soundEnabled'
         | 'profileId'
         | 'selectedModel'
         | 'multiModelEnabled'
@@ -194,6 +196,7 @@ interface State {
   setAccent: (accent: AccentTheme) => void;
   setLocale: (locale: LocalePreference) => void;
   setAiLanguage: (aiLanguage: AiLanguagePreference) => void;
+  setSoundEnabled: (enabled: boolean) => void;
   selectProfile: (id: string, model?: string) => void;
   setMultiModelEnabled: (enabled: boolean) => void;
   toggleModelSelection: (profileId: string, model: string) => ToggleModelSelectionStatus;
@@ -353,6 +356,7 @@ export const useApp = create<State>((set, get) => ({
   systemLocale: initialSystemLocale,
   resolvedLocale: initialResolvedLocale,
   aiLanguage: 'ui',
+  soundEnabled: false,
   workspaceUi: {},
   drafts: {},
   tasks: {},
@@ -554,6 +558,11 @@ export const useApp = create<State>((set, get) => ({
     set({ aiLanguage });
     void persistShellPatch({ aiLanguage }).catch(get().setError);
   },
+  setSoundEnabled: (enabled) => {
+    const soundEnabled = Boolean(enabled);
+    set({ soundEnabled });
+    void persistShellPatch({ soundEnabled }).catch(get().setError);
+  },
   selectProfile: (profileId, model) => {
     const profile = get().profiles.find((p) => p.id === profileId);
     const models = profile ? profileModels(profile.config) : [];
@@ -721,6 +730,7 @@ export const useApp = create<State>((set, get) => ({
           | 'activeId'
           | 'theme'
           | 'accent'
+          | 'soundEnabled'
           | 'profileId'
           | 'selectedModel'
           | 'multiModelEnabled'
@@ -736,6 +746,7 @@ export const useApp = create<State>((set, get) => ({
         get().systemLocale,
       );
       const nextAiLanguage = parseAiLanguagePreference(saved.aiLanguage);
+      const nextSoundEnabled = Boolean(saved.soundEnabled);
       setRendererLocale(nextResolvedLocale);
       const nextProfileId = profiles.some((p) => p.id === saved.profileId)
         ? saved.profileId!
@@ -786,6 +797,7 @@ export const useApp = create<State>((set, get) => ({
         locale: nextLocale,
         resolvedLocale: nextResolvedLocale,
         aiLanguage: nextAiLanguage,
+        soundEnabled: nextSoundEnabled,
         profileId: nextProfileId,
         selectedModel: nextModel,
         multiModelEnabled: nextMultiEnabled,
@@ -1070,6 +1082,8 @@ export const useApp = create<State>((set, get) => ({
         state.systemLocale,
       );
       const nextAiLanguage = parseAiLanguagePreference(value.aiLanguage);
+      const nextSoundEnabled =
+        typeof value.soundEnabled === 'boolean' ? value.soundEnabled : state.soundEnabled;
       const savedProfileId = typeof value.profileId === 'string' ? value.profileId : state.profileId;
       const nextProfileId = state.profiles.some((p) => p.id === savedProfileId)
         ? savedProfileId
@@ -1105,6 +1119,7 @@ export const useApp = create<State>((set, get) => ({
         locale: nextLocale,
         resolvedLocale: nextResolvedLocale,
         aiLanguage: nextAiLanguage,
+        soundEnabled: nextSoundEnabled,
         profileId: nextProfileId,
         selectedModel: nextModel,
         multiModelEnabled: nextMultiEnabled,

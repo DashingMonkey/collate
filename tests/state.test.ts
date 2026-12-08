@@ -358,4 +358,19 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
     expect(peakInFlight).toBeLessThanOrEqual(4);
     expect(mockCollate.git.status).toHaveBeenCalledTimes(8);
   });
+
+  it('setSoundEnabled 持久化到 shell 设置并支持跨窗口 settings.changed 同步', async () => {
+    useApp.setState({ soundEnabled: false });
+    useApp.getState().setSoundEnabled(true);
+    expect(useApp.getState().soundEnabled).toBe(true);
+    await vi.waitFor(() =>
+      expect(mockCollate.settings.set).toHaveBeenCalledWith({
+        key: 'shell',
+        value: { soundEnabled: true },
+      }),
+    );
+
+    useApp.getState().applySettingsChanged('shell', { soundEnabled: false });
+    expect(useApp.getState().soundEnabled).toBe(false);
+  });
 });

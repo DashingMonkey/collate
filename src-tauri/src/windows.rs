@@ -16,6 +16,7 @@ const FRONTEND_SHELL_KEYS: &[&str] = &[
     "accent",
     "locale",
     "aiLanguage",
+    "soundEnabled",
     "profileId",
     "selectedModel",
     "multiModelEnabled",
@@ -700,6 +701,25 @@ mod tests {
         assert_eq!(merged["multiModelEnabled"], json!(true));
         assert_eq!(merged["selectedModels"].as_array().unwrap().len(), 2);
         assert_eq!(merged["selectedModels"][1]["model"], json!("gpt-5"));
+        assert_eq!(merged["lastClosedWorkspaceId"], json!("ws-keep"));
+        assert_eq!(merged["activeId"], json!("ws-keep"));
+    }
+
+    #[test]
+    fn shell_patch_persists_sound_enabled_without_overwriting_workspace_id() {
+        let existing = json!({
+            "theme": "light",
+            "lastClosedWorkspaceId": "ws-keep",
+            "activeId": "ws-keep"
+        });
+        let merged = merge_shell_setting(
+            Some(&existing),
+            &json!({
+                "soundEnabled": true,
+                "activeId": "should-not-overwrite"
+            }),
+        );
+        assert_eq!(merged["soundEnabled"], json!(true));
         assert_eq!(merged["lastClosedWorkspaceId"], json!("ws-keep"));
         assert_eq!(merged["activeId"], json!("ws-keep"));
     }

@@ -8,6 +8,7 @@ mod prompts;
 mod provider;
 mod rules;
 mod skills;
+mod sound;
 mod updates;
 mod windows;
 
@@ -20,6 +21,7 @@ use crate::{
         resolve_locale_preference, resolve_system_locale, set_desktop_locale,
     },
     skills::SkillStore,
+    sound::{SoundCue, SoundService, resolve_shell_sound_enabled},
     windows::{
         ClaimOutcome, PendingFlush, WindowRegistry, format_window_title, merge_shell_setting,
         merge_workspace_ui_setting, resolve_initial_workspace_id, with_last_closed_workspace,
@@ -60,6 +62,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "app.copy",
     "app.openExternal",
     "app.checkUpdates",
+    "app.previewSound",
     "window.minimize",
     "window.toggleMaximize",
     "window.close",
@@ -183,6 +186,7 @@ const READ_OR_CONTROL_METHODS: &[&str] = &[
     "app.copy",
     "app.openExternal",
     "app.checkUpdates",
+    "app.previewSound",
     "window.minimize",
     "window.toggleMaximize",
     "window.close",
@@ -421,6 +425,7 @@ pub struct AppState {
     pub credentials: Arc<ProfileCredentialService>,
     pub skills: Arc<SkillStore>,
     pub executor: Arc<Executor>,
+    pub sound: Arc<SoundService>,
     pub windows: Arc<WindowRegistry>,
     events: Arc<EventBus>,
     pub system_locale: Locale,
@@ -1702,6 +1707,13 @@ async fn dispatch_rpc(
             )
             .await
         }
+        "app.previewSound" => {
+            let raw = require_str(&params, "cue")?;
+            let cue = SoundCue::parse(raw)
+                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+            state.sound.preview(cue);
+            Ok(Value::Null)
+        }
         "window.minimize" => {
             let _ = window.minimize();
             Ok(Value::Null)
@@ -2008,6 +2020,9 @@ async fn dispatch_rpc(
                 for win in app.webview_windows().values() {
                     sync_native_window_appearance(win, dark);
                 }
+                state
+                    .sound
+                    .set_enabled(resolve_shell_sound_enabled(Some(&value_to_store)));
                 state.events.emit_settings_changed("shell", value_to_store);
             } else if matches!(key.as_str(), "exclusions" | "consistencyMode") {
                 state.events.emit_settings_changed(&key, value_to_store);
@@ -2426,19 +2441,26 @@ pub fn run() {
                 session_id: Uuid::new_v4().to_string(),
             });
 
+            let sound = Arc::new(SoundService::new_native(
+                handle.clone(),
+                resolve_shell_sound_enabled(saved_shell.as_ref()),
+            ));
             let events_review = Arc::clone(&events);
             let events_stream = Arc::clone(&events);
-            let executor = Arc::new(Executor::new(
-                core.clone(),
-                Arc::clone(&credentials),
-                Arc::clone(&skills),
-                Arc::new(move |task| {
-                    events_review.emit_review_updated(task);
-                }),
-                Arc::new(move |ev| {
-                    events_stream.emit_message_stream(ev);
-                }),
-            ));
+            let executor = Arc::new(
+                Executor::new(
+                    core.clone(),
+                    Arc::clone(&credentials),
+                    Arc::clone(&skills),
+                    Arc::new(move |task| {
+                        events_review.emit_review_updated(task);
+                    }),
+                    Arc::new(move |ev| {
+                        events_stream.emit_message_stream(ev);
+                    }),
+                )
+                .with_sound(Arc::clone(&sound)),
+            );
 
             let initial_dark = resolve_shell_dark(saved_shell.as_ref());
             let initial_accent = resolve_shell_accent(saved_shell.as_ref());
@@ -2447,6 +2469,7 @@ pub fn run() {
                 credentials,
                 skills,
                 executor,
+                sound,
                 windows,
                 events,
                 system_locale,

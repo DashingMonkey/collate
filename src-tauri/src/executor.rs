@@ -24,6 +24,7 @@ use crate::{
         extract_message_rule_prompt, is_builtin_default_review_template,
     },
     skills::SkillStore,
+    sound::SoundService,
 };
 use collate_core::{
     error::AppError,
@@ -1323,6 +1324,7 @@ pub struct Executor {
     message_tasks: Arc<Mutex<HashMap<String, CancellationToken>>>,
     early_cancelled_messages: Arc<Mutex<HashMap<String, Instant>>>,
     cancelling_all: Arc<AtomicBool>,
+    sound: Option<Arc<SoundService>>,
 }
 
 impl Executor {
@@ -1346,7 +1348,31 @@ impl Executor {
             message_tasks: Arc::new(Mutex::new(HashMap::new())),
             early_cancelled_messages: Arc::new(Mutex::new(HashMap::new())),
             cancelling_all: Arc::new(AtomicBool::new(false)),
+            sound: None,
         }
+    }
+
+    pub fn with_sound(mut self, sound: Arc<SoundService>) -> Self {
+        self.sound = Some(sound);
+        self
+    }
+
+    fn notify_review_finished(&self, running_bg: &RunningReview, outcome_ok: bool) {
+        let Some(sound) = self.sound.as_ref() else {
+            return;
+        };
+        let (task_id, batch_id, raw_state) = {
+            let t = running_bg.task.lock().unwrap_or_else(|e| e.into_inner());
+            (t.task_id.clone(), t.batch_id.clone(), t.state.clone())
+        };
+        let final_state = match raw_state.as_str() {
+            "completed" | "failed" | "cancelled" => raw_state.as_str(),
+            _ if outcome_ok => "completed",
+            _ if running_bg.cancel.is_cancelled() => "cancelled",
+            _ => "failed",
+        };
+        let suppress = self.cancelling_all.load(Ordering::SeqCst);
+        sound.on_task_finished(&task_id, batch_id.as_deref(), final_state, suppress);
     }
 
     fn save_checkpoint(&self, mut cp: ReviewCheckpoint) {
@@ -1773,6 +1799,7 @@ impl Executor {
     #[allow(clippy::too_many_arguments)]
     fn spawn_review_task(
         self: &Arc<Self>,
+        task_id: String,
         workspace_id: String,
         repositories: Vec<Value>,
         intent: String,
@@ -1784,7 +1811,6 @@ impl Executor {
         shared_diff_cache: SharedDiffCache,
         review_mode: ReviewMode,
     ) -> Value {
-        let task_id = Uuid::new_v4().to_string();
         let initial_progress = match review_mode {
             ReviewMode::Commit => desktop_t("executor.capturingCommit"),
             ReviewMode::Codebase => desktop_t("executor.scanningRepo"),
@@ -1844,9 +1870,14 @@ impl Executor {
                     Arc::clone(&running_bg),
                 )
                 .await;
-            if let Err(err) = outcome {
-                exec.finalize_failed_review(&running_bg, err).await;
-            }
+            let outcome_ok = match outcome {
+                Ok(()) => true,
+                Err(err) => {
+                    exec.finalize_failed_review(&running_bg, err).await;
+                    false
+                }
+            };
+            exec.notify_review_finished(&running_bg, outcome_ok);
             exec.running
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1945,6 +1976,9 @@ impl Executor {
             review_id: Arc::new(Mutex::new(Some(cp.task_id.clone()))),
         });
 
+        if let Some(sound) = self.sound.as_ref() {
+            sound.register_task(&cp.task_id, cp.batch_id.as_deref());
+        }
         self.running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1958,9 +1992,14 @@ impl Executor {
             let outcome = exec
                 .run_resumed_review(cp, resumed_version, Arc::clone(&running_bg))
                 .await;
-            if let Err(err) = outcome {
-                exec.finalize_failed_review(&running_bg, err).await;
-            }
+            let outcome_ok = match outcome {
+                Ok(()) => true,
+                Err(err) => {
+                    exec.finalize_failed_review(&running_bg, err).await;
+                    false
+                }
+            };
+            exec.notify_review_finished(&running_bg, outcome_ok);
             exec.running
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2053,7 +2092,12 @@ impl Executor {
             _ => PreparedSnapshots::CaptureFresh,
         };
         let diff_cache: SharedDiffCache = Arc::new(Mutex::new(HashMap::new()));
+        let task_id = Uuid::new_v4().to_string();
+        if let Some(sound) = self.sound.as_ref() {
+            sound.register_task(&task_id, batch_id.as_deref());
+        }
         let initial_json = self.spawn_review_task(
+            task_id,
             workspace_id,
             repositories,
             intent,
@@ -2170,13 +2214,21 @@ impl Executor {
             None
         };
 
+        let task_ids: Vec<String> = (0..targets.len())
+            .map(|_| Uuid::new_v4().to_string())
+            .collect();
+        if let (Some(sound), Some(bid)) = (self.sound.as_ref(), batch_id.as_deref()) {
+            sound.register_batch(bid, &task_ids);
+        }
+
         let mut created = Vec::with_capacity(targets.len());
-        for (pid, model) in targets {
+        for ((pid, model), task_id) in targets.into_iter().zip(task_ids) {
             let prepared = match &shared_rx {
                 Some(rx) => PreparedSnapshots::SharedWatch(rx.clone()),
                 None => PreparedSnapshots::CaptureFresh,
             };
             let task_json = self.spawn_review_task(
+                task_id,
                 workspace_id.clone(),
                 repositories.clone(),
                 intent.clone(),
@@ -6669,5 +6721,395 @@ mod tests {
         assert!(!is_cacheable_tool_error("LOCK_BUSY"));
         assert!(!is_cacheable_tool_error("GIT_TIMEOUT"));
         assert!(!is_cacheable_tool_error("STORAGE_ERROR"));
+    }
+
+    #[tokio::test]
+    async fn start_batch_and_retry_emit_expected_sound_cues() {
+        use crate::sound::{SoundCue, SoundService};
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let saved_prof = creds
+            .save(json!({
+                "name": "SoundBatch",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "model-a",
+                    "models": ["model-a", "model-b"],
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_prof["id"].as_str().unwrap().to_string();
+
+        let fail_b = Arc::new(AtomicBool::new(false));
+        let fail_b_srv = Arc::clone(&fail_b);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail_inner = Arc::clone(&fail_b_srv);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body_idx = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let req_json: Value = serde_json::from_str(&req[body_idx..]).unwrap();
+                    let model = req_json["model"].as_str().unwrap_or("unknown").to_string();
+                    let resp = if model == "model-b" && fail_inner.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"error\":{\"message\":\"boom500\"}}"
+                            .to_string()
+                    } else {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": format!("# Report from {model}\n\nLooks good.") },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 30 }
+                        })
+                        .to_string();
+                        sse_response(&[&payload])
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let played = Arc::new(Mutex::new(Vec::<SoundCue>::new()));
+        let played_c = Arc::clone(&played);
+        let sound = Arc::new(SoundService::new_with_player(
+            true,
+            Arc::new(move |cue| played_c.lock().unwrap().push(cue)),
+        ));
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Arc::new(
+            Executor::new(
+                core.clone(),
+                Arc::clone(&creds),
+                skills,
+                Arc::new(|_| {}),
+                Arc::new(|_| {}),
+            )
+            .with_sound(Arc::clone(&sound)),
+        );
+
+        // 1. 多模型全部成功：只播放 1 次完成音。
+        let _ = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "targets": [
+                    { "profileId": profile_id, "model": "model-a" },
+                    { "profileId": profile_id, "model": "model-b" }
+                ]
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !executor.has_active_tasks() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*played.lock().unwrap(), vec![SoundCue::Complete]);
+        played.lock().unwrap().clear();
+
+        // 等待超过防抖窗口，验证下一波次部分失败。
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        fail_b.store(true, Ordering::SeqCst);
+
+        // 2. 多模型 1 成功 + 1 失败：全部落定后仅播放 1 次失败音（策略 1.a）。
+        let partial = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "targets": [
+                    { "profileId": profile_id, "model": "model-a" },
+                    { "profileId": profile_id, "model": "model-b" }
+                ]
+            }))
+            .unwrap();
+        let batch_id = partial[0]["batchId"].as_str().unwrap().to_string();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !executor.has_active_tasks() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*played.lock().unwrap(), vec![SoundCue::Failed]);
+        played.lock().unwrap().clear();
+
+        // 3. 修复 model-b 后在同 batchId 重试单路：完成后播放 1 次完成音。
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        fail_b.store(false, Ordering::SeqCst);
+        let _ = executor
+            .start(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "profileId": profile_id,
+                "model": "model-b",
+                "batchId": batch_id
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !executor.has_active_tasks() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*played.lock().unwrap(), vec![SoundCue::Complete]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_and_cancel_all_keep_sound_silent() {
+        use crate::sound::{SoundCue, SoundService};
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let saved_prof = creds
+            .save(json!({
+                "name": "SoundCancel",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "model-hang",
+                    "models": ["model-fast", "model-hang"],
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 30,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_prof["id"].as_str().unwrap().to_string();
+
+        let hang_hits = Arc::new(AtomicUsize::new(0));
+        let hang_hit_notify = Arc::new(Notify::new());
+        let hang_hits_srv = Arc::clone(&hang_hits);
+        let hang_notify_srv = Arc::clone(&hang_hit_notify);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hang_hits_srv);
+                let notify = Arc::clone(&hang_notify_srv);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body_idx = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let req_json: Value = serde_json::from_str(&req[body_idx..]).unwrap();
+                    let model = req_json["model"].as_str().unwrap_or("unknown").to_string();
+                    if model == "model-fast" {
+                        let payload = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": "# Fast report\n\nDone." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 20 }
+                        })
+                        .to_string();
+                        let resp = sse_response(&[&payload]);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        notify.notify_waiters();
+                        // 挂起等待客户端取消连接，确保取消发生在真实执行中。
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        drop(sock);
+                    }
+                });
+            }
+        });
+
+        let played = Arc::new(Mutex::new(Vec::<SoundCue>::new()));
+        let played_c = Arc::clone(&played);
+        let sound = Arc::new(SoundService::new_with_player(
+            true,
+            Arc::new(move |cue| played_c.lock().unwrap().push(cue)),
+        ));
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let re_c = Arc::clone(&review_events);
+        let executor = Arc::new(
+            Executor::new(
+                core.clone(),
+                Arc::clone(&creds),
+                skills,
+                Arc::new(move |ev| {
+                    re_c.lock().unwrap().push(ev);
+                }),
+                Arc::new(|_| {}),
+            )
+            .with_sound(Arc::clone(&sound)),
+        );
+
+        let wait_hang_hits = |target: usize| {
+            let hits = Arc::clone(&hang_hits);
+            let notify = Arc::clone(&hang_hit_notify);
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while hits.load(Ordering::SeqCst) < target {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if hits.load(Ordering::SeqCst) >= target {
+                            break;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        // 1. 单模型手动取消：不触发失败音或完成音。
+        let single = executor
+            .start(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "profileId": profile_id,
+                "model": "model-hang"
+            }))
+            .unwrap();
+        let single_tid = single["taskId"].as_str().unwrap().to_string();
+        wait_hang_hits(1).await;
+        executor.cancel(&single_tid).await;
+        assert!(!executor.has_active_tasks());
+        assert!(played.lock().unwrap().is_empty());
+
+        // 2. 多模型批次中一路已完成后，手动取消最后剩余的一路：整批静默。
+        let batch = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "targets": [
+                    { "profileId": profile_id, "model": "model-fast" },
+                    { "profileId": profile_id, "model": "model-hang" }
+                ]
+            }))
+            .unwrap();
+        let fast_tid = batch[0]["taskId"].as_str().unwrap().to_string();
+        let hang_tid = batch[1]["taskId"].as_str().unwrap().to_string();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let fast_done = review_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["taskId"] == fast_tid && e["state"] == "completed");
+                if fast_done && hang_hits.load(Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        executor.cancel(&hang_tid).await;
+        assert!(!executor.has_active_tasks());
+        assert!(played.lock().unwrap().is_empty());
+
+        // 3. 退出应用触发 cancel_all：静默抑制不发声。
+        let _ = executor
+            .start(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "",
+                "profileId": profile_id,
+                "model": "model-hang"
+            }))
+            .unwrap();
+        wait_hang_hits(3).await;
+        executor.cancel_all().await;
+        assert!(!executor.has_active_tasks());
+        assert!(played.lock().unwrap().is_empty());
+
+        server.abort();
     }
 }

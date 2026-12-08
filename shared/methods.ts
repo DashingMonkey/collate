@@ -10,6 +10,7 @@ export const IPC_METHODS = [
   'app.copy',
   'app.openExternal',
   'app.checkUpdates',
+  'app.previewSound',
   'window.minimize',
   'window.toggleMaximize',
   'window.close',

@@ -23,6 +23,7 @@ import type { Snapshot } from './generated/Snapshot';
 export type Result<T> = { ok: true; result: T } | { ok: false; error: AppError };
 export type ColorTheme = 'light' | 'dark';
 export type AccentTheme = 'copper' | 'cyan' | 'cobalt';
+export type SoundCue = 'complete' | 'failed';
 export type Phase = 'staging' | 'review' | 'commit';
 export type ProfileAuthMode = 'stored' | 'env' | 'none';
 export type ProfileKeyStatus = 'ok' | 'none' | 'missing' | 'corrupt' | 'legacy';

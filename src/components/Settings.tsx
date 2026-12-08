@@ -23,6 +23,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Volume2,
   X,
   Zap,
 } from 'lucide-react';
@@ -290,6 +291,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
   const accent = useApp((s) => s.accent);
   const locale = useApp((s) => s.locale);
   const aiLanguage = useApp((s) => s.aiLanguage);
+  const soundEnabled = useApp((s) => s.soundEnabled);
 
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const tabBarRef = useRef<HTMLElement>(null);
@@ -1821,6 +1823,59 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                     </button>
                   );
                 })}
+              </div>
+            </section>
+            <section className="setting-card">
+              <h3>{t('settings:application.soundTitle')}</h3>
+              <div className="appearance-row">
+                <span className="appearance-label">{t('settings:application.soundToggleLabel')}</span>
+                <Segmented role="group" aria-label={t('settings:application.soundToggleAria')}>
+                  <button
+                    type="button"
+                    data-sound-option="off"
+                    className={!soundEnabled ? 'active' : ''}
+                    aria-pressed={!soundEnabled}
+                    onClick={() => useApp.getState().setSoundEnabled(false)}
+                  >
+                    {t('settings:application.soundOff')}
+                  </button>
+                  <button
+                    type="button"
+                    data-sound-option="on"
+                    className={soundEnabled ? 'active' : ''}
+                    aria-pressed={soundEnabled}
+                    onClick={() => useApp.getState().setSoundEnabled(true)}
+                  >
+                    {t('settings:application.soundOn')}
+                  </button>
+                </Segmented>
+              </div>
+              <p>{t('settings:application.soundHint')}</p>
+              <div className="form-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() =>
+                    void call(window.collate.app.previewSound({ cue: 'complete' })).catch(
+                      useApp.getState().setError,
+                    )
+                  }
+                >
+                  <Volume2 size={13} />
+                  {t('settings:application.previewCompleteSound')}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() =>
+                    void call(window.collate.app.previewSound({ cue: 'failed' })).catch(
+                      useApp.getState().setError,
+                    )
+                  }
+                >
+                  <Volume2 size={13} />
+                  {t('settings:application.previewFailedSound')}
+                </button>
               </div>
             </section>
             <section className="setting-card">

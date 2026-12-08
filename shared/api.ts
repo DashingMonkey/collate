@@ -28,6 +28,7 @@ import type {
   RuleContent,
   Skill,
   SnapshotFile,
+  SoundCue,
   StorageGcStats,
   Task,
   WindowBootMode,
@@ -51,6 +52,7 @@ export interface ParamsMap {
   'app.copy': { text: string };
   'app.openExternal': { url: string };
   'app.checkUpdates': EmptyParams;
+  'app.previewSound': { cue: SoundCue };
   'window.minimize': EmptyParams;
   'window.toggleMaximize': EmptyParams;
   'window.close': EmptyParams;
@@ -225,6 +227,7 @@ export interface Outputs {
     url?: string;
     notes?: string;
   };
+  'app.previewSound': null;
   'window.minimize': null;
   'window.toggleMaximize': boolean;
   'window.close': null;
