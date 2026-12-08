@@ -276,9 +276,9 @@ function OptionalNumberField({
   );
 }
 
-export type SettingsTab = 'skills' | 'providers' | 'application';
+export type SettingsTab = 'skills' | 'providers' | 'git' | 'application';
 
-const SETTINGS_TAB_ORDER: readonly SettingsTab[] = ['skills', 'providers', 'application'];
+const SETTINGS_TAB_ORDER: readonly SettingsTab[] = ['skills', 'providers', 'git', 'application'];
 
 export function Settings({ close, initialTab = 'skills' }: { close: () => void; initialTab?: SettingsTab }) {
   const { t } = useTranslation(['settings', 'common', 'errors']);
@@ -287,11 +287,18 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
   const selectedModel = useApp((s) => s.selectedModel);
   const globalExclusions = useApp((s) => s.exclusions);
   const capabilities = useApp((s) => s.capabilities);
+  const workspaces = useApp((s) => s.workspaces);
+  const activeId = useApp((s) => s.activeId);
+  const repositories = useApp((s) => s.repositories);
   const theme = useApp((s) => s.theme);
   const accent = useApp((s) => s.accent);
   const locale = useApp((s) => s.locale);
+  const resolvedLocale = useApp((s) => s.resolvedLocale);
   const aiLanguage = useApp((s) => s.aiLanguage);
   const soundEnabled = useApp((s) => s.soundEnabled);
+  const activeWorkspace = workspaces.find((w) => w.id === activeId);
+  const aiLocale = resolveAiLocale(aiLanguage, resolvedLocale);
+  const defaultCommitRulePrompt = defaultMessageRulePrompt(aiLocale);
 
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const tabBarRef = useRef<HTMLElement>(null);
@@ -314,8 +321,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
     });
     prevTabBtnRef.current = activeBtn;
 
-    const order: Array<'skills' | 'providers' | 'application'> = ['skills', 'providers', 'application'];
-    const nextIdx = order.indexOf(tab);
+    const nextIdx = SETTINGS_TAB_ORDER.indexOf(tab);
     const prevIdx = prevTabIdxRef.current;
     if (prevBtn && prevIdx !== nextIdx) {
       const pane = tabBodyRef.current?.firstElementChild as HTMLElement | null;
@@ -373,6 +379,26 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
   const [showKey, setShowKey] = useState(false);
   const [confirmEnvOrigin, setConfirmEnvOrigin] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [globalMsgRule, setGlobalMsgRule] = useState<Rule | null>(null);
+  const [globalMsgPrompt, setGlobalMsgPrompt] = useState('');
+  const globalMsgDirtyRef = useRef(false);
+
+  useEffect(() => {
+    if (tab !== 'git') return;
+    let alive = true;
+    void call(window.collate.rules.get({ repoId: null, kind: 'message' }))
+      .then((rule) => {
+        if (!alive) return;
+        setGlobalMsgRule(rule);
+        if (!globalMsgDirtyRef.current) {
+          setGlobalMsgPrompt(extractMessageRulePrompt(rule.content, aiLocale));
+        }
+      })
+      .catch(useApp.getState().setError);
+    return () => {
+      alive = false;
+    };
+  }, [tab, aiLocale]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>([]);
   const [remoteModelsOpen, setRemoteModelsOpen] = useState(false);
@@ -834,6 +860,13 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
           onClick={() => setTab('providers')}
         >
           {t('settings:tabs.providers')}
+        </button>
+        <button
+          data-testid="settings-tab-git"
+          className={tab === 'git' ? 'active' : ''}
+          onClick={() => setTab('git')}
+        >
+          {t('settings:tabs.git')}
         </button>
         <button
           data-testid="settings-tab-application"
@@ -1734,6 +1767,173 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
             </div>
           </div>
         )}
+        {tab === 'git' && (
+          <div className="settings-application">
+            <section className="setting-card">
+              <div className="setting-card-head">
+                <h3>{t('settings:git.systemTitle')}</h3>
+                <span className={`git-status-pill ${capabilities?.git ? 'ok' : 'off'}`}>
+                  <span className={`sb-dot ${capabilities?.git ? '' : 'off'}`} />
+                  {capabilities?.git ? t('settings:git.statusConnected') : t('settings:git.statusMissing')}
+                </span>
+              </div>
+              <p>{capabilities?.git?.version ?? t('settings:git.gitNotDetected')}</p>
+              {(capabilities?.git?.path || capabilities?.gitError) && (
+                <code>
+                  {capabilities?.git?.path
+                    ? fullPath(capabilities.git.path, window.collate.platform)
+                    : capabilities?.gitError
+                      ? formatAppError(capabilities.gitError, t)
+                      : ''}
+                </code>
+              )}
+              <p className="setting-subhint">{t('settings:git.optionalDesc')}</p>
+              <div className="form-actions">
+                {(
+                  [
+                    ['choose', t('settings:git.chooseGitPath')],
+                    ['auto', t('settings:git.autoDetect')],
+                    ['recheck', t('settings:git.recheck')],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <button
+                    className="btn"
+                    disabled={busy}
+                    key={mode}
+                    onClick={() =>
+                      void run(async () => {
+                        const nextCaps = await call(window.collate.git.configure({ mode }));
+                        useApp.setState({ capabilities: nextCaps });
+                        const wsId = useApp.getState().activeId;
+                        if (nextCaps?.git && wsId) {
+                          await call(window.collate.repository.discover({ workspaceId: wsId })).catch(
+                            () => {},
+                          );
+                        }
+                        await useApp.getState().refresh();
+                      })
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            <section className="setting-card">
+              <h3>{t('settings:git.workspaceReposTitle')}</h3>
+              {!activeWorkspace ? (
+                <p>{t('settings:git.noWorkspaceOpen')}</p>
+              ) : (
+                <>
+                  <p>
+                    {!capabilities?.git
+                      ? t('settings:git.workspaceGitUnavailable', { workspace: activeWorkspace.displayName })
+                      : repositories.length > 0
+                        ? t('settings:git.workspaceReposSummary', {
+                            workspace: activeWorkspace.displayName,
+                            count: repositories.length,
+                          })
+                        : t('settings:git.workspaceNoRepos', { workspace: activeWorkspace.displayName })}
+                  </p>
+                  {capabilities?.git && repositories.length > 0 && (
+                    <ul className="settings-repo-list">
+                      {repositories.map((repo) => (
+                        <li key={repo.id}>
+                          <strong>{repo.displayName}</strong>
+                          <code>{fullPath(repo.rootDisplayPath, window.collate.platform)}</code>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <p className="setting-subhint">{t('settings:git.scanScopeHint')}</p>
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy || !capabilities?.git}
+                      onClick={() =>
+                        void run(async () => {
+                          const discovery = await call(
+                            window.collate.repository.discover({ workspaceId: activeWorkspace.id }),
+                          );
+                          await useApp.getState().refresh();
+                          const count = discovery.repositoryIds.length;
+                          useApp
+                            .getState()
+                            .notify(
+                              'info',
+                              count > 0
+                                ? t('settings:git.rescanDone', { count })
+                                : t('settings:git.rescanEmpty'),
+                            );
+                        })
+                      }
+                    >
+                      <RefreshCw size={13} />
+                      {t('settings:git.rescanWorkspace')}
+                    </button>
+                  </div>
+                </>
+              )}
+            </section>
+
+            <section className="setting-card">
+              <h3>{t('settings:git.commitRuleTitle')}</h3>
+              <p>{t('settings:git.commitRuleDesc')}</p>
+              <textarea
+                rows={5}
+                value={globalMsgPrompt}
+                disabled={!globalMsgRule || busy}
+                spellCheck={false}
+                placeholder={t('settings:git.commitRulePlaceholder')}
+                onChange={(e) => {
+                  setGlobalMsgPrompt(e.target.value);
+                  globalMsgDirtyRef.current = true;
+                }}
+              />
+              <div className="form-actions">
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy || !globalMsgRule || !globalMsgPrompt.trim()}
+                  onClick={() =>
+                    void run(async () => {
+                      if (!globalMsgRule) return;
+                      const updated = await call(
+                        window.collate.rules.save({
+                          repoId: null,
+                          kind: 'message',
+                          expectedVersion: globalMsgRule.bindingVersion,
+                          content: { prompt: globalMsgPrompt.trim() },
+                        }),
+                      );
+                      setGlobalMsgRule(updated);
+                      setGlobalMsgPrompt(extractMessageRulePrompt(updated.content, aiLocale));
+                      globalMsgDirtyRef.current = false;
+                      useApp.getState().notify('success', t('settings:git.commitRuleSaved'));
+                    })
+                  }
+                >
+                  <Save size={13} />
+                  {t('settings:git.saveCommitRule')}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy || globalMsgPrompt.trim() === defaultCommitRulePrompt.trim()}
+                  onClick={() => {
+                    setGlobalMsgPrompt(defaultCommitRulePrompt);
+                    globalMsgDirtyRef.current = true;
+                  }}
+                >
+                  <RotateCcw size={13} />
+                  {t('settings:git.restoreCommitRule')}
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
         {tab === 'application' && (
           <div className="settings-application">
             <section className="setting-card">
@@ -1914,39 +2114,6 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                   <RotateCcw size={13} />
                   {t('settings:application.restoreDefault')}
                 </button>
-              </div>
-            </section>
-            <section className="setting-card">
-              <h3>{t('settings:application.systemGitTitle')}</h3>
-              <p>{capabilities?.git?.version ?? t('settings:application.gitNotDetected')}</p>
-              <code>
-                {capabilities?.git?.path
-                  ? fullPath(capabilities.git.path, window.collate.platform)
-                  : capabilities?.gitError
-                    ? formatAppError(capabilities.gitError, t)
-                    : ''}
-              </code>
-              <div className="form-actions">
-                {(
-                  [
-                    ['choose', t('settings:application.chooseGitPath')],
-                    ['auto', t('settings:application.autoDetect')],
-                    ['recheck', t('settings:application.recheck')],
-                  ] as const
-                ).map(([mode, label]) => (
-                  <button
-                    className="btn"
-                    key={mode}
-                    onClick={() =>
-                      void run(async () => {
-                        useApp.setState({ capabilities: await call(window.collate.git.configure({ mode })) });
-                        await useApp.getState().refresh();
-                      })
-                    }
-                  >
-                    {label}
-                  </button>
-                ))}
               </div>
             </section>
             <section className="setting-card">

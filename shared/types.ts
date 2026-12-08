@@ -80,9 +80,11 @@ export interface Coverage {
   omitted: { snapshotId: string; pathKey: string; reason: string }[];
   limitations: string[];
 }
+export type CodebaseTargetKind = 'repository' | 'workspace';
 export interface ReportTargetItem {
   repoId: string;
   repoName: string;
+  targetKind?: CodebaseTargetKind | null;
   commitOid: string | null;
   commitSubject: string | null;
   fileCount: number;
@@ -109,6 +111,7 @@ export interface CommitReviewSelection {
 export interface CodebaseReviewSelection {
   repoId: string;
   repoName: string;
+  targetKind?: CodebaseTargetKind;
   paths: string[];
   /** 记录已选路径的类型（文件或目录），用于准确统计文件数与展示标签图标。 */
   pathKinds?: Record<string, 'file' | 'dir'>;

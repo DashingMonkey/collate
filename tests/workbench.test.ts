@@ -3062,4 +3062,114 @@ describe('multi-model independent review selection and batch task helpers', () =
     expect(findScopeOverflowRepo(over)?.repoId).toBe('r2');
     expect(findScopeOverflowRepo(over)?.repoName).toBe('web');
   });
+
+  it('resolves non-Git workspace targets, hybrid folders, and workspace-only report titles', () => {
+    const mkRepo = (id: string, displayName: string, rootDisplayPath: string) => ({
+      id,
+      displayName,
+      rootDisplayPath,
+      commonDirectoryIdentity: id,
+      objectFormat: 'sha1',
+      unsupportedFeatures: [],
+    });
+
+    // 1. 纯普通文件夹（无 Git 仓库）：根目录、子目录、单文件均解析为 targetKind='workspace'。
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work/plain',
+        workspaceId: 'ws-plain',
+        workspaceName: 'plain',
+        gitAvailable: true,
+        repositories: [],
+        displayPath: '',
+        isDirectory: true,
+        platform: 'darwin',
+      }),
+    ).toEqual([{ repoId: 'ws-plain', repoName: 'plain', targetKind: 'workspace', path: '', kind: 'repo' }]);
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work/plain',
+        workspaceId: 'ws-plain',
+        workspaceName: 'plain',
+        gitAvailable: false,
+        repositories: [mkRepo('r-stale', 'stale', '/work/plain')],
+        displayPath: 'src/index.ts',
+        isDirectory: false,
+        platform: 'darwin',
+      }),
+    ).toEqual([
+      { repoId: 'ws-plain', repoName: 'plain', targetKind: 'workspace', path: 'src/index.ts', kind: 'file' },
+    ]);
+
+    // 2. 混合工作区（Git 子仓 + 仓外普通目录）：仓内归属仓库，仓外归属工作空间目录目标。
+    const repos = [mkRepo('r-api', 'api', '/work/space/api')];
+    const apiTarget = resolveWorkspaceNodeTargets({
+      workspaceRoot: '/work/space',
+      workspaceId: 'ws-hybrid',
+      workspaceName: 'space',
+      gitAvailable: true,
+      repositories: repos,
+      displayPath: 'api/src/main.rs',
+      isDirectory: false,
+      platform: 'darwin',
+    });
+    const docsTarget = resolveWorkspaceNodeTargets({
+      workspaceRoot: '/work/space',
+      workspaceId: 'ws-hybrid',
+      workspaceName: 'space',
+      gitAvailable: true,
+      repositories: repos,
+      displayPath: 'docs/spec.md',
+      isDirectory: false,
+      platform: 'darwin',
+    });
+    expect(apiTarget).toEqual([{ repoId: 'r-api', repoName: 'api', path: 'src/main.rs', kind: 'file' }]);
+    expect(docsTarget).toEqual([
+      {
+        repoId: 'ws-hybrid',
+        repoName: 'space',
+        targetKind: 'workspace',
+        path: 'docs/spec.md',
+        kind: 'file',
+      },
+    ]);
+
+    const hybridScope = addScopeTargets([], [...apiTarget, ...docsTarget]);
+    expect(hybridScope).toEqual([
+      { repoId: 'r-api', repoName: 'api', paths: ['src/main.rs'], pathKinds: { 'src/main.rs': 'file' } },
+      {
+        repoId: 'ws-hybrid',
+        repoName: 'space',
+        targetKind: 'workspace',
+        paths: ['docs/spec.md'],
+        pathKinds: { 'docs/spec.md': 'file' },
+      },
+    ]);
+    expect(scopeCoverageForTargets(hybridScope, docsTarget)).toBe('exact');
+
+    // 3. 纯工作空间目录审查报告使用中性标题，Git 仓库审查报告保持原标题。
+    const wsReport = {
+      metadata: {
+        reviewTarget: {
+          kind: 'codebase',
+          items: [
+            {
+              repoId: 'ws-plain',
+              repoName: 'plain',
+              targetKind: 'workspace',
+              commitOid: null,
+              commitSubject: null,
+              fileCount: 3,
+              source: 'working',
+            },
+          ],
+        },
+      },
+    };
+    const en = createCollateI18n('en');
+    const zh = createCollateI18n('zh-CN');
+    expect(reportTitle(wsReport)).toBe('代码审查报告');
+    expect(reportTitle(wsReport, zh.t)).toBe('代码审查报告');
+    expect(reportTitle(wsReport, en.t)).toBe('Code Review Report');
+  });
 });

@@ -3,7 +3,8 @@
   "tabs": {
     "skills": "审查 Skill",
     "providers": "模型服务",
-    "application": "应用与 Git"
+    "git": "Git",
+    "application": "应用"
   },
   "providers": {
     "configuredSection": "已配置服务商",
@@ -155,11 +156,6 @@
     "saveRules": "保存规则",
     "restoreDefault": "恢复默认",
     "exclusionsSaved": "全局文件排除规则已保存",
-    "systemGitTitle": "系统 Git",
-    "gitNotDetected": "未检测到 Git",
-    "chooseGitPath": "指定 Git 路径",
-    "autoDetect": "自动检测",
-    "recheck": "重新检查",
     "storageTitle": "存储",
     "storageHint": "未被引用的快照与内容对象在 1 小时宽限期后回收；操作记录保留 90 天。不会删除任何报告。",
     "gcAction": "清理旧缓存",
@@ -171,6 +167,33 @@
     "openDownloadPage": "打开下载页",
     "updateUnconfigured": "尚未配置发布源。",
     "updateCurrent": "暂无适用的新版本。"
+  },
+  "git": {
+    "systemTitle": "系统 Git",
+    "statusConnected": "已连接",
+    "statusMissing": "未检测到",
+    "gitNotDetected": "未检测到本地 Git",
+    "optionalDesc": "本地 Git 用于暂存改动审查、历史提交审查、差异对比与提交/推送；未安装 Git 或打开普通文件夹时，仍可在「文件」面板正常发起只读代码审查。",
+    "chooseGitPath": "指定 Git 路径",
+    "autoDetect": "自动检测",
+    "recheck": "重新检查",
+    "workspaceReposTitle": "当前工作区仓库",
+    "noWorkspaceOpen": "打开工作空间后可查看已发现的 Git 仓库。",
+    "workspaceReposSummary_one": "工作空间「{{workspace}}」已发现 {{count}} 个 Git 仓库。",
+    "workspaceReposSummary_other": "工作空间「{{workspace}}」已发现 {{count}} 个 Git 仓库。",
+    "workspaceNoRepos": "工作空间「{{workspace}}」当前未发现 Git 仓库（以文件夹模式运行只读审查）。",
+    "workspaceGitUnavailable": "当前未检测到本地 Git，工作空间「{{workspace}}」以文件夹模式运行；配置 Git 后可重新扫描仓库。",
+    "scanScopeHint": "默认扫描工作空间根目录与直接子目录（两层范围）。在外部终端执行 git init 后可点此重新扫描。",
+    "rescanWorkspace": "重新扫描工作区仓库",
+    "rescanDone_one": "扫描完成，已发现 {{count}} 个 Git 仓库",
+    "rescanDone_other": "扫描完成，已发现 {{count}} 个 Git 仓库",
+    "rescanEmpty": "扫描完成，当前工作区未发现 Git 仓库",
+    "commitRuleTitle": "全局默认提交消息规则",
+    "commitRuleDesc": "AI 生成提交消息时的全局默认规范；单个仓库可在提交面板中单独覆盖。",
+    "commitRulePlaceholder": "输入全局提交消息生成规范…",
+    "saveCommitRule": "保存规则",
+    "restoreCommitRule": "恢复内置默认",
+    "commitRuleSaved": "已保存全局提交消息规则"
   },
   "skills": {
     "sources": {

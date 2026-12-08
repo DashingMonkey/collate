@@ -221,6 +221,8 @@ pub struct RepositoryTree {
     pub head_oid: Option<String>,
     pub total_files: u32,
     pub excluded_count: u32,
+    #[serde(default)]
+    pub truncated: bool,
     pub directories: Vec<DirectoryEntry>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

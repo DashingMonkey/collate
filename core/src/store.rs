@@ -20,8 +20,9 @@ pub struct Store {
 
 /// 当前数据库结构版本，写入 `PRAGMA user_version`。
 /// 1.0.0 从未写入 user_version，老库读到 0；
-/// v1 为内容回收补索引；v2 放宽 `blob_metadata_immutable` 允许 `put_blob` 刷新 `created_at`。
-pub const SCHEMA_VERSION: i64 = 2;
+/// v1 为内容回收补索引；v2 放宽 `blob_metadata_immutable` 允许 `put_blob` 刷新 `created_at`；
+/// v3 放宽 `context_evidence.repo_id` 外键，允许无 Git 工作空间目录审查持久化源码证据。
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// 操作日志与终态会话的保留天数；对齐 Git 默认的 `gc.reflogExpire`（90 天）。
 pub const GC_RETENTION_DAYS: u32 = 90;
@@ -414,35 +415,83 @@ impl Store {
 /// 增量迁移：只做幂等 DDL，整段在事务内执行；版本号在提交后写入，
 /// 即使中途崩溃，下次打开也会从头重放（`IF NOT EXISTS` 保证可重入）。
 fn migrate(db: &mut Connection, from: i64) -> Result<()> {
-    let tx = db.transaction()?;
-    if from < 1 {
-        // v1：首个带版本号的 schema，为内容回收补按时间与引用扫描的索引。
-        tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS blobs_created ON blobs(created_at);
-             CREATE INDEX IF NOT EXISTS snapshots_captured ON snapshots(captured_at);
-             CREATE INDEX IF NOT EXISTS review_snapshots_snapshot ON review_snapshots(snapshot_id);
-             CREATE INDEX IF NOT EXISTS decision_snapshots_snapshot ON decision_snapshots(snapshot_id);
-             CREATE INDEX IF NOT EXISTS drafts_snapshot ON message_drafts(snapshot_id);
-             CREATE INDEX IF NOT EXISTS operations_snapshot ON git_operations(snapshot_id);
-             CREATE INDEX IF NOT EXISTS context_evidence_digest ON context_evidence(digest);",
-        )?;
+    let rebuild_evidence = from < 3;
+    if rebuild_evidence {
+        // SQLite 仅允许在事务外切换 foreign_keys；表重建结束后无论成功与否都必须立即恢复开启。
+        db.execute_batch("PRAGMA foreign_keys=OFF;")?;
     }
-    if from < 2 {
-        // v2：允许 put_blob 复用既有内容对象时刷新 created_at 以续期 GC 保护窗口，
-        // 同时继续禁止修改 digest/byte_length/storage_relpath/binary/encoding。
-        tx.execute_batch(
-            "DROP TRIGGER IF EXISTS blob_metadata_immutable;
-             CREATE TRIGGER blob_metadata_immutable BEFORE UPDATE ON blobs
-             WHEN NEW.digest IS NOT OLD.digest
-               OR NEW.byte_length IS NOT OLD.byte_length
-               OR NEW.storage_relpath IS NOT OLD.storage_relpath
-               OR NEW.binary IS NOT OLD.binary
-               OR NEW.encoding IS NOT OLD.encoding
-             BEGIN SELECT RAISE(ABORT,'blob metadata is immutable'); END;",
-        )?;
+    let migrate_result = (|| -> Result<()> {
+        let tx = db.transaction()?;
+        if from < 1 {
+            // v1：首个带版本号的 schema，为内容回收补按时间与引用扫描的索引。
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS blobs_created ON blobs(created_at);
+                 CREATE INDEX IF NOT EXISTS snapshots_captured ON snapshots(captured_at);
+                 CREATE INDEX IF NOT EXISTS review_snapshots_snapshot ON review_snapshots(snapshot_id);
+                 CREATE INDEX IF NOT EXISTS decision_snapshots_snapshot ON decision_snapshots(snapshot_id);
+                 CREATE INDEX IF NOT EXISTS drafts_snapshot ON message_drafts(snapshot_id);
+                 CREATE INDEX IF NOT EXISTS operations_snapshot ON git_operations(snapshot_id);
+                 CREATE INDEX IF NOT EXISTS context_evidence_digest ON context_evidence(digest);",
+            )?;
+        }
+        if from < 2 {
+            // v2：允许 put_blob 复用既有内容对象时刷新 created_at 以续期 GC 保护窗口，
+            // 同时继续禁止修改 digest/byte_length/storage_relpath/binary/encoding。
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS blob_metadata_immutable;
+                 CREATE TRIGGER blob_metadata_immutable BEFORE UPDATE ON blobs
+                 WHEN NEW.digest IS NOT OLD.digest
+                   OR NEW.byte_length IS NOT OLD.byte_length
+                   OR NEW.storage_relpath IS NOT OLD.storage_relpath
+                   OR NEW.binary IS NOT OLD.binary
+                   OR NEW.encoding IS NOT OLD.encoding
+                 BEGIN SELECT RAISE(ABORT,'blob metadata is immutable'); END;",
+            )?;
+        }
+        if rebuild_evidence {
+            // v3：移除 context_evidence.repo_id 对 repositories(id) 的强外键，
+            // 保留 review_id 与 digest 外键，使无 Git 工作空间审查复用同一套证据表与 GC 保护。
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS context_evidence_v3;
+                 CREATE TABLE context_evidence_v3 (
+                   id TEXT PRIMARY KEY,
+                   review_id TEXT NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                   repo_id TEXT NOT NULL,
+                   path_key TEXT NOT NULL,
+                   source TEXT NOT NULL,
+                   digest TEXT NOT NULL REFERENCES blobs(digest),
+                   metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)),
+                   UNIQUE(review_id, repo_id, path_key, source)
+                 );
+                 INSERT INTO context_evidence_v3 (id, review_id, repo_id, path_key, source, digest, metadata_json)
+                   SELECT id, review_id, repo_id, path_key, source, digest, metadata_json FROM context_evidence;
+                 DROP TABLE context_evidence;
+                 ALTER TABLE context_evidence_v3 RENAME TO context_evidence;
+                 CREATE INDEX IF NOT EXISTS context_evidence_digest ON context_evidence(digest);",
+            )?;
+            // 按 SQLite 官方 12 步表重建规范，在事务提交前执行外键完整性检查：
+            // 若发现孤儿外键，直接返回错误触发事务自动回滚，避免留下已重建表但版本号停留在旧版本的分裂状态。
+            let violation: Option<String> = tx
+                .query_row("PRAGMA foreign_key_check(context_evidence)", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if violation.is_some() {
+                return Err(AppError::i18n(
+                    "STORAGE_CORRUPT",
+                    "storage.foreignKeyCheckFailed",
+                    "数据库外键完整性校验失败",
+                ));
+            }
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if rebuild_evidence {
+        db.execute_batch("PRAGMA foreign_keys=ON;")?;
     }
-    tx.commit()?;
-    db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    migrate_result?;
     Ok(())
 }
 pub fn encode<T: Serialize>(value: &T) -> Result<String> {
@@ -565,5 +614,184 @@ mod tests {
         let stats = store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS).unwrap();
         assert_eq!(stats.blobs, 0);
         assert_eq!(store.read_blob(&hash).unwrap(), b"reused content");
+    }
+
+    #[test]
+    fn migrates_v2_context_evidence_to_allow_workspace_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_id = id();
+        let repo_id = id();
+        let review_id = id();
+        let blob_hash: String;
+        {
+            let store = Store::open(dir.path()).unwrap();
+            let blob = store.put_blob(b"hello evidence", None, "100644").unwrap();
+            blob_hash = blob.blob_id.unwrap();
+            let t = now();
+            store
+                .db
+                .execute(
+                    "INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,created_at,updated_at) VALUES (?1,'ws','/tmp/ws',?2,'id-ws',?3,?3)",
+                    params![&ws_id, b"/tmp/ws".as_slice(), &t],
+                )
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO repositories VALUES (?1,'repo','/tmp/ws/repo',?2,'wt-1',?3,'cd-1',?3,'sha1','{}',?4,?4)",
+                    params![&repo_id, b"/tmp/ws/repo".as_slice(), b"/tmp/ws/repo/.git".as_slice(), &t],
+                )
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO review_sessions (id,workspace_id,state,intent,prompt_version,context_manifest_json,created_at,updated_at) VALUES (?1,?2,'running','','review-v3','{}',?3,?3)",
+                    params![&review_id, &ws_id, &t],
+                )
+                .unwrap();
+            // 模拟 v2 老库结构：context_evidence.repo_id 绑定 REFERENCES repositories(id) 且已有证据行。
+            store.db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            store
+                .db
+                .execute_batch(
+                    "DROP TABLE context_evidence;
+                     CREATE TABLE context_evidence (
+                       id TEXT PRIMARY KEY,
+                       review_id TEXT NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                       repo_id TEXT NOT NULL REFERENCES repositories(id),
+                       path_key TEXT NOT NULL,
+                       source TEXT NOT NULL,
+                       digest TEXT NOT NULL REFERENCES blobs(digest),
+                       metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)),
+                       UNIQUE(review_id, repo_id, path_key, source)
+                     );
+                     CREATE INDEX context_evidence_digest ON context_evidence(digest);
+                     PRAGMA user_version=2;",
+                )
+                .unwrap();
+            store.db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO context_evidence VALUES (?1,?2,?3,'pk-repo','working',?4,'{}')",
+                    params![id(), &review_id, &repo_id, &blob_hash],
+                )
+                .unwrap();
+            // 迁移前：写入 workspace UUID 作为 repo_id 必然触发外键失败。
+            assert!(
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO context_evidence VALUES (?1,?2,?3,'pk-ws','working',?4,'{}')",
+                        params![id(), &review_id, &ws_id, &blob_hash],
+                    )
+                    .is_err()
+            );
+        }
+        // 重新打开触发 v2 -> v3 迁移。
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(user_version(&store.db), SCHEMA_VERSION);
+        assert!(has_index(&store.db, "context_evidence_digest"));
+        // 既有仓库证据完整保留。
+        let preserved: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM context_evidence WHERE review_id=?1 AND repo_id=?2",
+                params![&review_id, &repo_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, 1);
+        // 迁移后支持写入无 Git 工作空间 UUID，同时 review_id / digest 外键仍严格生效。
+        store
+            .db
+            .execute(
+                "INSERT INTO context_evidence VALUES (?1,?2,?3,'pk-ws','working',?4,'{}')",
+                params![id(), &review_id, &ws_id, &blob_hash],
+            )
+            .unwrap();
+        assert!(
+            store
+                .db
+                .execute(
+                    "INSERT INTO context_evidence VALUES (?1,'missing-review',?2,'pk-bad','working',?3,'{}')",
+                    params![id(), &ws_id, &blob_hash],
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .db
+                .execute(
+                    "INSERT INTO context_evidence VALUES (?1,?2,?3,'pk-bad-blob','working','0000000000000000000000000000000000000000000000000000000000000000','{}')",
+                    params![id(), &review_id, &ws_id],
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn v2_to_v3_migration_rolls_back_on_foreign_key_violation() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(dir.path()).unwrap();
+            // 构造 v2 老库结构，并在关闭外键的情况下注入一条引用不存在 review_id 的孤儿证据行。
+            store.db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            store
+                .db
+                .execute_batch(
+                    "DROP TABLE context_evidence;
+                     CREATE TABLE context_evidence (
+                       id TEXT PRIMARY KEY,
+                       review_id TEXT NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                       repo_id TEXT NOT NULL REFERENCES repositories(id),
+                       path_key TEXT NOT NULL,
+                       source TEXT NOT NULL,
+                       digest TEXT NOT NULL REFERENCES blobs(digest),
+                       metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)),
+                       UNIQUE(review_id, repo_id, path_key, source)
+                     );
+                     CREATE INDEX context_evidence_digest ON context_evidence(digest);
+                     PRAGMA user_version=2;",
+                )
+                .unwrap();
+            let blob = store.put_blob(b"orphan\n", None, "100644").unwrap();
+            let hash = blob.blob_id.unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO context_evidence VALUES (?1,'missing-review','missing-repo','pk-orphan','working',?2,'{}')",
+                    params![id(), &hash],
+                )
+                .unwrap();
+            store.db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        }
+        // 重新打开触发 v2 -> v3 迁移：必须在外键检查失败时报错并完整回滚。
+        let Err(err) = Store::open(dir.path()) else {
+            panic!("expected v2->v3 migration with orphan row to fail");
+        };
+        assert_eq!(err.code, "STORAGE_CORRUPT");
+        assert_eq!(
+            err.i18n_key.as_deref(),
+            Some("storage.foreignKeyCheckFailed")
+        );
+
+        let raw_db = Connection::open(dir.path().join("state.sqlite3")).unwrap();
+        assert_eq!(
+            user_version(&raw_db),
+            2,
+            "failed v2->v3 migration must roll back user_version to 2"
+        );
+        let ddl: String = raw_db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='context_evidence'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            ddl.contains("REFERENCES repositories(id)"),
+            "failed v2->v3 migration must roll back table rebuild DDL: {ddl}"
+        );
     }
 }

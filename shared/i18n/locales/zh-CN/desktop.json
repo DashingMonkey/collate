@@ -115,6 +115,7 @@
     "limitationMaxToolsZeroCodebase": "本次配置未启用工具调用（maxToolCalls = 0），仅提供仓库目录结构与文件清单，模型未读取文件内容。",
     "limitationReadFiles": "模型通过只读工具精读了 {{read}} / 范围内共 {{total}} 个文件（共 {{calls}} 次工具调用）。",
     "limitationExcludedFiles": "另有 {{count}} 个文件因排除规则未纳入审查范围。",
+    "limitationScopeTruncated": "目标文件夹规模超出遍历预算或包含无法读取的子目录，文件清单已截断，未覆盖全部文件。",
     "limitationMaxToolsZeroDiff": "本次配置未启用工具调用（maxToolCalls = 0），仅提供变更文件清单，模型未拉取文件 Diff。",
     "limitationFetchedDiffs": "模型通过只读工具主动读取了 {{fetched}} / {{total}} 个文件的 Diff（共 {{calls}} 次工具调用）。",
     "limitationOmittedDiffs": "有 {{count}} 个文件因排除规则或非文本类型未提供 Diff。",

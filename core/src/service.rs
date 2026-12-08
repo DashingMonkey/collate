@@ -407,6 +407,17 @@ impl Service {
             .ok_or_else(|| AppError::i18n("NOT_FOUND", "workspace.notFound", "工作空间不存在"))?;
         Ok(PathBuf::from(os(&bytes)))
     }
+    pub(super) fn workspace_display_name(&self, ws: &str) -> Result<String> {
+        self.store
+            .db
+            .query_row(
+                "SELECT display_name FROM workspaces WHERE id=?1",
+                [ws],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| AppError::i18n("NOT_FOUND", "workspace.notFound", "工作空间不存在"))
+    }
     fn open_workspace(&self, path: &str) -> Result<Value> {
         let root = Path::new(path).canonicalize()?;
         if !root.is_dir() {
@@ -771,20 +782,23 @@ impl Service {
         raw_rels: &[Vec<u8>],
     ) -> Vec<bool> {
         let mut flags = vec![false; raw_rels.len()];
-        let Some(git) = self.git_optional() else {
-            return flags;
-        };
-        if repo_roots.is_empty() || raw_rels.is_empty() {
+        if raw_rels.is_empty() {
             return flags;
         }
+        let git_opt = self.git_optional();
         let mut groups = std::collections::HashMap::<PathBuf, Vec<(usize, Vec<u8>)>>::new();
         for (index, raw_rel) in raw_rels.iter().enumerate() {
-            let path = root.join(os(raw_rel));
-            if let Some(repo_root) = repo_roots
-                .iter()
-                .filter(|repo_root| path.starts_with(repo_root))
-                .max_by_key(|repo_root| repo_root.as_os_str().len())
-            {
+            let rel_path = PathBuf::from(os(raw_rel));
+            let path = root.join(&rel_path);
+            let matched_repo = if git_opt.is_some() {
+                repo_roots
+                    .iter()
+                    .filter(|repo_root| path.starts_with(repo_root))
+                    .max_by_key(|repo_root| repo_root.as_os_str().len())
+            } else {
+                None
+            };
+            if let Some(repo_root) = matched_repo {
                 let Ok(relative) = path.strip_prefix(repo_root) else {
                     continue;
                 };
@@ -795,8 +809,15 @@ impl Service {
                     .entry(repo_root.clone())
                     .or_default()
                     .push((index, raw(relative.as_os_str())));
+            } else if path_has_heavy_cache_dir(&path, &rel_path) {
+                // 无 Git 或位于仓库外的目录：将重型依赖/构建缓存目录标注为 ignored，
+                // 与无 Git 代码审查遍历和 files.search 保持一致，避免误将 node_modules 加入审查范围。
+                flags[index] = true;
             }
         }
+        let Some(git) = git_opt else {
+            return flags;
+        };
         for (repo, paths) in groups {
             let mut input = Vec::new();
             for (_, path) in &paths {
@@ -857,7 +878,7 @@ impl Service {
         };
         for entry in capability.read_dir(relative_directory)? {
             let entry = entry?;
-            if entry.file_name() == ".git" {
+            if is_vcs_metadata_dir(&entry.file_name()) {
                 continue;
             }
             if pending.len() >= 10000 {
@@ -1122,7 +1143,7 @@ impl Service {
                             continue;
                         };
                         let file_name = entry.file_name();
-                        if file_name == ".git" {
+                        if is_vcs_metadata_dir(&file_name) {
                             continue;
                         }
                         bfs_scanned += 1;
@@ -1143,12 +1164,13 @@ impl Service {
                         };
                         let full_path = root.join(&rel_path);
                         let is_repo_dir = directory && skip_bfs_repo_roots.contains(&full_path);
-
-                        if !show_ignored
-                            && directory
+                        let is_heavy_cache =
+                            directory && !is_repo_dir && is_heavy_ignored_cache_dir(&file_name);
+                        let skip_scan_dir = directory
                             && !is_repo_dir
-                            && should_skip_scan_dir(&file_name)
-                        {
+                            && (should_skip_scan_dir(&file_name) || is_heavy_cache);
+
+                        if !show_ignored && skip_scan_dir {
                             continue;
                         }
 
@@ -1167,7 +1189,7 @@ impl Service {
                                     display_path,
                                     directory,
                                     symlink,
-                                    false,
+                                    is_heavy_cache,
                                 ));
                                 if non_repo_matches.len() >= candidate_cap {
                                     truncated = true;
@@ -1177,7 +1199,7 @@ impl Service {
                         }
 
                         if directory && !symlink && !is_repo_dir {
-                            if show_ignored && is_heavy_ignored_cache_dir(&file_name) {
+                            if is_heavy_cache {
                                 // 保留重目录本身可被命中，但不深入展开数万级第三方依赖/构建缓存。
                                 truncated = true;
                             } else {
@@ -1371,7 +1393,7 @@ impl Service {
                                 continue;
                             };
                             let file_name = entry.file_name();
-                            if file_name == ".git" {
+                            if is_vcs_metadata_dir(&file_name) {
                                 continue;
                             }
                             ignored_scanned += 1;
@@ -1907,13 +1929,27 @@ const SKIP_SCAN_DIRS: &[&str] = &[
     "obj",
 ];
 
-/// show_ignored=true 时仍不深入下钻的超大第三方依赖/编译缓存目录（保留目录条目本身可命中）。
+/// 始终跳过的版本控制元数据目录（文件浏览、搜索与无 Git 审查均不进入）。
+/// 使用 ASCII 大小写不敏感匹配，防止在 Windows/macOS 大小写不敏感文件系统上通过 `.GIT` 等变体绕过。
+pub(super) fn is_vcs_metadata_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| {
+        s.eq_ignore_ascii_case(".git")
+            || s.eq_ignore_ascii_case(".hg")
+            || s.eq_ignore_ascii_case(".svn")
+    })
+}
+
+/// show_ignored=true 时仍不深入下钻、且无 Git 目录下默认忽略的超大第三方依赖/编译缓存目录。
 const HEAVY_IGNORED_CACHE_DIRS: &[&str] = &[
     "node_modules",
     "target",
     "venv",
     ".venv",
     "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".gradle",
     ".next",
     ".nuxt",
     ".turbo",
@@ -1921,14 +1957,42 @@ const HEAVY_IGNORED_CACHE_DIRS: &[&str] = &[
     "Pods",
 ];
 
-fn is_heavy_ignored_cache_dir(name: &std::ffi::OsStr) -> bool {
+pub(super) fn is_heavy_ignored_cache_dir(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
-    HEAVY_IGNORED_CACHE_DIRS.contains(&text.as_ref())
+    HEAVY_IGNORED_CACHE_DIRS
+        .iter()
+        .any(|dir| text.eq_ignore_ascii_case(dir))
+}
+
+fn path_has_heavy_cache_dir(full_path: &Path, rel_path: &Path) -> bool {
+    let comps: Vec<&std::ffi::OsStr> = rel_path
+        .components()
+        .filter_map(|comp| match comp {
+            std::path::Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() {
+        return false;
+    }
+    // 任意祖先段命中重型缓存目录名直接判定忽略；末段仅当自身为目录时判定忽略，避免误伤同名普通文件。
+    if comps[..comps.len() - 1]
+        .iter()
+        .any(|seg| is_heavy_ignored_cache_dir(seg))
+    {
+        return true;
+    }
+    let last = comps[comps.len() - 1];
+    is_heavy_ignored_cache_dir(last)
+        && fs::symlink_metadata(full_path).is_ok_and(|meta| meta.is_dir())
 }
 
 fn should_skip_scan_dir(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
-    text.starts_with('.') || SKIP_SCAN_DIRS.contains(&text.as_ref())
+    text.starts_with('.')
+        || SKIP_SCAN_DIRS
+            .iter()
+            .any(|dir| text.eq_ignore_ascii_case(dir))
 }
 
 /// 判断已规范化的仓库根目录是否落在工作空间根目录的两层范围内（根本身或非跳过直接子目录）。

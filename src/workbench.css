@@ -81,6 +81,12 @@
   position: relative;
   z-index: 1;
 }
+.rail button.is-dimmed:not(.on) {
+  opacity: 0.56;
+}
+.rail button.is-dimmed:not(.on):hover {
+  opacity: 1;
+}
 .rail button:not(.on):hover:not(:disabled) {
   background: var(--hover);
   color: var(--ink);
@@ -2081,6 +2087,36 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
+}
+.scope-truncated-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin-left: 6px;
+  height: 16px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  white-space: nowrap;
+}
+.commit-target-sub .scope-truncated-tag {
+  margin-left: 2px;
+}
+.workspace-source-tag {
+  font-family: var(--font-sans);
+}
+.dir-filter-truncated {
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
 }
 .ready-mark {
   width: 42px;
@@ -4152,11 +4188,27 @@
   user-select: none;
   z-index: 40;
 }
-.statusbar > span {
+.statusbar > span,
+.statusbar > .sb-btn {
   display: inline-flex;
   gap: 5px;
   align-items: center;
   white-space: nowrap;
+}
+.sb-btn {
+  height: 20px;
+  padding: 0 6px;
+  margin-left: -6px;
+  border-radius: var(--r-sm);
+  color: inherit;
+  font-size: inherit;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+.sb-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
 }
 .sb-dot {
   width: 6px;
@@ -4164,8 +4216,11 @@
   border-radius: 50%;
   background: var(--ok);
 }
+.sb-dot.neutral {
+  background: var(--muted);
+}
 .sb-dot.off {
-  background: var(--bad);
+  background: var(--warn);
 }
 
 /* ---------- 右下角通知栈（毛玻璃极简卡片，参考 Sonner / Linear） ---------- */
@@ -4387,8 +4442,44 @@
   color: var(--accent);
 }
 .side-empty-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.side-empty-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+}
+.side-empty-desc {
+  max-width: 240px;
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--muted);
+}
+.side-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.scope-empty-box {
+  display: flex;
   flex-direction: column;
   gap: 10px;
+  padding: 6px 0 2px;
+}
+.scope-empty-box p {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+}
+.scope-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 /* ---------- 文件浏览器（Explorer） ---------- */

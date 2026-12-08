@@ -24,7 +24,6 @@ import {
   FolderOpen,
   GitBranch,
   Image as ImageIcon,
-  Info,
   Link2,
   Minus,
   Plus,
@@ -73,7 +72,13 @@ function scopeTargetsEqual(a: readonly ExplorerScopeTarget[], b: readonly Explor
   for (let i = 0; i < a.length; i += 1) {
     const x = a[i];
     const y = b[i];
-    if (x.repoId !== y.repoId || x.repoName !== y.repoName || x.path !== y.path || x.kind !== y.kind) {
+    if (
+      x.repoId !== y.repoId ||
+      x.repoName !== y.repoName ||
+      (x.targetKind ?? 'repository') !== (y.targetKind ?? 'repository') ||
+      x.path !== y.path ||
+      x.kind !== y.kind
+    ) {
       return false;
     }
   }
@@ -109,7 +114,10 @@ export interface FileExplorerProps {
   workspaceId: string;
   workspaceName: string;
   workspaceRoot: string;
+  gitAvailable: boolean;
   repositories: Repository[];
+  reposLoading?: boolean;
+  reposLoaded?: boolean;
   statuses: Record<string, RepositoryStatus>;
   platform: string;
   showIgnored: boolean;
@@ -219,7 +227,10 @@ export function FileExplorer({
   workspaceId,
   workspaceName,
   workspaceRoot,
+  gitAvailable,
   repositories,
+  reposLoading = false,
+  reposLoaded = true,
   statuses,
   platform,
   showIgnored,
@@ -508,27 +519,41 @@ export function FileExplorer({
     return () => window.clearTimeout(timer);
   }, [workspaceId, trimmedQuery, showIgnored, refreshToken, activeSearchKey]);
 
+  const effectiveRepos = useMemo(() => (gitAvailable ? repositories : []), [gitAvailable, repositories]);
+  // 冷启动或首次仓库列表尚未成功拉回前不提前按“无仓库普通文件夹”兜底，防止把 Git 仓库文件误解析成 targetKind='workspace'。
+  const reposPending = gitAvailable && (reposLoading || !reposLoaded) && effectiveRepos.length === 0;
+
   const gitDecorations = useMemo(
-    () => buildExplorerGitDecorations(workspaceRoot, repositories, statuses, platform),
-    [workspaceRoot, repositories, statuses, platform],
+    () => buildExplorerGitDecorations(workspaceRoot, effectiveRepos, statuses, platform),
+    [workspaceRoot, effectiveRepos, statuses, platform],
   );
 
   const singleRootRepo = useMemo(
-    () => findRepoAtWorkspaceDir(workspaceRoot, repositories, '', platform),
-    [workspaceRoot, repositories, platform],
+    () => findRepoAtWorkspaceDir(workspaceRoot, effectiveRepos, '', platform),
+    [workspaceRoot, effectiveRepos, platform],
   );
 
-  const singleRootTargets = useMemo<ExplorerScopeTarget[]>(
-    () =>
-      singleRootRepo
-        ? [{ repoId: singleRootRepo.id, repoName: singleRootRepo.displayName, path: '', kind: 'repo' }]
-        : [],
-    [singleRootRepo],
-  );
+  const rootScopeTargets = useMemo<ExplorerScopeTarget[]>(() => {
+    if (singleRootRepo) {
+      return [{ repoId: singleRootRepo.id, repoName: singleRootRepo.displayName, path: '', kind: 'repo' }];
+    }
+    if (!reposPending && effectiveRepos.length === 0 && workspaceId) {
+      return [
+        {
+          repoId: workspaceId,
+          repoName: workspaceName || workspaceId,
+          targetKind: 'workspace',
+          path: '',
+          kind: 'repo',
+        },
+      ];
+    }
+    return [];
+  }, [singleRootRepo, reposPending, effectiveRepos.length, workspaceId, workspaceName]);
 
-  const singleRootCoverage = useMemo(
-    () => scopeCoverageForTargets(reviewRepos, singleRootTargets, platform),
-    [reviewRepos, singleRootTargets, platform],
+  const rootScopeCoverage = useMemo(
+    () => scopeCoverageForTargets(reviewRepos, rootScopeTargets, platform),
+    [reviewRepos, rootScopeTargets, platform],
   );
 
   const buildRow = useCallback(
@@ -536,14 +561,17 @@ export function FileExplorer({
       const normPath = normalizeRelPath(node.displayPath);
       const decoKey = platform === 'win32' ? normPath.toLowerCase() : normPath;
       const repoRoot = node.directory
-        ? findRepoAtWorkspaceDir(workspaceRoot, repositories, normPath, platform)
+        ? findRepoAtWorkspaceDir(workspaceRoot, effectiveRepos, normPath, platform)
         : null;
       const targets =
-        node.symlink || node.ignored
+        node.symlink || node.ignored || reposPending
           ? []
           : resolveWorkspaceNodeTargets({
               workspaceRoot,
-              repositories,
+              workspaceId,
+              workspaceName,
+              gitAvailable,
+              repositories: effectiveRepos,
               displayPath: normPath,
               isDirectory: node.directory,
               platform,
@@ -564,7 +592,18 @@ export function FileExplorer({
         gitDeco,
       };
     },
-    [workspaceRoot, repositories, platform, reviewRepos, gitDecorations, statuses],
+    [
+      workspaceRoot,
+      workspaceId,
+      workspaceName,
+      gitAvailable,
+      effectiveRepos,
+      reposPending,
+      platform,
+      reviewRepos,
+      gitDecorations,
+      statuses,
+    ],
   );
 
   const visibleRows = useMemo<ExplorerRow[]>(() => {
@@ -603,8 +642,9 @@ export function FileExplorer({
   const activePreviewKey =
     preview?.kind === 'working' && preview.workspaceId === workspaceId ? preview.pathKey : null;
 
-  // 若仓库被外部移除或路径失效，清理已不再可审查的暂选条目。
+  // 若仓库拓扑或 Git 状态变化，刷新暂选条目的归属目标，并清理已不可审查的条目。
   useEffect(() => {
+    if (reposPending) return;
     setSelection((prev) => {
       if (prev.map.size === 0) return prev;
       let changed = false;
@@ -612,7 +652,10 @@ export function FileExplorer({
       for (const [key, entry] of prev.map) {
         const refreshedTargets = resolveWorkspaceNodeTargets({
           workspaceRoot,
-          repositories,
+          workspaceId,
+          workspaceName,
+          gitAvailable,
+          repositories: effectiveRepos,
           displayPath: entry.normPath,
           isDirectory: entry.node.directory,
           platform,
@@ -630,7 +673,7 @@ export function FileExplorer({
         ? { map: next, anchor: prev.anchor && next.has(prev.anchor) ? prev.anchor : null }
         : prev;
     });
-  }, [workspaceRoot, repositories, platform]);
+  }, [reposPending, workspaceRoot, workspaceId, workspaceName, gitAvailable, effectiveRepos, platform]);
 
   const clearSelection = useCallback(() => {
     setSelection((prev) => (prev.map.size === 0 ? prev : { map: new Map(), anchor: null }));
@@ -838,24 +881,43 @@ export function FileExplorer({
 
   const rootNodes = childrenByKey[ROOT_KEY];
   const hasAnySelection = selectedMap.size > 0;
-  const noGitRepos = repositories.length === 0;
+  const showRootHead = !isSearchMode && rootScopeTargets.length > 0;
+  const isWorkspaceRootHead = !singleRootRepo && rootScopeTargets.length > 0;
+  const scopeBannerSummary = useMemo(() => {
+    if (reviewRepos.length === 0) return '';
+    const allWorkspace = reviewRepos.every((r) => r.targetKind === 'workspace');
+    if (allWorkspace) {
+      if (reviewRepos.length === 1 && reviewRepos[0].paths.length === 0) {
+        return t('workbench:explorer.currentScopeWholeWorkspace');
+      }
+      return t('workbench:explorer.currentScopeWorkspaceItems', { items: totalScopeItems });
+    }
+    const hasWorkspace = reviewRepos.some((r) => r.targetKind === 'workspace');
+    if (hasWorkspace) {
+      return t('workbench:explorer.currentScopeMixed', {
+        items: totalScopeItems,
+        targets: reviewRepos.length,
+      });
+    }
+    return t('workbench:explorer.currentScopeSummary', {
+      repos: reviewRepos.length,
+      items: totalScopeItems,
+    });
+  }, [reviewRepos, totalScopeItems, t]);
 
   return (
     <div className="explorer-root">
-      {noGitRepos && (
-        <div className="explorer-notice" role="status">
-          <Info size={12} />
-          <span>{t('workbench:explorer.noGitReviewHint')}</span>
-        </div>
-      )}
-
-      {!isSearchMode && singleRootRepo && (
+      {showRootHead && (
         <div className="explorer-ws-head">
-          <FolderGit2 size={13} className="explorer-ic is-repo" />
+          {singleRootRepo ? (
+            <FolderGit2 size={13} className="explorer-ic is-repo" />
+          ) : (
+            <Folder size={13} className="explorer-ic is-dir" />
+          )}
           <span className="explorer-ws-name" title={workspaceName}>
-            {singleRootRepo.displayName}
+            {singleRootRepo ? singleRootRepo.displayName : workspaceName}
           </span>
-          {statuses[singleRootRepo.id]?.branchName && (
+          {singleRootRepo && statuses[singleRootRepo.id]?.branchName && (
             <span className="repo-branch" title={statuses[singleRootRepo.id]?.branchName}>
               <GitBranch size={10} />
               <span>{statuses[singleRootRepo.id]?.branchName}</span>
@@ -864,25 +926,33 @@ export function FileExplorer({
           <span className="spacer" />
           <button
             type="button"
-            className={`explorer-root-scope-btn ${singleRootCoverage === 'exact' ? 'in-scope' : singleRootCoverage === 'partial' ? 'partial' : ''}`}
+            className={`explorer-root-scope-btn ${rootScopeCoverage === 'exact' ? 'in-scope' : rootScopeCoverage === 'partial' ? 'partial' : ''}`}
             title={
-              singleRootCoverage === 'exact'
-                ? t('workbench:explorer.removeRepoFromScope')
-                : t('workbench:explorer.addWholeRepoToScope')
+              isWorkspaceRootHead
+                ? rootScopeCoverage === 'exact'
+                  ? t('workbench:explorer.removeWorkspaceFromScope')
+                  : t('workbench:explorer.addWholeWorkspaceToScope')
+                : rootScopeCoverage === 'exact'
+                  ? t('workbench:explorer.removeRepoFromScope')
+                  : t('workbench:explorer.addWholeRepoToScope')
             }
             onClick={() => {
-              if (singleRootCoverage === 'exact') {
-                onRemoveScopeTargets(singleRootTargets);
+              if (rootScopeCoverage === 'exact') {
+                onRemoveScopeTargets(rootScopeTargets);
               } else {
-                onAddScopeTargets(singleRootTargets);
+                onAddScopeTargets(rootScopeTargets);
               }
             }}
           >
-            {singleRootCoverage === 'exact' ? <Check size={11} /> : <Plus size={11} />}
+            {rootScopeCoverage === 'exact' ? <Check size={11} /> : <Plus size={11} />}
             <span>
-              {singleRootCoverage === 'exact'
-                ? t('workbench:explorer.wholeRepoInScope')
-                : t('workbench:explorer.addWholeRepo')}
+              {isWorkspaceRootHead
+                ? rootScopeCoverage === 'exact'
+                  ? t('workbench:explorer.wholeWorkspaceInScope')
+                  : t('workbench:explorer.addWholeWorkspace')
+                : rootScopeCoverage === 'exact'
+                  ? t('workbench:explorer.wholeRepoInScope')
+                  : t('workbench:explorer.addWholeRepo')}
             </span>
           </button>
         </div>
@@ -1020,12 +1090,7 @@ export function FileExplorer({
             title={t('workbench:explorer.viewCurrentScopeTitle')}
           >
             <ShieldCheck size={13} />
-            <span className="explorer-scope-banner-text">
-              {t('workbench:explorer.currentScopeSummary', {
-                repos: reviewRepos.length,
-                items: totalScopeItems,
-              })}
-            </span>
+            <span className="explorer-scope-banner-text">{scopeBannerSummary}</span>
             <span className="spacer" />
             <span className="explorer-scope-banner-cta">{t('workbench:explorer.viewScope')}</span>
           </button>
@@ -1192,9 +1257,7 @@ export function FileExplorer({
       ? t('workbench:explorer.ignoredNotReviewable')
       : node.symlink
         ? t('workbench:explorer.symlinkNotReviewable')
-        : noGitRepos
-          ? t('workbench:explorer.noGitReviewHint')
-          : t('workbench:explorer.outsideRepoNotReviewable');
+        : t('workbench:explorer.outsideRepoNotReviewable');
 
     return (
       <div key={node.pathKey} className="explorer-node-wrap">

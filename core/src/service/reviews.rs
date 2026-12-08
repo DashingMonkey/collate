@@ -6,6 +6,270 @@ use crate::{
 use std::collections::{BTreeMap, HashSet};
 
 impl Service {
+    /// 计算工作空间审查时需要隔离的已登记子仓库相对路径（`/` 分隔）。
+    ///
+    /// - 本机无可用 Git 时返回空：允许用户将整个目录（含历史曾登记的仓库目录）按普通文件夹降级审查。
+    /// - 本机 Git 可用时 fail-closed：数据库或登记路径读取失败直接向上传播，绝不静默放开隔离边界；
+    ///   若 `reject_root_repo == true` 且工作空间根目录自身已登记为 Git 仓库，则拒绝以普通文件夹模式绕过 `.gitignore`。
+    fn workspace_excluded_subdirs(
+        &self,
+        ws: &str,
+        ws_root: &Path,
+        reject_root_repo: bool,
+    ) -> Result<Vec<String>> {
+        if self.git_optional().is_none() {
+            return Ok(Vec::new());
+        }
+        let ws_root_canon = ws_root.canonicalize().ok();
+        let repos = self.repositories(ws)?;
+        let mut excluded = Vec::new();
+        for repo in repos {
+            let repo_root = Git::paths(&self.store, &repo.id)?.root;
+            let is_same_root = repo_root == ws_root
+                || ws_root_canon
+                    .as_ref()
+                    .is_some_and(|ws_c| repo_root.canonicalize().ok().as_ref() == Some(ws_c));
+            if is_same_root {
+                if reject_root_repo {
+                    return Err(AppError::i18n(
+                        "INVALID_ARGUMENT",
+                        "reviews.workspaceRootIsGitRepo",
+                        "当前工作空间根目录本身是 Git 仓库，请使用仓库审查模式",
+                    ));
+                }
+                continue;
+            }
+            if let Ok(rel) = repo_root.strip_prefix(ws_root) {
+                let norm = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string();
+                if !norm.is_empty() {
+                    excluded.push(norm);
+                }
+            }
+        }
+        excluded.sort();
+        excluded.dedup();
+        Ok(excluded)
+    }
+
+    /// 优先使用审查创建时冻结在 context manifest 中的 `excludedSubdirs`；
+    /// 仅对缺少该字段的历史记录回退到动态查询（同样 fail-closed），防止审查中途 Git 状态变化改写隔离边界。
+    fn scope_excluded_subdirs(
+        &self,
+        scope: &Value,
+        repo_id: &str,
+        ws_root: &Path,
+    ) -> Result<Vec<String>> {
+        if let Some(arr) = scope.get("excludedSubdirs").and_then(Value::as_array) {
+            let mut list: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            list.sort();
+            list.dedup();
+            return Ok(list);
+        }
+        self.workspace_excluded_subdirs(repo_id, ws_root, false)
+    }
+
+    fn list_workspace_paths(
+        &self,
+        ws: &str,
+        excluded_subdirs: &[String],
+        prefixes: &[String],
+    ) -> Result<(Vec<Vec<u8>>, bool)> {
+        const MAX_WORKSPACE_DIRS: usize = 10_000;
+        const MAX_WORKSPACE_FILES: usize = 50_000;
+        let root = self.workspace_root(ws)?;
+        let capability = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+        let mut queue: VecDeque<(PathBuf, Vec<u8>)> =
+            VecDeque::from([(PathBuf::new(), Vec::new())]);
+        let mut visited_dirs = 0usize;
+        let mut paths: Vec<Vec<u8>> = Vec::new();
+        let mut truncated = false;
+
+        while let Some((rel_dir, rel_prefix)) = queue.pop_front() {
+            if visited_dirs >= MAX_WORKSPACE_DIRS || paths.len() >= MAX_WORKSPACE_FILES {
+                truncated = true;
+                break;
+            }
+            visited_dirs += 1;
+            let is_root = rel_dir.as_os_str().is_empty();
+            let read_target = if is_root {
+                Path::new(".")
+            } else {
+                rel_dir.as_path()
+            };
+            let entries = match capability.read_dir(read_target) {
+                Ok(iter) => iter,
+                Err(err) if is_root => return Err(err.into()),
+                Err(_) => {
+                    truncated = true;
+                    continue;
+                }
+            };
+            let mut subdirs: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            let mut hit_file_limit = false;
+            for entry_res in entries {
+                let Ok(entry) = entry_res else {
+                    truncated = true;
+                    continue;
+                };
+                let file_name = entry.file_name();
+                if is_vcs_metadata_dir(&file_name) {
+                    continue;
+                }
+                let Ok(ty) = entry.file_type() else {
+                    truncated = true;
+                    continue;
+                };
+                if ty.is_symlink() {
+                    continue;
+                }
+                let rel_path = if is_root {
+                    PathBuf::from(&file_name)
+                } else {
+                    rel_dir.join(&file_name)
+                };
+                let name_bytes = raw(&file_name);
+                let mut rel_bytes = Vec::with_capacity(
+                    rel_prefix.len() + usize::from(!rel_prefix.is_empty()) + name_bytes.len(),
+                );
+                if !rel_prefix.is_empty() {
+                    rel_bytes.extend_from_slice(&rel_prefix);
+                    rel_bytes.push(b'/');
+                }
+                rel_bytes.extend_from_slice(&name_bytes);
+                if ty.is_dir() {
+                    if is_heavy_ignored_cache_dir(&file_name) {
+                        continue;
+                    }
+                    let rel_norm = String::from_utf8_lossy(&rel_bytes);
+                    if !excluded_subdirs.is_empty()
+                        && excluded_subdirs
+                            .iter()
+                            .any(|excl| rel_matches_excluded_subdir(&rel_norm, excl))
+                    {
+                        continue;
+                    }
+                    if !prefixes.is_empty() && !dir_could_match_prefixes(&rel_norm, prefixes) {
+                        continue;
+                    }
+                    subdirs.push((rel_path, rel_bytes));
+                } else if ty.is_file() {
+                    if !prefixes.is_empty() && !path_matches_prefixes(&rel_bytes, prefixes) {
+                        continue;
+                    }
+                    if paths.len() >= MAX_WORKSPACE_FILES {
+                        truncated = true;
+                        hit_file_limit = true;
+                        break;
+                    }
+                    paths.push(rel_bytes);
+                }
+            }
+            if hit_file_limit {
+                break;
+            }
+            subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+            for sub in subdirs {
+                queue.push_back(sub);
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        Ok((paths, truncated))
+    }
+
+    fn resolve_scope_root(&self, scope: &Value, repo_id: &str) -> Result<PathBuf> {
+        if scope["targetKind"].as_str() == Some("workspace") {
+            self.workspace_root(repo_id)
+        } else {
+            Ok(Git::paths(&self.store, repo_id)?.root)
+        }
+    }
+
+    /// 工作空间目录目标的纵深路径护栏：防止复用 files.list 生成的 path_tokens 或 reports.readFile
+    /// 越界读取 VCS 元数据目录、重型依赖缓存目录，或混入同工作空间已由 Git 接管的子仓库内部文件。
+    fn ensure_workspace_path_allowed(
+        &self,
+        scope: &Value,
+        repo_id: &str,
+        ws_root: &Path,
+        path: &[u8],
+    ) -> Result<()> {
+        if scope["targetKind"].as_str() != Some("workspace") {
+            return Ok(());
+        }
+        let rel = safe_relative(path)?;
+        let comps: Vec<&std::ffi::OsStr> = rel
+            .components()
+            .filter_map(|comp| match comp {
+                std::path::Component::Normal(seg) => Some(seg),
+                _ => None,
+            })
+            .collect();
+        if comps.is_empty() {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.fileNotInReportScope",
+                "文件不属于该报告的审查范围",
+            ));
+        }
+        let target_meta = fs::symlink_metadata(ws_root.join(&rel)).ok();
+        // 与 list_workspace_paths 保持一致：工作区模式下拒绝读取符号链接文件，避免泄露链接目标路径。
+        if target_meta
+            .as_ref()
+            .is_some_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.fileNotInReportScope",
+                "文件不属于该报告的审查范围",
+            ));
+        }
+        for (idx, seg) in comps.iter().enumerate() {
+            let is_last = idx + 1 == comps.len();
+            if is_vcs_metadata_dir(seg) {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.fileNotInReportScope",
+                    "文件不属于该报告的审查范围",
+                ));
+            }
+            // 重型缓存目录仅禁止祖先目录段或末段本身为目录的路径，避免误拒与缓存目录同名的普通文件（如 `target`）。
+            if is_heavy_ignored_cache_dir(seg)
+                && (!is_last || target_meta.as_ref().is_some_and(|meta| meta.is_dir()))
+            {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.fileNotInReportScope",
+                    "文件不属于该报告的审查范围",
+                ));
+            }
+        }
+        let excluded_subdirs = self.scope_excluded_subdirs(scope, repo_id, ws_root)?;
+        if !excluded_subdirs.is_empty() {
+            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+            if excluded_subdirs
+                .iter()
+                .any(|excl| rel_matches_excluded_subdir(&rel_norm, excl))
+            {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.fileNotInReportScope",
+                    "文件不属于该报告的审查范围",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn list_repo_paths(
         &self,
         repo: &str,
@@ -62,7 +326,10 @@ impl Service {
         if !["working", "head"].contains(&source) {
             return Err(invalid("source"));
         }
-        let paths = Git::paths(&self.store, repo)?;
+        let target_kind = optional_string(p, "targetKind").unwrap_or("repository");
+        if !["repository", "workspace"].contains(&target_kind) {
+            return Err(invalid("targetKind"));
+        }
         let patterns: Vec<String> = if let Some(arr) = p.get("exclusions").and_then(Value::as_array)
         {
             arr.iter()
@@ -81,28 +348,45 @@ impl Service {
                 })
                 .unwrap_or_default()
         };
-        let git = self.git()?;
-        let head_oid = git.head(&paths.root);
-        if source == "head" && head_oid.is_none() {
-            return value(RepositoryTree {
-                repo_id: repo.into(),
-                source: source.into(),
-                head_oid: None,
-                total_files: 0,
-                excluded_count: 0,
-                directories: vec![],
-            });
-        }
-        let tree_oid = if source == "head" {
-            let head = head_oid.as_deref().unwrap();
-            Some(git.text(
-                &paths.root,
-                &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
-            )?)
+        let (head_oid, all_paths, truncated) = if target_kind == "workspace" {
+            if source != "working" {
+                return Err(AppError::i18n(
+                    "INVALID_ARGUMENT",
+                    "reviews.workspaceNoHead",
+                    "普通文件夹不支持按 HEAD 版本审查，请使用工作区文件",
+                ));
+            }
+            let ws_root = self.workspace_root(repo)?;
+            let excluded_subdirs = self.workspace_excluded_subdirs(repo, &ws_root, true)?;
+            let (listed, truncated) = self.list_workspace_paths(repo, &excluded_subdirs, &[])?;
+            (None, listed, truncated)
         } else {
-            None
+            let paths = Git::paths(&self.store, repo)?;
+            let git = self.git()?;
+            let head_oid = git.head(&paths.root);
+            if source == "head" && head_oid.is_none() {
+                return value(RepositoryTree {
+                    repo_id: repo.into(),
+                    source: source.into(),
+                    head_oid: None,
+                    total_files: 0,
+                    excluded_count: 0,
+                    truncated: false,
+                    directories: vec![],
+                });
+            }
+            let tree_oid = if source == "head" {
+                let head = head_oid.as_deref().unwrap();
+                Some(git.text(
+                    &paths.root,
+                    &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+                )?)
+            } else {
+                None
+            };
+            let listed = self.list_repo_paths(repo, source, tree_oid.as_deref())?;
+            (head_oid, listed, false)
         };
-        let all_paths = self.list_repo_paths(repo, source, tree_oid.as_deref())?;
         let mut total_files = 0u32;
         let mut excluded_count = 0u32;
         let mut dir_counts: BTreeMap<String, u32> = BTreeMap::new();
@@ -132,6 +416,7 @@ impl Service {
             head_oid,
             total_files,
             excluded_count,
+            truncated,
             directories,
         })
     }
@@ -186,7 +471,6 @@ impl Service {
                         None => None,
                     };
                 if optional_string(p, "mode") == Some("codebase") {
-                    let allowed = self.repositories(ws)?;
                     let targets = p["targets"]
                         .as_array()
                         .filter(|a| !a.is_empty() && a.len() <= 100)
@@ -200,7 +484,7 @@ impl Service {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let git = self.git()?;
+                    let mut allowed_repos: Option<Vec<Repository>> = None;
                     let mut seen = HashSet::new();
                     let mut context_repos = Vec::new();
                     let mut manifest_repos = Vec::new();
@@ -210,43 +494,95 @@ impl Service {
                         if !seen.insert(repo_id) {
                             return Err(invalid_i18n("snapshot.duplicateRepo", "重复仓库"));
                         }
-                        let descriptor =
-                            allowed.iter().find(|r| r.id == repo_id).ok_or_else(|| {
-                                AppError::i18n(
-                                    "FORBIDDEN_PATH",
-                                    "snapshot.repoNotInWorkspace",
-                                    "仓库不属于当前工作空间",
-                                )
-                            })?;
+                        let target_kind =
+                            optional_string(target, "targetKind").unwrap_or("repository");
+                        if !["repository", "workspace"].contains(&target_kind) {
+                            return Err(invalid("targetKind"));
+                        }
                         let source = string(target, "source")?;
                         if !["working", "head"].contains(&source) {
                             return Err(invalid("source"));
                         }
                         let prefixes = normalize_dir_prefixes(target.get("paths"))?;
-                        let paths = git.validate_identity(&self.store, repo_id)?;
-                        let head_oid = git.head(&paths.root);
-                        let tree_oid = if let Some(ref head) = head_oid {
-                            git.text(
-                                &paths.root,
-                                &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
-                            )
-                            .ok()
+                        let (
+                            display_name,
+                            head_oid,
+                            tree_oid,
+                            all_paths,
+                            excluded_subdirs,
+                            target_truncated,
+                        ) = if target_kind == "workspace" {
+                            if repo_id != ws {
+                                return Err(AppError::i18n(
+                                    "FORBIDDEN_PATH",
+                                    "snapshot.repoNotInWorkspace",
+                                    "仓库不属于当前工作空间",
+                                ));
+                            }
+                            if source != "working" {
+                                return Err(AppError::i18n(
+                                    "INVALID_ARGUMENT",
+                                    "reviews.workspaceNoHead",
+                                    "普通文件夹不支持按 HEAD 版本审查，请使用工作区文件",
+                                ));
+                            }
+                            let ws_root = self.workspace_root(ws)?;
+                            let ws_name = self.workspace_display_name(ws)?;
+                            let excluded_subdirs =
+                                self.workspace_excluded_subdirs(ws, &ws_root, true)?;
+                            let (listed, truncated) =
+                                self.list_workspace_paths(ws, &excluded_subdirs, &prefixes)?;
+                            (ws_name, None, None, listed, excluded_subdirs, truncated)
                         } else {
-                            None
-                        };
-                        if source == "head" && tree_oid.is_none() {
-                            return Err(AppError::i18n(
-                                "EMPTY_REPOSITORY",
-                                "git.repoEmptyForHead",
-                                format!(
-                                    "仓库 {} 尚无提交，无法按 HEAD 版本审查，请切换为工作区文件",
-                                    descriptor.display_name
-                                ),
+                            let git = self.git()?;
+                            if allowed_repos.is_none() {
+                                allowed_repos = Some(self.repositories(ws)?);
+                            }
+                            let descriptor = allowed_repos
+                                .as_ref()
+                                .unwrap()
+                                .iter()
+                                .find(|r| r.id == repo_id)
+                                .ok_or_else(|| {
+                                    AppError::i18n(
+                                        "FORBIDDEN_PATH",
+                                        "snapshot.repoNotInWorkspace",
+                                        "仓库不属于当前工作空间",
+                                    )
+                                })?;
+                            let paths = git.validate_identity(&self.store, repo_id)?;
+                            let head_oid = git.head(&paths.root);
+                            let tree_oid = if let Some(ref head) = head_oid {
+                                git.text(
+                                    &paths.root,
+                                    &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                            if source == "head" && tree_oid.is_none() {
+                                return Err(AppError::i18n(
+                                        "EMPTY_REPOSITORY",
+                                        "git.repoEmptyForHead",
+                                        format!(
+                                            "仓库 {} 尚无提交，无法按 HEAD 版本审查，请切换为工作区文件",
+                                            descriptor.display_name
+                                        ),
+                                    )
+                                    .with_params([("repo", descriptor.display_name.clone())]));
+                            }
+                            let listed =
+                                self.list_repo_paths(repo_id, source, tree_oid.as_deref())?;
+                            (
+                                descriptor.display_name.clone(),
+                                head_oid,
+                                tree_oid,
+                                listed,
+                                Vec::new(),
+                                false,
                             )
-                            .with_params([("repo", descriptor.display_name.clone())]));
-                        }
-                        let all_paths =
-                            self.list_repo_paths(repo_id, source, tree_oid.as_deref())?;
+                        };
                         let mut matched: Vec<Vec<u8>> = Vec::new();
                         let mut excluded_count = 0usize;
                         let mut dir_counts: BTreeMap<String, u32> = BTreeMap::new();
@@ -299,24 +635,32 @@ impl Service {
                                 |(path, file_count)| json!({"path": path, "fileCount": file_count}),
                             )
                             .collect();
-                        context_repos.push(json!({
-                            "repoId": descriptor.id,
-                            "name": descriptor.display_name,
+                        let mut context_repo = json!({
+                            "repoId": repo_id,
+                            "name": display_name,
+                            "targetKind": target_kind,
                             "source": source,
                             "headOid": head_oid,
                             "treeOid": tree_oid,
                             "paths": prefixes,
                             "fileCount": matched.len(),
                             "excludedCount": excluded_count,
-                        }));
+                            "truncated": target_truncated,
+                        });
+                        if target_kind == "workspace" {
+                            context_repo["excludedSubdirs"] = json!(excluded_subdirs);
+                        }
+                        context_repos.push(context_repo);
                         manifest_repos.push(json!({
-                            "repoId": descriptor.id,
-                            "name": descriptor.display_name,
+                            "repoId": repo_id,
+                            "name": display_name,
+                            "targetKind": target_kind,
                             "source": source,
                             "headOid": head_oid,
                             "paths": prefixes,
                             "totalFiles": matched.len(),
                             "excludedCount": excluded_count,
+                            "truncated": target_truncated,
                             "directories": directories,
                             "sampleFiles": sample_files,
                             "sampleTruncated": matched.len() > 160,
@@ -547,6 +891,8 @@ impl Service {
                         }
                     }
                     if coverage["complete"] == true {
+                        let any_truncated =
+                            repos.iter().any(|r| r["truncated"].as_bool() == Some(true));
                         let expected_total: usize = repos
                             .iter()
                             .filter_map(|r| r["fileCount"].as_u64())
@@ -560,7 +906,11 @@ impl Service {
                             .collect();
                         let omitted_empty =
                             coverage["omitted"].as_array().is_some_and(Vec::is_empty);
-                        if expected_total == 0 || covered.len() < expected_total || !omitted_empty {
+                        if any_truncated
+                            || expected_total == 0
+                            || covered.len() < expected_total
+                            || !omitted_empty
+                        {
                             return Err(invalid_i18n(
                                 "reviews.completeCoverageMismatch",
                                 "完整覆盖声明与证据不一致",
@@ -874,6 +1224,13 @@ impl Service {
                         "文件不属于该报告的审查范围",
                     ));
                 }
+                let workspace_root = if scope["targetKind"].as_str() == Some("workspace") {
+                    let ws_root = self.workspace_root(repo_id)?;
+                    self.ensure_workspace_path_allowed(scope, repo_id, &ws_root, path_bytes)?;
+                    Some(ws_root)
+                } else {
+                    None
+                };
                 let use_tree = scope["source"].as_str() == Some("head")
                     || matches!(
                         context["reviewMode"].as_str(),
@@ -921,7 +1278,10 @@ impl Service {
                         return value(content);
                     }
                 }
-                let root = Git::paths(&self.store, repo_id)?.root;
+                let root = match workspace_root {
+                    Some(ws_root) => ws_root,
+                    None => self.resolve_scope_root(scope, repo_id)?,
+                };
                 let content = if use_tree {
                     let tree = string(scope, "treeOid")?;
                     self.git()?
@@ -929,6 +1289,13 @@ impl Service {
                 } else {
                     self.read_working(&root, path_bytes)?
                 };
+                if scope["targetKind"].as_str() == Some("workspace") && content.mode == "120000" {
+                    return Err(AppError::i18n(
+                        "FORBIDDEN_PATH",
+                        "reviews.fileNotInReportScope",
+                        "文件不属于该报告的审查范围",
+                    ));
+                }
                 value(content)
             }
             _ => Err(invalid("report method")),
@@ -960,18 +1327,54 @@ impl Service {
             })?;
         Ok((task, scope))
     }
-    fn context_paths(&self, repo: &str, scope: &Value, source: &str) -> Result<Vec<Vec<u8>>> {
-        let tree_oid = if source == "working" {
-            None
-        } else {
-            Some(string(scope, "treeOid")?)
-        };
-        let mut paths = self.list_repo_paths(repo, source, tree_oid)?;
+    fn context_paths(
+        &self,
+        repo: &str,
+        scope: &Value,
+        source: &str,
+        extra_prefix: Option<&str>,
+    ) -> Result<(Vec<Vec<u8>>, bool)> {
         let scope_prefixes = scope_dir_prefixes(scope);
+        let (mut paths, truncated) = if scope["targetKind"].as_str() == Some("workspace") {
+            let ws_root = self.workspace_root(repo)?;
+            let excluded_subdirs = self.scope_excluded_subdirs(scope, repo, &ws_root)?;
+            let walk_prefixes: Vec<String> = if let Some(extra) = extra_prefix {
+                if scope_prefixes.is_empty() {
+                    vec![extra.to_string()]
+                } else {
+                    let narrowed: Vec<String> = scope_prefixes
+                        .iter()
+                        .filter_map(|sp| {
+                            if rel_matches_prefix(extra, sp) {
+                                Some(extra.to_string())
+                            } else if rel_matches_prefix(sp, extra) {
+                                Some(sp.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if narrowed.is_empty() {
+                        return Ok((Vec::new(), false));
+                    }
+                    narrowed
+                }
+            } else {
+                scope_prefixes.clone()
+            };
+            self.list_workspace_paths(repo, &excluded_subdirs, &walk_prefixes)?
+        } else {
+            let tree_oid = if source == "working" {
+                None
+            } else {
+                Some(string(scope, "treeOid")?)
+            };
+            (self.list_repo_paths(repo, source, tree_oid)?, false)
+        };
         if !scope_prefixes.is_empty() {
             paths.retain(|p| path_matches_prefixes(p, &scope_prefixes));
         }
-        Ok(paths)
+        Ok((paths, truncated))
     }
     pub(super) fn context_method(&self, method: &str, p: &Value) -> Result<Value> {
         let (task, scope) = self.context_scope(p)?;
@@ -992,6 +1395,13 @@ impl Service {
                 "FORBIDDEN_PATH",
                 "reviews.commitReviewNoWorking",
                 "历史提交审查不读取当前工作区未提交文件，请使用 index（提交树）源",
+            ));
+        }
+        if scope["targetKind"].as_str() == Some("workspace") && raw_source != "working" {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.workspaceNoHead",
+                "普通文件夹不支持按 HEAD 版本审查，请使用工作区文件",
             ));
         }
         if review_mode == "codebase"
@@ -1017,7 +1427,8 @@ impl Service {
         let evidence_source_label = evidence_source_label(&scope, source);
         let extra_prefix = normalize_optional_prefix(optional_string(p, "prefix"))?;
         if method == "context.list" {
-            let mut paths = self.context_paths(repo, &scope, source)?;
+            let (mut paths, paths_truncated) =
+                self.context_paths(repo, &scope, source, extra_prefix.as_deref())?;
             if let Some(ref pref) = extra_prefix {
                 let single = vec![pref.clone()];
                 paths.retain(|item| path_matches_prefixes(item, &single));
@@ -1043,6 +1454,7 @@ impl Service {
                 "items": items,
                 "nextOffset": if offset + 200 < total { Some(offset + 200) } else { None },
                 "totalFiles": total,
+                "truncated": paths_truncated,
                 "source": reported_source,
             }));
         }
@@ -1082,7 +1494,7 @@ impl Service {
                 }
             }
 
-            let root = Git::paths(&self.store, repo)?.root;
+            let root = self.resolve_scope_root(&scope, repo)?;
             let mut matches = Vec::new();
             let mut examined = 0usize;
 
@@ -1233,7 +1645,8 @@ impl Service {
                 // working 源保留 cap-std 目录能力边界，提升扫描上限至 5000 文件 + 5 秒预算，并统一忽略大小写。
                 const WORKING_SEARCH_MAX_FILES: usize = 5_000;
                 const WORKING_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
-                let mut paths = self.context_paths(repo, &scope, source)?;
+                let (mut paths, paths_truncated) =
+                    self.context_paths(repo, &scope, source, extra_prefix.as_deref())?;
                 if let Some(ref pref) = extra_prefix {
                     let single = vec![pref.clone()];
                     paths.retain(|item| path_matches_prefixes(item, &single));
@@ -1329,7 +1742,7 @@ impl Service {
                         break;
                     }
                 }
-                examined == total
+                examined == total && !paths_truncated
             };
             return Ok(json!({
                 "matches": matches,
@@ -1382,6 +1795,10 @@ impl Service {
                 "文件被本次任务的发送规则排除",
             ));
         }
+        if scope["targetKind"].as_str() == Some("workspace") {
+            let ws_root = self.workspace_root(repo)?;
+            self.ensure_workspace_path_allowed(scope, repo, &ws_root, &path)?;
+        }
         let existing: Option<(String, String)> = self
             .store
             .db
@@ -1397,7 +1814,7 @@ impl Service {
             let mode = meta["mode"].as_str().unwrap_or("unknown").to_string();
             (hash, mode, bytes)
         } else {
-            let root = Git::paths(&self.store, repo)?.root;
+            let root = self.resolve_scope_root(scope, repo)?;
             let stored = if source == "working" {
                 Git::working_file_persisted(&self.store, &root, &path)?
             } else {
@@ -1416,6 +1833,13 @@ impl Service {
                     "totalLines": 0,
                     "truncated": false,
                 }));
+            }
+            if scope["targetKind"].as_str() == Some("workspace") && stored.mode == "120000" {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.fileNotInReportScope",
+                    "文件不属于该报告的审查范围",
+                ));
             }
             if stored.binary || stored.kind == "gitlink" {
                 return Err(AppError::i18n(
@@ -1571,6 +1995,10 @@ impl Service {
                 "文件被本次任务的发送规则排除",
             ));
         }
+        if scope["targetKind"].as_str() == Some("workspace") {
+            let ws_root = self.workspace_root(repo)?;
+            self.ensure_workspace_path_allowed(scope, repo, &ws_root, &path)?;
+        }
         let existing:Option<(String,String)>=self.store.db.query_row("SELECT digest,metadata_json FROM context_evidence WHERE review_id=?1 AND repo_id=?2 AND path_key=?3 AND source=?4",params![review,repo,key,source],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((hash, metadata)) = existing {
             let bytes = self.store.read_blob(&hash)?;
@@ -1582,13 +2010,20 @@ impl Service {
             content.blob_id = Some(hash);
             return Ok(content);
         }
-        let root = Git::paths(&self.store, repo)?.root;
+        let root = self.resolve_scope_root(scope, repo)?;
         let mut content = if source == "working" {
             self.read_working(&root, &path)?
         } else {
             self.git()?
                 .tree_file(&self.store, &root, string(scope, "treeOid")?, &path)?
         };
+        if scope["targetKind"].as_str() == Some("workspace") && content.mode == "120000" {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.fileNotInReportScope",
+                "文件不属于该报告的审查范围",
+            ));
+        }
         if content.truncated {
             return Err(AppError::i18n(
                 "CONTENT_LIMIT",
@@ -1784,14 +2219,48 @@ fn scope_dir_prefixes(scope: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn rel_matches_prefix(rel_norm: &str, prefix: &str) -> bool {
+    if cfg!(windows) {
+        let rel_l = rel_norm.to_lowercase();
+        let pref_l = prefix.to_lowercase();
+        rel_l == pref_l
+            || (rel_l.starts_with(pref_l.as_str())
+                && rel_l.as_bytes().get(pref_l.len()) == Some(&b'/'))
+    } else {
+        rel_norm == prefix
+            || (rel_norm.starts_with(prefix)
+                && rel_norm.as_bytes().get(prefix.len()) == Some(&b'/'))
+    }
+}
+
+/// 工作空间隔离边界（已登记子仓库）的前缀匹配：在 Windows 与 macOS 默认大小写不敏感文件系统上
+/// 做大小写折叠，避免通过 `Repo/secret.txt` 等变体大小写绕过子仓库隔离。
+fn rel_matches_excluded_subdir(rel_norm: &str, prefix: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        let rel_l = rel_norm.to_lowercase();
+        let pref_l = prefix.to_lowercase();
+        rel_l == pref_l
+            || (rel_l.starts_with(pref_l.as_str())
+                && rel_l.as_bytes().get(pref_l.len()) == Some(&b'/'))
+    } else {
+        rel_norm == prefix
+            || (rel_norm.starts_with(prefix)
+                && rel_norm.as_bytes().get(prefix.len()) == Some(&b'/'))
+    }
+}
+
+fn dir_could_match_prefixes(dir_norm: &str, prefixes: &[String]) -> bool {
+    prefixes
+        .iter()
+        .any(|p| rel_matches_prefix(dir_norm, p) || rel_matches_prefix(p, dir_norm))
+}
+
 fn path_matches_prefixes(path: &[u8], prefixes: &[String]) -> bool {
     if prefixes.is_empty() {
         return true;
     }
     let norm = String::from_utf8_lossy(path).replace('\\', "/");
-    prefixes.iter().any(|p| {
-        norm == *p || (norm.starts_with(p.as_str()) && norm.as_bytes().get(p.len()) == Some(&b'/'))
-    })
+    prefixes.iter().any(|p| rel_matches_prefix(&norm, p))
 }
 
 fn excluded(task: &Value, path: &[u8]) -> bool {

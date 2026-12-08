@@ -115,6 +115,7 @@
     "limitationMaxToolsZeroCodebase": "Tool calls were disabled (maxToolCalls = 0); only directory structure and sample file manifest were provided without reading file contents.",
     "limitationReadFiles": "The model inspected {{read}} of {{total}} files in scope via read-only tools ({{calls}} tool calls).",
     "limitationExcludedFiles": "{{count}} additional files were excluded from scope by exclusion rules.",
+    "limitationScopeTruncated": "The target folder exceeded traversal limits or contained unreadable subdirectories; the file manifest was truncated and does not cover all files.",
     "limitationMaxToolsZeroDiff": "Tool calls were disabled (maxToolCalls = 0); only the changed file manifest was provided without fetching diffs.",
     "limitationFetchedDiffs": "The model fetched diffs for {{fetched}} of {{total}} files via read-only tools ({{calls}} tool calls).",
     "limitationOmittedDiffs": "{{count}} files had no diff provided due to exclusion rules or non-text content.",

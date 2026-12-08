@@ -5,6 +5,7 @@ import type {
   AppError,
   ChangeEntry,
   CodebaseReviewSelection,
+  CodebaseTargetKind,
   ColorTheme,
   GitOperation,
   ModelSelection,
@@ -493,7 +494,16 @@ export function reportTitle(
 ): string {
   const kind = reportKind(report);
   if (kind === 'commit') return t ? t('workbench:report.titleCommit') : '历史提交审查报告';
-  if (kind === 'codebase') return t ? t('workbench:report.titleCodebase') : '仓库代码审查报告';
+  if (kind === 'codebase') {
+    const target = reportTargetMeta(report);
+    const workspaceOnly = Boolean(
+      target?.items.length && target.items.every((item) => item.targetKind === 'workspace'),
+    );
+    if (workspaceOnly) {
+      return t ? t('workbench:report.titleWorkspaceCode') : '代码审查报告';
+    }
+    return t ? t('workbench:report.titleCodebase') : '仓库代码审查报告';
+  }
   return t ? t('workbench:report.titleStaged') : '暂存代码审查报告';
 }
 
@@ -1498,7 +1508,8 @@ export function findScopeOverflowRepo(
 export interface ExplorerScopeTarget {
   repoId: string;
   repoName: string;
-  /** 仓库内相对路径；空字符串表示整个仓库。 */
+  targetKind?: CodebaseTargetKind;
+  /** 目标内相对路径；空字符串表示整个仓库或整个工作空间。 */
   path: string;
   kind: 'repo' | 'dir' | 'file';
 }
@@ -1583,25 +1594,54 @@ export function findRepoAtWorkspaceDir(
  * - 单仓工作区或仓库内部节点：解析到最长前缀匹配仓库（正确处理嵌套仓库/子模块）；
  * - 多仓工作区中的仓库根目录：解析为整个仓库 (`kind: 'repo', path: ''`)；
  * - 包裹多个子仓库的上级容器目录：解析为所包含的全部子仓库；
- * - 不属于任何已发现 Git 仓库的外部文件/目录：返回空数组（仍可只读预览，不参与 Git 仓审查）。
+ * - 位于普通目录（无 Git 仓库、Git 不可用或位于已发现子仓库之外）且提供了 `workspaceId` 时：
+ *   解析为工作空间目录目标 (`targetKind: 'workspace'`)，支持无 Git 场景下直接按文件/文件夹审查。
  */
 export function resolveWorkspaceNodeTargets(params: {
   workspaceRoot: string;
+  workspaceId?: string;
+  workspaceName?: string;
+  gitAvailable?: boolean;
   repositories: readonly Repository[];
   displayPath: string;
   isDirectory: boolean;
   platform?: string;
 }): ExplorerScopeTarget[] {
-  const { workspaceRoot, repositories, displayPath, isDirectory, platform } = params;
-  if (!workspaceRoot || repositories.length === 0) return [];
+  const {
+    workspaceRoot,
+    workspaceId,
+    workspaceName,
+    gitAvailable = true,
+    repositories,
+    displayPath,
+    isDirectory,
+    platform,
+  } = params;
+  if (!workspaceRoot) return [];
   const rel = normalizeRelPath(displayPath);
   const ci = platform === 'win32';
+  const effectiveRepos = gitAvailable ? repositories : [];
   const mapped: Array<{ repo: Repository; prefix: string }> = [];
-  for (const repo of repositories) {
+  for (const repo of effectiveRepos) {
     const prefix = repoPrefixInWorkspace(workspaceRoot, repo.rootDisplayPath, platform);
     if (prefix !== null) mapped.push({ repo, prefix });
   }
-  if (mapped.length === 0) return [];
+  if (mapped.length === 0) {
+    if (!workspaceId) return [];
+    const name = workspaceName || workspaceId;
+    if (!rel) {
+      return [{ repoId: workspaceId, repoName: name, targetKind: 'workspace', path: '', kind: 'repo' }];
+    }
+    return [
+      {
+        repoId: workspaceId,
+        repoName: name,
+        targetKind: 'workspace',
+        path: rel,
+        kind: isDirectory ? 'dir' : 'file',
+      },
+    ];
+  }
   if (!rel) {
     return mapped.map(({ repo }) => ({
       repoId: repo.id,
@@ -1646,6 +1686,18 @@ export function resolveWorkspaceNodeTargets(params: {
         kind: 'repo',
       }));
     }
+  }
+
+  if (workspaceId) {
+    return [
+      {
+        repoId: workspaceId,
+        repoName: workspaceName || workspaceId,
+        targetKind: 'workspace',
+        path: rel,
+        kind: isDirectory ? 'dir' : 'file',
+      },
+    ];
   }
 
   return [];
@@ -1701,7 +1753,7 @@ export function mergeScopePaths(
   return { paths, pathKinds };
 }
 
-/** 将文件浏览器选中的一组目标合并进代码库审查范围（保持同仓路径互不重叠）。 */
+/** 将文件浏览器选中的一组目标合并进代码库审查范围（保持同目标路径互不重叠）。 */
 export function addScopeTargets(
   current: readonly CodebaseReviewSelection[],
   targets: readonly ExplorerScopeTarget[],
@@ -1710,13 +1762,25 @@ export function addScopeTargets(
   if (targets.length === 0) return [...current];
   const byRepo = new Map<
     string,
-    { repoName: string; whole: boolean; items: { path: string; kind: 'dir' | 'file' }[] }
+    {
+      repoName: string;
+      targetKind?: CodebaseTargetKind;
+      whole: boolean;
+      items: { path: string; kind: 'dir' | 'file' }[];
+    }
   >();
   for (const t of targets) {
     let bucket = byRepo.get(t.repoId);
     if (!bucket) {
-      bucket = { repoName: t.repoName, whole: false, items: [] };
+      bucket = {
+        repoName: t.repoName,
+        ...(t.targetKind ? { targetKind: t.targetKind } : {}),
+        whole: false,
+        items: [],
+      };
       byRepo.set(t.repoId, bucket);
+    } else if (!bucket.targetKind && t.targetKind) {
+      bucket.targetKind = t.targetKind;
     }
     const norm = normalizeRelPath(t.path);
     if (t.kind === 'repo' || !norm) {
@@ -1737,21 +1801,41 @@ export function addScopeTargets(
     const idx = next.findIndex((item) => item.repoId === repoId);
     if (idx < 0) {
       if (bucket.whole) {
-        next.push({ repoId, repoName: bucket.repoName, paths: [], pathKinds: {} });
+        next.push({
+          repoId,
+          repoName: bucket.repoName,
+          ...(bucket.targetKind ? { targetKind: bucket.targetKind } : {}),
+          paths: [],
+          pathKinds: {},
+        });
       } else {
         const merged = mergeScopePaths([], undefined, bucket.items, platform);
-        next.push({ repoId, repoName: bucket.repoName, paths: merged.paths, pathKinds: merged.pathKinds });
+        next.push({
+          repoId,
+          repoName: bucket.repoName,
+          ...(bucket.targetKind ? { targetKind: bucket.targetKind } : {}),
+          paths: merged.paths,
+          pathKinds: merged.pathKinds,
+        });
       }
       continue;
     }
     const existing = next[idx];
+    const resolvedKind = existing.targetKind ?? bucket.targetKind;
     if (bucket.whole || existing.paths.length === 0) {
-      next[idx] = { repoId, repoName: existing.repoName, paths: [], pathKinds: {} };
+      next[idx] = {
+        repoId,
+        repoName: existing.repoName,
+        ...(resolvedKind ? { targetKind: resolvedKind } : {}),
+        paths: [],
+        pathKinds: {},
+      };
     } else {
       const merged = mergeScopePaths(existing.paths, existing.pathKinds, bucket.items, platform);
       next[idx] = {
         repoId,
         repoName: existing.repoName,
+        ...(resolvedKind ? { targetKind: resolvedKind } : {}),
         paths: merged.paths,
         pathKinds: merged.pathKinds,
       };

@@ -163,11 +163,12 @@ CREATE TABLE review_snapshots (
   FOREIGN KEY(snapshot_id,repo_id) REFERENCES snapshots(id,repo_id) ON DELETE RESTRICT
 );
 CREATE INDEX review_snapshots_snapshot ON review_snapshots(snapshot_id);
--- 审查实际读到的上下文证据，按 (review, repo, path, source) 去重。
+-- 审查实际读到的上下文证据，按 (review, target, path, source) 去重。
+-- repo_id 为多态目标标识（Git 仓库 ID 或工作空间 ID），由 service 在事务中校验。
 CREATE TABLE context_evidence (
   id TEXT PRIMARY KEY,
   review_id TEXT NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
-  repo_id TEXT NOT NULL REFERENCES repositories(id),
+  repo_id TEXT NOT NULL,
   path_key TEXT NOT NULL,
   source TEXT NOT NULL,
   digest TEXT NOT NULL REFERENCES blobs(digest),

@@ -60,6 +60,7 @@ export interface WorkspaceUI {
   showIgnored: boolean;
   skillId: string;
 }
+export type PersistedWorkspaceUI = Partial<WorkspaceUI>;
 export interface EditorDraft {
   text: string;
   version: number;
@@ -86,6 +87,7 @@ export const defaultWorkspaceUi: WorkspaceUI = {
 };
 export function resolveWorkspaceUi(
   saved?: (Partial<WorkspaceUI> & { width?: number }) | undefined,
+  fallbackSidebar: WorkspaceUI['sidebar'] = defaultWorkspaceUi.sidebar,
 ): WorkspaceUI {
   // 旧版本只有一个共用宽度，读取时迁移到左栏，避免升级后回到默认值。
   const legacy = saved && typeof saved.width === 'number' ? saved.width : undefined;
@@ -104,7 +106,7 @@ export function resolveWorkspaceUi(
         ? rawSidebar === 'explorer'
           ? 'commit'
           : rawSidebar
-        : defaultWorkspaceUi.sidebar,
+        : fallbackSidebar,
     collapsed: saved?.collapsed ?? defaultWorkspaceUi.collapsed,
     leftWidth: saved?.leftWidth ?? legacy ?? defaultWorkspaceUi.leftWidth,
     rightWidth: saved?.rightWidth ?? defaultWorkspaceUi.rightWidth,
@@ -142,7 +144,7 @@ interface State {
   resolvedLocale: ResolvedLocale;
   aiLanguage: AiLanguagePreference;
   soundEnabled: boolean;
-  workspaceUi: Record<string, WorkspaceUI>;
+  workspaceUi: Record<string, PersistedWorkspaceUI>;
   drafts: Record<string, EditorDraft>;
   tasks: Record<string, Task[]>;
   sessionFailures: Record<string, Task>;
@@ -275,14 +277,76 @@ function sanitizePersistedDrafts(raw: unknown): Record<string, EditorDraft> {
   return cleaned;
 }
 
-function sanitizePersistedWorkspaceUi(raw: unknown): Record<string, WorkspaceUI> {
-  if (!isPlainRecord(raw)) return {};
-  const cleaned: Record<string, WorkspaceUI> = {};
-  for (const [workspaceId, item] of Object.entries(raw)) {
-    if (!isPlainRecord(item)) continue;
-    cleaned[workspaceId] = resolveWorkspaceUi(item as Partial<WorkspaceUI> & { width?: number });
+function sanitizePersistedWorkspaceUiEntry(raw: Record<string, unknown>): PersistedWorkspaceUI {
+  const cleaned: PersistedWorkspaceUI = {};
+  if (raw.phase === 'staging' || raw.phase === 'review' || raw.phase === 'commit') {
+    cleaned.phase = raw.phase;
+  }
+  const rawSidebar = raw.sidebar;
+  if (
+    rawSidebar === 'files' ||
+    rawSidebar === 'explorer' ||
+    rawSidebar === 'commit' ||
+    rawSidebar === 'history' ||
+    rawSidebar === 'reports'
+  ) {
+    cleaned.sidebar = rawSidebar === 'explorer' ? 'commit' : rawSidebar;
+  }
+  if (typeof raw.collapsed === 'boolean') {
+    cleaned.collapsed = raw.collapsed;
+  }
+  const legacyWidth = typeof raw.width === 'number' && Number.isFinite(raw.width) ? raw.width : undefined;
+  if (typeof raw.leftWidth === 'number' && Number.isFinite(raw.leftWidth)) {
+    cleaned.leftWidth = raw.leftWidth;
+  } else if (legacyWidth !== undefined) {
+    cleaned.leftWidth = legacyWidth;
+  }
+  if (typeof raw.rightWidth === 'number' && Number.isFinite(raw.rightWidth)) {
+    cleaned.rightWidth = raw.rightWidth;
+  }
+  if (typeof raw.composerHeight === 'number' && Number.isFinite(raw.composerHeight)) {
+    cleaned.composerHeight = Math.max(COMPOSER_MIN_HEIGHT, Math.round(raw.composerHeight));
+  }
+  if (typeof raw.showIgnored === 'boolean') {
+    cleaned.showIgnored = raw.showIgnored;
+  }
+  if (typeof raw.skillId === 'string') {
+    cleaned.skillId = raw.skillId === 'builtin:multi-agent' ? '' : raw.skillId;
   }
   return cleaned;
+}
+
+export function sanitizePersistedWorkspaceUi(raw: unknown): Record<string, PersistedWorkspaceUI> {
+  if (!isPlainRecord(raw)) return {};
+  const cleaned: Record<string, PersistedWorkspaceUI> = {};
+  for (const [workspaceId, item] of Object.entries(raw)) {
+    if (!isPlainRecord(item)) continue;
+    cleaned[workspaceId] = sanitizePersistedWorkspaceUiEntry(item);
+  }
+  return cleaned;
+}
+
+export function defaultSidebarForWorkspace(
+  state: Pick<
+    State,
+    'capabilities' | 'workspaces' | 'activeId' | 'repositories' | 'repoLists' | 'reposLoading'
+  >,
+  workspaceId = state.activeId,
+): WorkspaceUI['sidebar'] {
+  if (!state.capabilities?.git) return 'files';
+  if (workspaceId === state.activeId) {
+    const activeWorkspace = state.workspaces.find((w) => w.id === workspaceId);
+    const activeReposLoaded = Boolean(workspaceId && workspaceId in state.repoLists);
+    const knownHasGitRepos =
+      state.reposLoading || !activeReposLoaded
+        ? (activeWorkspace?.repositoryIds.length ?? 0) > 0
+        : state.repositories.length > 0;
+    return knownHasGitRepos ? 'commit' : 'files';
+  }
+  const list = state.repoLists[workspaceId];
+  if (list) return list.length > 0 ? 'commit' : 'files';
+  const ws = state.workspaces.find((w) => w.id === workspaceId);
+  return (ws?.repositoryIds.length ?? 0) > 0 ? 'commit' : 'files';
 }
 /** 同一提示 1.2s 内重复触发视为轮询抖动，不重排、不累加计数。 */
 const TOAST_QUIET_MS = 1200;
@@ -393,14 +457,17 @@ export const useApp = create<State>((set, get) => ({
     });
   },
   setBusy: (key, value) => set((s) => ({ busy: { ...s.busy, [key]: value } })),
-  ui: () =>
-    resolveWorkspaceUi(get().workspaceUi[get().activeId] as (WorkspaceUI & { width?: number }) | undefined),
+  ui: () => {
+    const s = get();
+    return resolveWorkspaceUi(s.workspaceUi[s.activeId], defaultSidebarForWorkspace(s, s.activeId));
+  },
   setUi: (patch) => {
     if (!get().activeId) return;
+    // 仅合并显式修改的字段，避免把默认 sidebar='commit' 提前写入无 Git 工作空间的持久化状态。
     set((s) => ({
       workspaceUi: {
         ...s.workspaceUi,
-        [s.activeId]: { ...defaultWorkspaceUi, ...s.workspaceUi[s.activeId], ...patch },
+        [s.activeId]: { ...s.workspaceUi[s.activeId], ...patch },
       },
     }));
     schedulePersist();
@@ -786,6 +853,7 @@ export const useApp = create<State>((set, get) => ({
       const nextTheme = resolveTheme(saved.theme);
       const nextAccent = resolveAccent(saved.accent);
       syncDocumentAppearance(nextTheme, nextAccent);
+      const cachedRepos = nextActiveId ? get().repoLists[nextActiveId] : undefined;
       set({
         capabilities,
         workspaces,
@@ -804,12 +872,18 @@ export const useApp = create<State>((set, get) => ({
         multiModelEnabled: nextMultiEnabled,
         selectedModels: nextSelectedModels,
         activeId: nextActiveId,
+        repositories: cachedRepos ?? [],
+        reposLoading: Boolean(nextActiveId && !cachedRepos),
         workspaceUi: sanitizePersistedWorkspaceUi(savedUi.workspaces),
         drafts: sanitizePersistedDrafts(savedUi.drafts),
         ready: true,
       });
       if (nextActiveId) {
-        await get().refresh();
+        try {
+          await get().refresh();
+        } finally {
+          if (get().activeId === nextActiveId) set({ reposLoading: false });
+        }
       }
     } catch (error) {
       set({ ready: true });
@@ -1024,7 +1098,14 @@ export const useApp = create<State>((set, get) => ({
           ttl: 12000,
         },
       );
-    if (result.error) get().setError(result.error);
+    const openErrCode =
+      typeof result.error === 'object' &&
+      result.error !== null &&
+      'code' in result.error &&
+      typeof (result.error as { code?: unknown }).code === 'string'
+        ? (result.error as { code: string }).code
+        : '';
+    if (result.error && !isGitUnavailable(openErrCode)) get().setError(result.error);
   },
   activate: async (activeId) => {
     const claim = await call(window.collate.workspace.activate({ workspaceId: activeId }));

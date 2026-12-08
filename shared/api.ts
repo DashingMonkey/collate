@@ -4,6 +4,7 @@ import type {
   AccentTheme,
   AppEvent,
   Capabilities,
+  CodebaseTargetKind,
   ColorTheme,
   CommitDetail,
   Content,
@@ -41,7 +42,12 @@ type RepoParams = { repoId: string };
 type WorkspaceParams = { workspaceId: string };
 type StageTarget = { pathKey: string; oldPathKey?: string };
 type OpParams = { repoId: string; operationId: string };
-type CodebaseTarget = { repoId: string; source: 'working' | 'head'; paths?: string[] };
+type CodebaseTarget = {
+  repoId: string;
+  source: 'working' | 'head';
+  targetKind?: CodebaseTargetKind;
+  paths?: string[];
+};
 type ReviewTarget = { repoId: string } | { repoId: string; commitOid: string } | CodebaseTarget;
 type SettingKey = 'shell' | 'workspaceUi' | 'consistencyMode' | 'exclusions';
 
@@ -65,7 +71,7 @@ export interface ParamsMap {
   'workspace.reveal': WorkspaceParams;
   'repository.list': WorkspaceParams;
   'repository.discover': WorkspaceParams;
-  'repository.tree': RepoParams & { source: 'working' | 'head' };
+  'repository.tree': RepoParams & { source: 'working' | 'head'; targetKind?: CodebaseTargetKind };
   'files.list': WorkspaceParams & { pathKey?: string; showIgnored: boolean };
   'files.search': WorkspaceParams & { query: string; showIgnored: boolean; limit?: number };
   'files.read': WorkspaceParams & { pathKey: string };

@@ -6,6 +6,15 @@ const mockCollate = {
   initialLocale: 'zh-CN',
   initialTheme: 'light',
   initialAccent: 'blue',
+  app: {
+    capabilities: vi.fn(),
+  },
+  profiles: {
+    list: vi.fn(),
+  },
+  skills: {
+    list: vi.fn(),
+  },
   settings: {
     set: vi.fn(),
     get: vi.fn(),
@@ -41,7 +50,8 @@ Object.defineProperty(globalThis, 'window', {
   value: { collate: mockCollate },
 });
 
-const { defaultWorkspaceUi, resolveWorkspaceUi, useApp } = await import('../src/state');
+const { defaultWorkspaceUi, resolveWorkspaceUi, sanitizePersistedWorkspaceUi, useApp } =
+  await import('../src/state');
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -56,6 +66,18 @@ function deferred<T>() {
 describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    mockCollate.app.capabilities.mockReset().mockResolvedValue({
+      ok: true,
+      result: {
+        git: { path: '/usr/bin/git', version: '2.45.0' },
+        gitError: null,
+        platform: 'darwin',
+        version: '1.2.0',
+      },
+    });
+    mockCollate.profiles.list.mockReset().mockResolvedValue({ ok: true, result: [] });
+    mockCollate.skills.list.mockReset().mockResolvedValue({ ok: true, result: [] });
+    mockCollate.settings.get.mockReset().mockResolvedValue({ ok: true, result: null });
     mockCollate.settings.set.mockReset().mockResolvedValue({ ok: true, result: null });
     mockCollate.messages.save.mockReset();
     mockCollate.messages.getDraft.mockReset().mockResolvedValue({ ok: true, result: null });
@@ -374,5 +396,180 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
 
     useApp.getState().applySettingsChanged('shell', { soundEnabled: false });
     expect(useApp.getState().soundEnabled).toBe(false);
+  });
+
+  it('resolveWorkspaceUi 支持按工作区能力回落默认侧栏且尊重用户已保存偏好', () => {
+    expect(resolveWorkspaceUi(undefined, 'files').sidebar).toBe('files');
+    expect(resolveWorkspaceUi(undefined, 'commit').sidebar).toBe('commit');
+    expect(resolveWorkspaceUi({ sidebar: 'commit' }, 'files').sidebar).toBe('commit');
+    expect(resolveWorkspaceUi({ sidebar: 'files' }, 'commit').sidebar).toBe('files');
+  });
+
+  it('系统未安装 Git 时打开工作空间静默降级不弹出红色报错通知', async () => {
+    mockCollate.workspace.open.mockResolvedValueOnce({
+      ok: true,
+      result: {
+        workspaceId: 'ws-nogit',
+        discovery: null,
+        error: { code: 'GIT_NOT_FOUND', message: 'Git 不可用' },
+      },
+    });
+    mockCollate.workspace.list.mockResolvedValueOnce({
+      ok: true,
+      result: [
+        {
+          id: 'ws-nogit',
+          displayName: 'plain',
+          rootDisplayPath: '/tmp/plain',
+          availability: 'available',
+          repositoryIds: [],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          forgotten: false,
+        },
+      ],
+    });
+    mockCollate.repository.list.mockResolvedValueOnce({ ok: true, result: [] });
+    mockCollate.reviews.tasks.mockResolvedValueOnce({ ok: true, result: [] });
+
+    await useApp.getState().open();
+
+    expect(useApp.getState().activeId).toBe('ws-nogit');
+    expect(useApp.getState().toasts.filter((item) => item.kind === 'error')).toEqual([]);
+  });
+
+  it('非 Git 工作空间调整面板尺寸或开关忽略项不会把默认 sidebar 覆写为 commit', () => {
+    useApp.setState({
+      capabilities: {
+        git: null,
+        gitError: { code: 'GIT_NOT_FOUND', message: '未找到系统 Git', retry: 'none' },
+        platform: 'darwin',
+        version: '1.2.0',
+      },
+      activeId: 'ws-plain',
+      workspaces: [
+        {
+          id: 'ws-plain',
+          displayName: 'plain',
+          rootDisplayPath: '/tmp/plain',
+          availability: 'available',
+          repositoryIds: [],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          forgotten: false,
+        },
+      ],
+      repositories: [],
+      reposLoading: false,
+      workspaceUi: {},
+    });
+
+    expect(useApp.getState().ui().sidebar).toBe('files');
+
+    useApp.getState().setUi({ leftWidth: 380 });
+    useApp.getState().setUi({ collapsed: true });
+    useApp.getState().setUi({ showIgnored: true });
+
+    const persisted = useApp.getState().workspaceUi['ws-plain'];
+    expect(persisted?.sidebar).toBeUndefined();
+    expect(persisted?.leftWidth).toBe(380);
+    expect(persisted?.collapsed).toBe(true);
+    expect(persisted?.showIgnored).toBe(true);
+    expect(useApp.getState().ui().sidebar).toBe('files');
+    expect(resolveWorkspaceUi(persisted, 'files').sidebar).toBe('files');
+
+    // 重新读取持久化记录时，同样保留未显式指定 sidebar 的状态，同时兼容旧版 explorer -> commit 迁移。
+    const sanitized = sanitizePersistedWorkspaceUi({
+      'ws-plain': { leftWidth: 380, showIgnored: true },
+      'ws-legacy': { sidebar: 'explorer', width: 360, skillId: 'builtin:multi-agent' },
+    });
+    expect(sanitized['ws-plain']).toEqual({ leftWidth: 380, showIgnored: true });
+    expect(sanitized['ws-plain'].sidebar).toBeUndefined();
+    expect(resolveWorkspaceUi(sanitized['ws-plain'], 'files').sidebar).toBe('files');
+    expect(sanitized['ws-legacy']).toEqual({ sidebar: 'commit', leftWidth: 360, skillId: '' });
+  });
+
+  it('init 冷启动期间先置 reposLoading 且刷新失败也不把已登记 Git 工作空间误降级为文件夹模式', async () => {
+    const gitWorkspace = {
+      id: 'ws-git-boot',
+      displayName: 'git-boot',
+      rootDisplayPath: '/tmp/git-boot',
+      availability: 'available' as const,
+      repositoryIds: ['repo-boot'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      forgotten: false,
+    };
+    const repoListGate = deferred<{
+      ok: true;
+      result: {
+        id: string;
+        displayName: string;
+        rootDisplayPath: string;
+        commonDirectoryIdentity: string;
+        objectFormat: string;
+        unsupportedFeatures: string[];
+      }[];
+    }>();
+
+    useApp.setState({
+      ready: false,
+      activeId: '',
+      workspaces: [],
+      repositories: [],
+      repoLists: {},
+      reposLoading: false,
+      workspaceUi: {},
+    });
+    mockCollate.workspace.list.mockResolvedValueOnce({ ok: true, result: [gitWorkspace] });
+    mockCollate.repository.list.mockReturnValueOnce(repoListGate.promise);
+    mockCollate.reviews.tasks.mockResolvedValueOnce({ ok: true, result: [] });
+
+    const initPromise = useApp.getState().init();
+    await vi.waitFor(() => expect(useApp.getState().ready).toBe(true));
+
+    // 启动窗口内 repository.list 尚未返回：reposLoading 必须为 true，且不误切为文件夹模式。
+    expect(useApp.getState().activeId).toBe('ws-git-boot');
+    expect(useApp.getState().reposLoading).toBe(true);
+    expect('ws-git-boot' in useApp.getState().repoLists).toBe(false);
+    expect(useApp.getState().ui().sidebar).toBe('commit');
+
+    repoListGate.resolve({
+      ok: true,
+      result: [
+        {
+          id: 'repo-boot',
+          displayName: 'repo-boot',
+          rootDisplayPath: '/tmp/git-boot',
+          commonDirectoryIdentity: 'c-boot',
+          objectFormat: 'sha1',
+          unsupportedFeatures: [],
+        },
+      ],
+    });
+    await initPromise;
+    expect(useApp.getState().reposLoading).toBe(false);
+    expect('ws-git-boot' in useApp.getState().repoLists).toBe(true);
+    expect(useApp.getState().ui().sidebar).toBe('commit');
+
+    // 若冷启动 refresh 抛错：reposLoading 应复位避免卡死，但 repoLists 保持未加载，仍保留 commit 语义不误降级。
+    useApp.setState({
+      ready: false,
+      activeId: '',
+      workspaces: [],
+      repositories: [],
+      repoLists: {},
+      reposLoading: false,
+      workspaceUi: {},
+    });
+    mockCollate.workspace.list.mockResolvedValueOnce({ ok: true, result: [gitWorkspace] });
+    mockCollate.repository.list.mockResolvedValueOnce({
+      ok: false,
+      error: { code: 'INTERNAL', message: 'transient refresh error' },
+    });
+    mockCollate.reviews.tasks.mockResolvedValueOnce({ ok: true, result: [] });
+
+    await useApp.getState().init();
+    expect(useApp.getState().ready).toBe(true);
+    expect(useApp.getState().reposLoading).toBe(false);
+    expect('ws-git-boot' in useApp.getState().repoLists).toBe(false);
+    expect(useApp.getState().ui().sidebar).toBe('commit');
   });
 });

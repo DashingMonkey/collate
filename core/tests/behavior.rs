@@ -3318,3 +3318,1022 @@ fn files_list_and_search_degrade_safely_when_repo_git_is_broken() {
         "non-repo files should still be searchable when a sibling repo fails git ls-files"
     );
 }
+
+#[test]
+fn non_git_workspace_review_works_end_to_end_without_git_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let plain_ws = dir.path().join("plain-project");
+    fs::create_dir_all(plain_ws.join("src/utils")).unwrap();
+    fs::create_dir_all(plain_ws.join("docs")).unwrap();
+    fs::create_dir_all(plain_ws.join("node_modules/pkg")).unwrap();
+    fs::write(
+        plain_ws.join("src/app.ts"),
+        "export function greet(name: string) {\n  return `hi ${name}`;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        plain_ws.join("src/utils/math.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    )
+    .unwrap();
+    fs::write(plain_ws.join("docs/guide.md"), "# Plain Guide\n").unwrap();
+    fs::write(plain_ws.join(".env"), "API_KEY=top-secret\n").unwrap();
+    fs::write(
+        plain_ws.join("node_modules/pkg/dep.js"),
+        "module.exports = 'dep';\n",
+    )
+    .unwrap();
+
+    let mut service = Service::open(&data).unwrap();
+    // 模拟系统完全未安装 Git。
+    service
+        .handle(
+            "git.configure",
+            json!({"path": "/nonexistent-collate-git-binary"}),
+        )
+        .unwrap();
+
+    let opened = service
+        .handle("workspace.open", json!({"path": plain_ws}))
+        .unwrap();
+    let ws = opened["workspaceId"].as_str().unwrap().to_string();
+    assert_eq!(
+        service
+            .handle("repository.list", json!({"workspaceId": &ws}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 1. files.list 在无 Git 模式下默认隐藏 node_modules，开启 showIgnored 时标注为 ignored=true。
+    let visible = service
+        .handle(
+            "files.list",
+            json!({"workspaceId": &ws, "showIgnored": false}),
+        )
+        .unwrap();
+    let visible_names: Vec<&str> = visible
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["name"].as_str())
+        .collect();
+    assert!(visible_names.contains(&"src"));
+    assert!(visible_names.contains(&"docs"));
+    assert!(!visible_names.contains(&"node_modules"));
+
+    let with_ignored = service
+        .handle(
+            "files.list",
+            json!({"workspaceId": &ws, "showIgnored": true}),
+        )
+        .unwrap();
+    let nm_entry = with_ignored
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "node_modules")
+        .expect("node_modules should appear when showIgnored=true");
+    assert_eq!(nm_entry["ignored"], true);
+
+    // 2. repository.tree 支持 targetKind="workspace" 且不依赖 Git；拒绝 head 源。
+    let tree = service
+        .handle(
+            "repository.tree",
+            json!({
+                "repoId": &ws,
+                "targetKind": "workspace",
+                "source": "working",
+                "exclusions": [".env*"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(tree["totalFiles"], 3);
+    assert_eq!(tree["excludedCount"], 1);
+    let head_err = service
+        .handle(
+            "repository.tree",
+            json!({"repoId": &ws, "targetKind": "workspace", "source": "head"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        head_err.i18n_key.as_deref(),
+        Some("reviews.workspaceNoHead")
+    );
+
+    // 3. 创建无 Git 工作空间代码审查（限定 paths: ["src"]）。
+    let profile = service
+        .handle(
+            "profiles.save",
+            json!({"name": "mock", "config": {"model": "m"}}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = service
+        .handle(
+            "reviews.create",
+            json!({
+                "workspaceId": &ws,
+                "mode": "codebase",
+                "targets": [{
+                    "repoId": &ws,
+                    "targetKind": "workspace",
+                    "source": "working",
+                    "paths": ["src"]
+                }],
+                "intent": "无 Git 文件夹审查",
+                "profileId": &profile,
+                "policy": {"exclusions": [".env*"]},
+            }),
+        )
+        .unwrap();
+    let review_id = created["reviewId"].as_str().unwrap().to_string();
+    let manifest = &created["manifest"][0];
+    assert_eq!(manifest["targetKind"], "workspace");
+    assert_eq!(manifest["totalFiles"], 2);
+
+    // 4. context.list / context.search / context.read 均脱离 Git 运行并持久化证据。
+    let listed = service
+        .handle(
+            "context.list",
+            json!({"reviewId": &review_id, "repoId": &ws, "source": "working"}),
+        )
+        .unwrap();
+    let listed_items = listed["items"].as_array().unwrap();
+    assert_eq!(listed_items.len(), 2);
+    let app_key = listed_items
+        .iter()
+        .find(|i| i["path"] == "src/app.ts")
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let searched = service
+        .handle(
+            "context.search",
+            json!({"reviewId": &review_id, "repoId": &ws, "source": "working", "query": "greet"}),
+        )
+        .unwrap();
+    assert_eq!(searched["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(searched["matches"][0]["path"], "src/app.ts");
+
+    let read = service
+        .handle(
+            "context.read",
+            json!({"reviewId": &review_id, "repoId": &ws, "source": "working", "pathKey": &app_key}),
+        )
+        .unwrap();
+    assert!(
+        read["text"]
+            .as_str()
+            .unwrap()
+            .contains("export function greet")
+    );
+
+    // 越界防护：尝试复用 files.list 生成的 docs/guide.md 或 node_modules token 必须被拒绝。
+    let docs_key = visible
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "docs")
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let guide_key = service
+        .handle(
+            "files.list",
+            json!({"workspaceId": &ws, "pathKey": docs_key, "showIgnored": false}),
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()[0]["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let outside_err = service
+        .handle(
+            "context.read",
+            json!({"reviewId": &review_id, "repoId": &ws, "source": "working", "pathKey": guide_key}),
+        )
+        .unwrap_err();
+    assert_eq!(outside_err.code, "FORBIDDEN_PATH");
+
+    // 5. 归档报告并通过 reports.readFile 回读（已冻结证据 + 磁盘只读回退），同时拦截重型缓存目录。
+    let finished = service
+        .handle(
+            "reviews.finish",
+            json!({
+                "reviewId": &review_id,
+                "expectedVersion": 1,
+                "rawMarkdown": "# Code Review\n- Looks clean.\n",
+                "coverage": {
+                    "complete": false,
+                    "provided": [{"repoId": &ws, "pathKey": &app_key}],
+                    "omitted": [],
+                    "limitations": []
+                },
+                "metadata": {
+                    "reviewTarget": {
+                        "kind": "codebase",
+                        "items": [{
+                            "repoId": &ws,
+                            "repoName": "plain-project",
+                            "targetKind": "workspace",
+                            "commitOid": null,
+                            "commitSubject": null,
+                            "fileCount": 2,
+                            "source": "working",
+                            "paths": ["src"]
+                        }]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    let report_id = finished["reportId"].as_str().unwrap().to_string();
+
+    // 删除磁盘上的 src/app.ts，确认 reports.readFile 优先命中持久化在 context_evidence 的冻结副本。
+    fs::remove_file(plain_ws.join("src/app.ts")).unwrap();
+    let frozen_read = service
+        .handle(
+            "reports.readFile",
+            json!({"reportId": &report_id, "repoId": &ws, "path": "src/app.ts"}),
+        )
+        .unwrap();
+    assert!(
+        frozen_read["text"]
+            .as_str()
+            .unwrap()
+            .contains("export function greet")
+    );
+    let live_read = service
+        .handle(
+            "reports.readFile",
+            json!({"reportId": &report_id, "repoId": &ws, "path": "src/utils/math.ts"}),
+        )
+        .unwrap();
+    assert!(
+        live_read["text"]
+            .as_str()
+            .unwrap()
+            .contains("export const add")
+    );
+
+    let nm_read_err = service
+        .handle(
+            "reports.readFile",
+            json!({"reportId": &report_id, "repoId": &ws, "path": "node_modules/pkg/dep.js"}),
+        )
+        .unwrap_err();
+    assert_eq!(nm_read_err.code, "FORBIDDEN_PATH");
+}
+
+#[test]
+fn hybrid_workspace_isolates_workspace_target_from_registered_git_repos() {
+    let mut f = Fixture::new(true);
+    fs::create_dir_all(f.repo.join("src")).unwrap();
+    fs::create_dir_all(f.workspace.join("notes")).unwrap();
+    fs::write(f.repo.join(".gitignore"), "secret.txt\n").unwrap();
+    fs::write(f.repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(f.repo.join("secret.txt"), "gitignored secret\n").unwrap();
+    fs::write(f.workspace.join("notes/design.md"), "# Hybrid Design\n").unwrap();
+    git(&f.repo, &["add", ".gitignore", "src"]);
+    git(&f.repo, &["commit", "-m", "feat: seed hybrid repo"]);
+
+    // 混合工作区中 targetKind="workspace" 只遍历非 Git 区域，不穿透已登记子仓库绕过 .gitignore。
+    let ws_tree = f.call(
+        "repository.tree",
+        json!({"repoId": &f.ws, "targetKind": "workspace", "source": "working"}),
+    );
+    assert_eq!(ws_tree["totalFiles"], 1);
+    let dirs = ws_tree["directories"].as_array().unwrap();
+    assert!(dirs.iter().any(|d| d["path"] == "notes"));
+    assert!(!dirs.iter().any(|d| d["path"] == "repo"));
+
+    // 同一次代码审查可同时包含 Git 仓库目标与同级普通目录目标。
+    let profile = f.profile();
+    let created = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": &f.ws,
+            "mode": "codebase",
+            "targets": [
+                {"repoId": &f.rid, "targetKind": "repository", "source": "working"},
+                {"repoId": &f.ws, "targetKind": "workspace", "source": "working", "paths": ["notes"]}
+            ],
+            "intent": "混合工作区联合审查",
+            "profileId": profile,
+            "policy": {"exclusions": []}
+        }),
+    );
+    let manifest = created["manifest"].as_array().unwrap();
+    assert_eq!(manifest.len(), 2);
+    assert_eq!(manifest[0]["targetKind"], "repository");
+    assert_eq!(manifest[1]["targetKind"], "workspace");
+    assert_eq!(manifest[1]["totalFiles"], 1);
+}
+
+#[test]
+fn non_git_search_skips_build_dirs_by_default_and_list_hides_all_vcs_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let plain_ws = dir.path().join("plain-search");
+    fs::create_dir_all(plain_ws.join("src")).unwrap();
+    fs::create_dir_all(plain_ws.join("dist")).unwrap();
+    fs::create_dir_all(plain_ws.join(".hidden")).unwrap();
+    fs::create_dir_all(plain_ws.join(".git")).unwrap();
+    fs::create_dir_all(plain_ws.join(".hg")).unwrap();
+    fs::create_dir_all(plain_ws.join(".svn")).unwrap();
+    fs::write(
+        plain_ws.join("src/App.tsx"),
+        "export const App = () => null;\n",
+    )
+    .unwrap();
+    fs::write(
+        plain_ws.join("dist/App.bundle.js"),
+        "console.log('bundle');\n",
+    )
+    .unwrap();
+    fs::write(plain_ws.join(".hidden/App.txt"), "hidden\n").unwrap();
+    fs::write(plain_ws.join(".git/config"), "[core]\n").unwrap();
+    fs::write(plain_ws.join(".hg/dirstate"), "hg\n").unwrap();
+    fs::write(plain_ws.join(".svn/entries"), "svn\n").unwrap();
+
+    let mut service = Service::open(&data).unwrap();
+    let ws = service
+        .handle("workspace.open", json!({"path": plain_ws}))
+        .unwrap()["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. files.list 无论是否开启 showIgnored，都隐藏 .git / .hg / .svn 元数据目录。
+    for show_ignored in [false, true] {
+        let entries = service
+            .handle(
+                "files.list",
+                json!({"workspaceId": &ws, "showIgnored": show_ignored}),
+            )
+            .unwrap();
+        let names: Vec<&str> = entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["name"].as_str())
+            .collect();
+        assert!(!names.contains(&".git"));
+        assert!(!names.contains(&".hg"));
+        assert!(!names.contains(&".svn"));
+    }
+
+    let norm = |p: &str| p.replace('\\', "/");
+
+    // 2. files.search 默认（showIgnored=false）跳过 dist/ 与点目录，直接命中真实源码。
+    let default_search = service
+        .handle(
+            "files.search",
+            json!({"workspaceId": &ws, "query": "App", "showIgnored": false}),
+        )
+        .unwrap();
+    let default_paths: Vec<String> = default_search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["displayPath"].as_str().map(norm))
+        .collect();
+    assert!(default_paths.contains(&"src/App.tsx".to_string()));
+    assert!(!default_paths.contains(&"dist/App.bundle.js".to_string()));
+    assert!(!default_paths.contains(&".hidden/App.txt".to_string()));
+
+    // 3. 开启 showIgnored=true 后，普通构建产物与点目录恢复可搜。
+    let full_search = service
+        .handle(
+            "files.search",
+            json!({"workspaceId": &ws, "query": "App", "showIgnored": true}),
+        )
+        .unwrap();
+    let full_paths: Vec<String> = full_search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["displayPath"].as_str().map(norm))
+        .collect();
+    assert!(full_paths.contains(&"src/App.tsx".to_string()));
+    assert!(full_paths.contains(&"dist/App.bundle.js".to_string()));
+    assert!(full_paths.contains(&".hidden/App.txt".to_string()));
+}
+
+#[test]
+fn workspace_review_allows_cache_named_regular_files_and_freezes_excluded_subdirs() {
+    let mut f = Fixture::new(true);
+    fs::create_dir_all(f.repo.join("src")).unwrap();
+    fs::create_dir_all(f.workspace.join("notes/sub")).unwrap();
+    fs::create_dir_all(f.workspace.join("node_modules/pkg")).unwrap();
+    fs::write(f.repo.join(".gitignore"), "secret.txt\n").unwrap();
+    fs::write(f.repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(f.repo.join("secret.txt"), "top-secret-in-child-repo\n").unwrap();
+    fs::write(f.workspace.join("target"), "plain-file-named-target\n").unwrap();
+    fs::write(
+        f.workspace.join("notes/sub/venv"),
+        "plain-file-named-venv\n",
+    )
+    .unwrap();
+    fs::write(f.workspace.join("node_modules/pkg/index.js"), "dep\n").unwrap();
+    git(&f.repo, &["add", ".gitignore", "src"]);
+    git(
+        &f.repo,
+        &["commit", "-m", "feat: seed repo for frozen isolation"],
+    );
+
+    // 预先获取 repo/secret.txt 的 workspace pathKey，用于测试跨子仓库越界读取。
+    let repo_entries = f.call(
+        "files.list",
+        json!({"workspaceId": &f.ws, "showIgnored": true}),
+    );
+    let repo_dir_key = repo_entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "repo")
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let secret_key = f
+        .call(
+            "files.list",
+            json!({"workspaceId": &f.ws, "pathKey": &repo_dir_key, "showIgnored": true}),
+        )
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "secret.txt")
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let profile = f.profile();
+    let created = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": &f.ws,
+            "mode": "codebase",
+            "targets": [{
+                "repoId": &f.ws,
+                "targetKind": "workspace",
+                "source": "working"
+            }],
+            "intent": "验证同名普通文件与冻结隔离清单",
+            "profileId": profile,
+            "policy": {"exclusions": []}
+        }),
+    );
+    let review_id = created["reviewId"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["context"]["repositories"][0]["excludedSubdirs"],
+        json!(["repo"])
+    );
+    assert_eq!(created["manifest"][0]["totalFiles"], 2);
+    assert_eq!(created["manifest"][0]["truncated"], false);
+
+    // 1. 与重型缓存目录同名的普通文件（target、notes/sub/venv）均可被列出和读取。
+    let listed = f.call(
+        "context.list",
+        json!({"reviewId": &review_id, "repoId": &f.ws, "source": "working"}),
+    );
+    assert_eq!(listed["truncated"], false);
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let target_key = items
+        .iter()
+        .find(|i| i["path"] == "target")
+        .expect("regular file named target should be listed")["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let venv_key = items
+        .iter()
+        .find(|i| i["path"] == "notes/sub/venv")
+        .expect("regular file named venv should be listed")["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let target_read = f.call(
+        "context.read",
+        json!({"reviewId": &review_id, "repoId": &f.ws, "source": "working", "pathKey": &target_key}),
+    );
+    assert!(
+        target_read["text"]
+            .as_str()
+            .unwrap()
+            .contains("plain-file-named-target")
+    );
+    let venv_read = f.call(
+        "context.read",
+        json!({"reviewId": &review_id, "repoId": &f.ws, "source": "working", "pathKey": &venv_key}),
+    );
+    assert!(
+        venv_read["text"]
+            .as_str()
+            .unwrap()
+            .contains("plain-file-named-venv")
+    );
+
+    // 2. 审查中途破坏本机 Git，已冻结的 excludedSubdirs 隔离边界仍必须严格生效。
+    f.service
+        .handle(
+            "git.configure",
+            json!({"path": "/nonexistent-collate-git-binary"}),
+        )
+        .unwrap();
+    let listed_after_git_lost = f.call(
+        "context.list",
+        json!({"reviewId": &review_id, "repoId": &f.ws, "source": "working"}),
+    );
+    let after_paths: Vec<&str> = listed_after_git_lost["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["path"].as_str())
+        .collect();
+    assert_eq!(after_paths, vec!["notes/sub/venv", "target"]);
+
+    let secret_read_err = f
+        .service
+        .handle(
+            "context.read",
+            json!({"reviewId": &review_id, "repoId": &f.ws, "source": "working", "pathKey": &secret_key}),
+        )
+        .unwrap_err();
+    assert_eq!(secret_read_err.code, "FORBIDDEN_PATH");
+
+    let finished = f.call(
+        "reviews.finish",
+        json!({
+            "reviewId": &review_id,
+            "expectedVersion": 1,
+            "rawMarkdown": "# Report\n- ok\n",
+            "coverage": {
+                "complete": true,
+                "provided": [
+                    {"repoId": &f.ws, "pathKey": &target_key},
+                    {"repoId": &f.ws, "pathKey": &venv_key}
+                ],
+                "omitted": [],
+                "limitations": []
+            },
+            "metadata": {}
+        }),
+    );
+    let report_id = finished["reportId"].as_str().unwrap().to_string();
+
+    // 报告归档后，即使 Git 仍不可用，reports.readFile 仍放行同名普通文件且拦住被冻结隔离的子仓库。
+    let report_target = f.call(
+        "reports.readFile",
+        json!({"reportId": &report_id, "repoId": &f.ws, "path": "target"}),
+    );
+    assert!(
+        report_target["text"]
+            .as_str()
+            .unwrap()
+            .contains("plain-file-named-target")
+    );
+    let report_secret_err = f
+        .service
+        .handle(
+            "reports.readFile",
+            json!({"reportId": &report_id, "repoId": &f.ws, "path": "repo/secret.txt"}),
+        )
+        .unwrap_err();
+    assert_eq!(report_secret_err.code, "FORBIDDEN_PATH");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_traversal_reports_truncation_prunes_prefixes_and_blocks_complete_coverage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let plain_ws = dir.path().join("trunc-ws");
+    let locked_dir = plain_ws.join("locked_sibling");
+    fs::create_dir_all(plain_ws.join("src")).unwrap();
+    fs::create_dir_all(&locked_dir).unwrap();
+    fs::write(
+        plain_ws.join("src/main.rs"),
+        "fn main() { println!(\"ok\"); }\n",
+    )
+    .unwrap();
+    fs::write(locked_dir.join("hidden.rs"), "fn hidden() {}\n").unwrap();
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // 若当前测试进程以 root 身份运行且不受 0o000 权限限制，跳过权限触发断言并清理。
+    if fs::read_dir(&locked_dir).is_ok() {
+        let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+        return;
+    }
+
+    let mut service = Service::open(&data).unwrap();
+    let ws = service
+        .handle("workspace.open", json!({"path": plain_ws}))
+        .unwrap()["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let profile = service
+        .handle(
+            "profiles.save",
+            json!({"name": "mock", "config": {"model": "m"}}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 0. repository.tree 必须把遍历截断标志透传给准备页。
+    let trunc_tree = service
+        .handle(
+            "repository.tree",
+            json!({"repoId": &ws, "targetKind": "workspace", "source": "working"}),
+        )
+        .unwrap();
+    assert_eq!(trunc_tree["truncated"], true);
+
+    // 1. 全目录审查遇到不可读子目录必须标记 truncated=true，且禁止声明 coverage.complete=true。
+    let full_review = service
+        .handle(
+            "reviews.create",
+            json!({
+                "workspaceId": &ws,
+                "mode": "codebase",
+                "targets": [{"repoId": &ws, "targetKind": "workspace", "source": "working"}],
+                "intent": "截断传播验证",
+                "profileId": &profile,
+                "policy": {"exclusions": []}
+            }),
+        )
+        .unwrap();
+    let full_review_id = full_review["reviewId"].as_str().unwrap().to_string();
+    assert_eq!(full_review["manifest"][0]["truncated"], true);
+    assert_eq!(full_review["context"]["repositories"][0]["truncated"], true);
+
+    let full_list = service
+        .handle(
+            "context.list",
+            json!({"reviewId": &full_review_id, "repoId": &ws, "source": "working"}),
+        )
+        .unwrap();
+    assert_eq!(full_list["truncated"], true);
+    let main_key = full_list["items"][0]["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let full_search = service
+        .handle(
+            "context.search",
+            json!({"reviewId": &full_review_id, "repoId": &ws, "source": "working", "query": "main"}),
+        )
+        .unwrap();
+    assert_eq!(full_search["complete"], false);
+
+    // 即便已读完所有可见文件，清单截断时 reviews.finish 也必须拒绝 complete=true。
+    service
+        .handle(
+            "context.read",
+            json!({"reviewId": &full_review_id, "repoId": &ws, "source": "working", "pathKey": &main_key}),
+        )
+        .unwrap();
+    let finish_err = service
+        .handle(
+            "reviews.finish",
+            json!({
+                "reviewId": &full_review_id,
+                "expectedVersion": 1,
+                "rawMarkdown": "# Report\n- partial\n",
+                "coverage": {
+                    "complete": true,
+                    "provided": [{"repoId": &ws, "pathKey": &main_key}],
+                    "omitted": [],
+                    "limitations": []
+                },
+                "metadata": {}
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        finish_err.i18n_key.as_deref(),
+        Some("reviews.completeCoverageMismatch")
+    );
+
+    // 2. 限定 paths: ["src"] 时，BFS 按前缀剪枝不进入 locked_sibling，不触发误截断。
+    let scoped_review = service
+        .handle(
+            "reviews.create",
+            json!({
+                "workspaceId": &ws,
+                "mode": "codebase",
+                "targets": [{
+                    "repoId": &ws,
+                    "targetKind": "workspace",
+                    "source": "working",
+                    "paths": ["src"]
+                }],
+                "intent": "前缀剪枝验证",
+                "profileId": &profile,
+                "policy": {"exclusions": []}
+            }),
+        )
+        .unwrap();
+    let scoped_review_id = scoped_review["reviewId"].as_str().unwrap().to_string();
+    assert_eq!(scoped_review["manifest"][0]["truncated"], false);
+    let scoped_list = service
+        .handle(
+            "context.list",
+            json!({"reviewId": &scoped_review_id, "repoId": &ws, "source": "working"}),
+        )
+        .unwrap();
+    assert_eq!(scoped_list["truncated"], false);
+    let scoped_search = service
+        .handle(
+            "context.search",
+            json!({"reviewId": &scoped_review_id, "repoId": &ws, "source": "working", "query": "main"}),
+        )
+        .unwrap();
+    assert_eq!(scoped_search["complete"], true);
+
+    let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+
+    // 恢复权限后，repository.tree 不应再误报截断。
+    let clean_tree = service
+        .handle(
+            "repository.tree",
+            json!({"repoId": &ws, "targetKind": "workspace", "source": "working"}),
+        )
+        .unwrap();
+    assert_eq!(clean_tree["truncated"], false);
+}
+
+#[test]
+fn workspace_guardrails_block_case_variants_symlinks_root_git_repo_and_ignored_vcs_dirs() {
+    // 1. 混合工作区：验证大小写变体护栏、reports.readFile 不写脏 path_tokens、symlink 拦截与阶段 3 忽略目录跳过 .hg/.svn。
+    let mut f = Fixture::new(true);
+    fs::write(f.repo.join(".gitignore"), "ignored_dir/\nsecret.txt\n").unwrap();
+    fs::write(f.repo.join("secret.txt"), "repo-ignored-secret\n").unwrap();
+    fs::create_dir_all(f.repo.join("ignored_dir/.hg")).unwrap();
+    fs::create_dir_all(f.repo.join("ignored_dir/.svn")).unwrap();
+    fs::write(f.repo.join("ignored_dir/.hg/hg_meta_marker.txt"), "hg\n").unwrap();
+    fs::write(f.repo.join("ignored_dir/.svn/svn_meta_marker.txt"), "svn\n").unwrap();
+    fs::write(
+        f.repo.join("ignored_dir/visible_ignored_marker.txt"),
+        "ok\n",
+    )
+    .unwrap();
+    git(&f.repo, &["add", ".gitignore"]);
+    git(&f.repo, &["commit", "-m", "chore: add gitignore"]);
+
+    // 在工作区非仓库区域准备混合大小写缓存目录、VCS 元数据目录与正常源码。
+    fs::create_dir_all(f.workspace.join("src")).unwrap();
+    fs::create_dir_all(f.workspace.join("Node_Modules/pkg")).unwrap();
+    fs::create_dir_all(f.workspace.join("Target/debug")).unwrap();
+    fs::create_dir_all(f.workspace.join("pods")).unwrap();
+    fs::create_dir_all(f.workspace.join(".git")).unwrap();
+    fs::write(f.workspace.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        f.workspace.join("Node_Modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
+    fs::write(f.workspace.join("Target/debug/out.txt"), "artifact\n").unwrap();
+    fs::write(f.workspace.join("pods/dep.swift"), "let x = 1\n").unwrap();
+    fs::write(f.workspace.join(".git/config"), "[core]\n").unwrap();
+
+    #[cfg(unix)]
+    let outside_secret = {
+        let secret = f._tmp.path().join("outside_secret.txt");
+        fs::write(&secret, "TOP_SECRET_OUTSIDE\n").unwrap();
+        std::os::unix::fs::symlink(&secret, f.workspace.join("leak_link")).unwrap();
+        secret
+    };
+    #[cfg(unix)]
+    let _ = &outside_secret;
+
+    // 1a. files.search 开启 showIgnored 后，被忽略目录内部嵌套的 .hg/.svn 也必须被跳过，仅返回正常忽略文件。
+    let search_hg = f.call(
+        "files.search",
+        json!({"workspaceId": &f.ws, "query": "hg_meta_marker", "showIgnored": true}),
+    );
+    assert!(search_hg["items"].as_array().unwrap().is_empty());
+    let search_svn = f.call(
+        "files.search",
+        json!({"workspaceId": &f.ws, "query": "svn_meta_marker", "showIgnored": true}),
+    );
+    assert!(search_svn["items"].as_array().unwrap().is_empty());
+    let search_visible = f.call(
+        "files.search",
+        json!({"workspaceId": &f.ws, "query": "visible_ignored_marker", "showIgnored": true}),
+    );
+    assert_eq!(search_visible["items"].as_array().unwrap().len(), 1);
+
+    // 1b. repository.tree 跳过混合大小写缓存目录、VCS 元数据、子仓库与符号链接。
+    let tree = f.call(
+        "repository.tree",
+        json!({"repoId": &f.ws, "targetKind": "workspace", "source": "working"}),
+    );
+    assert_eq!(tree["totalFiles"], 1);
+    assert_eq!(tree["truncated"], false);
+
+    let profile = f.call(
+        "profiles.save",
+        json!({"name": "mock", "config": {"model": "m"}}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": &f.ws,
+            "mode": "codebase",
+            "targets": [{"repoId": &f.ws, "targetKind": "workspace", "source": "working"}],
+            "intent": "工作区纵深护栏回归测试",
+            "profileId": &profile,
+            "policy": {"exclusions": []}
+        }),
+    );
+    let review_id = created["reviewId"].as_str().unwrap().to_string();
+
+    // 1c. 即使先通过 files.list 拿到符号链接的 pathKey，工作区模式 context.read 也必须拦截。
+    #[cfg(unix)]
+    {
+        let root_entries = f.call(
+            "files.list",
+            json!({"workspaceId": &f.ws, "showIgnored": true}),
+        );
+        let link_key = root_entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "leak_link")
+            .and_then(|n| n["pathKey"].as_str())
+            .expect("files.list should return leak_link entry")
+            .to_string();
+        let link_read_err = f
+            .service
+            .handle(
+                "context.read",
+                json!({
+                    "reviewId": &review_id,
+                    "repoId": &f.ws,
+                    "source": "working",
+                    "pathKey": &link_key
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(link_read_err.code, "FORBIDDEN_PATH");
+    }
+
+    // 归档报告以便验证 reports.readFile 的路径护栏与 path_tokens 隔离。
+    let finished = f.call(
+        "reviews.finish",
+        json!({
+            "reviewId": &review_id,
+            "expectedVersion": 1,
+            "rawMarkdown": "# Report\n- ok\n",
+            "coverage": {
+                "complete": false,
+                "provided": [],
+                "omitted": [],
+                "limitations": []
+            },
+            "metadata": {}
+        }),
+    );
+    let report_id = finished["reportId"].as_str().unwrap().to_string();
+
+    // 1d. reports.readFile 必须拒绝大小写变体路径（.GIT/config、Node_Modules、Target、PODS）、symlink 及不写脏 path_tokens。
+    let mut forbidden_paths = vec![
+        ".GIT/config",
+        "Node_Modules/pkg/index.js",
+        "Target/debug/out.txt",
+        "PODS/dep.swift",
+    ];
+    #[cfg(unix)]
+    forbidden_paths.push("leak_link");
+    #[cfg(any(windows, target_os = "macos"))]
+    forbidden_paths.push("Repo/secret.txt");
+
+    for bad_path in &forbidden_paths {
+        let err = f
+            .service
+            .handle(
+                "reports.readFile",
+                json!({
+                    "reportId": &report_id,
+                    "repoId": &f.ws,
+                    "path": bad_path
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.code, "FORBIDDEN_PATH",
+            "expected FORBIDDEN_PATH for {bad_path}"
+        );
+    }
+
+    // 验证 reports.readFile 在拒绝非法路径前未向 path_tokens 写入脏记录（leak_link 已由 files.list 生成，跳过）。
+    let conn = rusqlite::Connection::open(f.data.join("state.sqlite3")).unwrap();
+    for bad_path in [".GIT/config", "Node_Modules/pkg/index.js", "PODS/dep.swift"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM path_tokens WHERE owner_id=?1 AND raw_path=?2",
+                rusqlite::params![&f.ws, bad_path.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "forbidden path {bad_path} must not create path_tokens row"
+        );
+    }
+
+    // 2. 工作空间根目录本身是 Git 仓库：Git 可用时禁止 targetKind="workspace"；无 Git 时仍允许降级审查。
+    let root_tmp = tempfile::tempdir().unwrap();
+    let root_ws = root_tmp.path().join("root-git-repo");
+    let root_data = root_tmp.path().join("data");
+    init(&root_ws);
+    fs::write(root_ws.join(".gitignore"), "local_ignored.txt\n").unwrap();
+    fs::write(root_ws.join("tracked.rs"), "fn tracked() {}\n").unwrap();
+    fs::write(root_ws.join("local_ignored.txt"), "secret\n").unwrap();
+    git(&root_ws, &["add", ".gitignore", "tracked.rs"]);
+    git(&root_ws, &["commit", "-m", "initial"]);
+
+    let mut svc = Service::open(&root_data).unwrap();
+    let root_ws_id = svc
+        .handle("workspace.open", json!({"path": &root_ws}))
+        .unwrap()["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root_profile = svc
+        .handle(
+            "profiles.save",
+            json!({"name": "mock", "config": {"model": "m"}}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tree_err = svc
+        .handle(
+            "repository.tree",
+            json!({"repoId": &root_ws_id, "targetKind": "workspace", "source": "working"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        tree_err.i18n_key.as_deref(),
+        Some("reviews.workspaceRootIsGitRepo")
+    );
+
+    let create_err = svc
+        .handle(
+            "reviews.create",
+            json!({
+                "workspaceId": &root_ws_id,
+                "mode": "codebase",
+                "targets": [{"repoId": &root_ws_id, "targetKind": "workspace", "source": "working"}],
+                "intent": "根仓库不得绕过 gitignore",
+                "profileId": &root_profile,
+                "policy": {"exclusions": []}
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        create_err.i18n_key.as_deref(),
+        Some("reviews.workspaceRootIsGitRepo")
+    );
+
+    // 模拟本机无可用 Git：同一目录应允许按普通文件夹降级。
+    svc.handle(
+        "git.configure",
+        json!({"path": "/nonexistent-collate-git-binary"}),
+    )
+    .unwrap();
+    let fallback_tree = svc
+        .handle(
+            "repository.tree",
+            json!({"repoId": &root_ws_id, "targetKind": "workspace", "source": "working"}),
+        )
+        .unwrap();
+    assert!(fallback_tree["totalFiles"].as_u64().unwrap() >= 2);
+}

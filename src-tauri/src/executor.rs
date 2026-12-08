@@ -251,12 +251,16 @@ struct ProfileRecord {
 struct CodebaseManifestRepo {
     repo_id: String,
     name: String,
+    #[serde(default)]
+    target_kind: Option<String>,
     source: String,
     head_oid: Option<String>,
     #[serde(default)]
     paths: Vec<String>,
     total_files: usize,
     excluded_count: usize,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2427,16 +2431,25 @@ impl Executor {
                 .unwrap_or_else(|| json!([]));
             codebase_manifest = serde_json::from_value(manifest_val.clone()).unwrap_or_default();
             source_payload = manifest_val;
+            let mut codebase_limitations = vec![ai_t(
+                "desktop",
+                "reportAudit.limitationNotTested",
+                &[],
+                ai_locale,
+            )];
+            if codebase_manifest.iter().any(|m| m.truncated) {
+                codebase_limitations.push(ai_t(
+                    "desktop",
+                    "reportAudit.limitationScopeTruncated",
+                    &[],
+                    ai_locale,
+                ));
+            }
             coverage = Coverage {
                 complete: false,
                 provided: Vec::new(),
                 omitted: Vec::new(),
-                limitations: vec![ai_t(
-                    "desktop",
-                    "reportAudit.limitationNotTested",
-                    &[],
-                    ai_locale,
-                )],
+                limitations: codebase_limitations,
             };
         } else {
             snapshots = match prepared_snapshots {
@@ -2667,6 +2680,7 @@ impl Executor {
                 "items": codebase_manifest.iter().map(|m| json!({
                     "repoId": m.repo_id,
                     "repoName": m.name,
+                    "targetKind": m.target_kind,
                     "commitOid": m.head_oid,
                     "commitSubject": null,
                     "fileCount": m.total_files,
