@@ -42,6 +42,7 @@ import type {
   RepositoryStatus,
 } from '../../shared/types';
 import { i18n } from '../i18n';
+import { ScrollArea } from './ScrollArea';
 import {
   animatePopoverEnter,
   animatePopoverExit,
@@ -994,18 +995,27 @@ export function FileExplorer({
         </div>
       )}
 
-      <div
-        ref={listRef}
-        className={['explorer-tree-scroll', hasAnySelection ? 'is-selecting' : '', menu ? 'has-menu' : '']
+      <ScrollArea
+        layout="fill"
+        visibility="subtle"
+        topShadow
+        viewportRef={listRef}
+        viewportClassName={[
+          'explorer-tree-scroll',
+          hasAnySelection ? 'is-selecting' : '',
+          menu ? 'has-menu' : '',
+        ]
           .filter(Boolean)
           .join(' ')}
-        role={isSearchMode ? 'listbox' : 'tree'}
-        aria-multiselectable="true"
-        aria-label={t('workbench:explorer.treeAria')}
-        aria-activedescendant={activeDescendantId}
-        tabIndex={0}
-        onFocus={handleTreeFocus}
-        onKeyDown={handleTreeKeyDown}
+        viewportProps={{
+          role: isSearchMode ? 'listbox' : 'tree',
+          'aria-multiselectable': 'true',
+          'aria-label': t('workbench:explorer.treeAria'),
+          'aria-activedescendant': activeDescendantId,
+          tabIndex: 0,
+          onFocus: handleTreeFocus,
+          onKeyDown: handleTreeKeyDown,
+        }}
       >
         {isSearchMode ? (
           isSearchStale || (searchLoading && searchItems.length === 0) ? (
@@ -1048,7 +1058,7 @@ export function FileExplorer({
         ) : (
           visibleRows.map((row, idx) => renderRow(row, idx))
         )}
-      </div>
+      </ScrollArea>
 
       {hasAnySelection ? (
         <div

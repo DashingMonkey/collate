@@ -24,6 +24,7 @@ import {
   type FloatingMenuLayout,
 } from '../motion';
 import { encodeModelChoice } from '../workbench';
+import { ScrollArea } from './ScrollArea';
 
 interface SwitchTooltipCoords {
   left: number;
@@ -670,14 +671,17 @@ export function ModelPicker({
                 />
               </div>
             )}
-            <div
-              ref={listRef}
-              role="listbox"
-              aria-label={t('workbench:workbench.modelListAria')}
-              aria-multiselectable={multiOn || undefined}
-              className="mp-list has-hover-pill"
-              onMouseLeave={() => {
-                if (hoverPillRef.current) hoverPillRef.current.style.opacity = '0';
+            <ScrollArea
+              layout="grow"
+              viewportRef={listRef}
+              viewportClassName="mp-list has-hover-pill"
+              viewportProps={{
+                role: 'listbox',
+                'aria-label': t('workbench:workbench.modelListAria'),
+                'aria-multiselectable': multiOn || undefined,
+                onMouseLeave: () => {
+                  if (hoverPillRef.current) hoverPillRef.current.style.opacity = '0';
+                },
               }}
             >
               <span ref={hoverPillRef} className="menu-hover-pill" aria-hidden="true" />
@@ -739,7 +743,7 @@ export function ModelPicker({
                   </Fragment>
                 ))
               )}
-            </div>
+            </ScrollArea>
             <div className="ws-menu-foot">
               <button
                 ref={configBtnRef}

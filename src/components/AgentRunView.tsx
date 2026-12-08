@@ -5,6 +5,7 @@ import type { AgentLane, AgentToolEvent, ReviewOrchestrationState } from '../../
 import type { NormalizedUsage } from '../usage';
 import { formatDuration } from '../workbench';
 import { Markdown } from './Report';
+import { ScrollArea } from './ScrollArea';
 import { TokenUsagePill } from './TokenUsagePill';
 
 /** 独立的实时耗时计时器，仅自身每秒刷新，不触发父级流式正文或流程图重绘。 */
@@ -82,7 +83,11 @@ function LaneCard({ lane }: { lane: AgentLane }) {
           </span>
         )}
       </div>
-      {lane.result && <div className="lane-result">{lane.result}</div>}
+      {lane.result && (
+        <ScrollArea axis="both" viewportClassName="lane-result">
+          {lane.result}
+        </ScrollArea>
+      )}
     </div>
   );
 }

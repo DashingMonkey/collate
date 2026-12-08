@@ -38,6 +38,7 @@ import type {
 } from '../../shared/types';
 import { i18n } from '../i18n';
 import { confirmDialog } from './ConfirmDialog';
+import { ScrollArea } from './ScrollArea';
 import {
   MOTION_EASE,
   MOTION_EASE_GLIDE,
@@ -397,7 +398,7 @@ function CommitDetailPopover({
         <span className="cd-date">{dateTime(data?.time || hover.commit.time)}</span>
       </div>
 
-      <div className="cd-body">
+      <ScrollArea layout="grow" topShadow viewportClassName="cd-body">
         {!detail || detail.loading ? (
           <div className="cd-sec cd-loading">
             <span className="spinner sm" />
@@ -434,7 +435,7 @@ function CommitDetailPopover({
             {refChips.length > 0 && <div className="cd-sec cd-refs">{refChips}</div>}
           </>
         )}
-      </div>
+      </ScrollArea>
 
       <div className="cd-sec cd-foot">
         <span className="cd-hash mono" title={hover.commit.oid}>
@@ -1645,9 +1646,15 @@ export function RepositoryHistory({
         (paneMode ? (
           <div ref={bodyRef} className="history-pane-body">
             {scopeSelector}
-            <div ref={scrollRef} className="history-pane-scroll">
+            <ScrollArea
+              layout="fill"
+              visibility="subtle"
+              topShadow
+              viewportRef={scrollRef}
+              viewportClassName="history-pane-scroll"
+            >
               {commitRowsContent}
-            </div>
+            </ScrollArea>
           </div>
         ) : (
           <>
@@ -1844,7 +1851,7 @@ export function HistoryPaneView({
   const expandedFlags = repositories.map((repo) => expandedIds.has(repo.id));
 
   return (
-    <div ref={rootRef} className="history-paneview">
+    <ScrollArea layout="fill" visibility="subtle" viewportRef={rootRef} viewportClassName="history-paneview">
       {repositories.map((repository, index) => {
         const isExpanded = expandedFlags[index];
         const weight = weights[repository.id] ?? 1;
@@ -1949,7 +1956,7 @@ export function HistoryPaneView({
           </Fragment>
         );
       })}
-    </div>
+    </ScrollArea>
   );
 }
 

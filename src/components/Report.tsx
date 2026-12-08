@@ -78,6 +78,7 @@ import type {
   ThinkingMode,
 } from '../../shared/types';
 import { Collapsible } from './Collapsible';
+import { ScrollArea } from './ScrollArea';
 import { TokenUsagePill } from './TokenUsagePill';
 
 let rendering = Promise.resolve();
@@ -1328,7 +1329,11 @@ export const Report = memo(function Report({
                       </span>
                     )}
                   </div>
-                  {lane.summary && <div className="lane-result">{lane.summary}</div>}
+                  {lane.summary && (
+                    <ScrollArea axis="both" viewportClassName="lane-result">
+                      {lane.summary}
+                    </ScrollArea>
+                  )}
                 </div>
               ))}
             </div>

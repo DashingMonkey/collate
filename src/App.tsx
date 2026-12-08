@@ -91,6 +91,7 @@ import { formatTokenCompact, formatUsageSummaryTitle, normalizeUsage } from './u
 import { previewIdentity } from './components/Preview';
 import { Collapsible } from './components/Collapsible';
 import { DiffDrawer } from './components/DiffDrawer';
+import { ScrollArea } from './components/ScrollArea';
 import {
   ACTIVE_REVIEW_STATES,
   COMPOSER_DEFAULT_HEIGHT,
@@ -2397,7 +2398,7 @@ export default function App() {
     const reduced = prefersReducedMotion();
     const statusGroup = workbench?.querySelector<HTMLElement>('.wb-status-group') ?? null;
     const centerBodies = workbench
-      ? [...workbench.querySelectorAll<HTMLElement>('.report-scroll > *, .welcome, .empty')]
+      ? [...workbench.querySelectorAll<HTMLElement>('.report-scroll > *, .welcome > *, .empty')]
       : [];
 
     anim.startP = anim.progress;
@@ -5088,7 +5089,7 @@ export default function App() {
                             </button>
                           </div>
                           {sel.paths.length > 0 && (
-                            <div className="scope-chips">
+                            <ScrollArea viewportClassName="scope-chips">
                               {sel.paths.map((itemPath) => {
                                 const isDir = isDirectoryScopePath(tree, sel.pathKinds, itemPath, platform);
                                 const displayLabel = isDir ? `${itemPath}/` : itemPath;
@@ -5108,7 +5109,7 @@ export default function App() {
                                   </button>
                                 );
                               })}
-                            </div>
+                            </ScrollArea>
                           )}
                           <Collapsible open={isExpanded}>
                             <div className="dir-filter-panel">
@@ -5174,10 +5175,12 @@ export default function App() {
                                     : t('workbench:workbench.noMatchingDirs')}
                                 </div>
                               ) : (
-                                <div
-                                  className="dir-filter-list"
-                                  role="group"
-                                  aria-label={t('workbench:workbench.selectDirsAria')}
+                                <ScrollArea
+                                  viewportClassName="dir-filter-list"
+                                  viewportProps={{
+                                    role: 'group',
+                                    'aria-label': t('workbench:workbench.selectDirsAria'),
+                                  }}
                                 >
                                   {filteredDirs.map((entry) => {
                                     const depth = entry.path.split('/').length - 1;
@@ -5208,7 +5211,7 @@ export default function App() {
                                       </button>
                                     );
                                   })}
-                                </div>
+                                </ScrollArea>
                               )}
                             </div>
                           </Collapsible>
@@ -5709,9 +5712,19 @@ export default function App() {
               </div>
             )}
 
-            <div
-              ref={panelScrollRef}
-              className={`panel-scroll${(ui.sidebar === 'history' && hasGitRepos) || (ui.sidebar === 'files' && Boolean(activeId)) ? ' is-paneview' : ''}`}
+            <ScrollArea
+              layout="fill"
+              axis={
+                (ui.sidebar === 'history' && hasGitRepos) || (ui.sidebar === 'files' && Boolean(activeId))
+                  ? 'none'
+                  : 'y'
+              }
+              visibility="subtle"
+              topShadow={
+                !(ui.sidebar === 'history' && hasGitRepos) && !(ui.sidebar === 'files' && Boolean(activeId))
+              }
+              viewportRef={panelScrollRef}
+              viewportClassName={`panel-scroll${(ui.sidebar === 'history' && hasGitRepos) || (ui.sidebar === 'files' && Boolean(activeId)) ? ' is-paneview' : ''}`}
             >
               {ui.sidebar === 'files' && activeId && activeWorkspace && (
                 <FileExplorer
@@ -5913,7 +5926,7 @@ export default function App() {
                   onDeleteBatch={deleteReports}
                 />
               )}
-            </div>
+            </ScrollArea>
 
             {ui.sidebar === 'commit' && hasGitRepos && (
               <CommitComposer
@@ -5979,7 +5992,7 @@ export default function App() {
               {t('workbench:workbench.connectingCore')}
             </div>
           ) : !activeId ? (
-            <div className="welcome">
+            <ScrollArea layout="fill" viewportClassName="welcome">
               <div className="welcome-mark">
                 <CollateLogo size={38} />
               </div>
@@ -6002,7 +6015,7 @@ export default function App() {
               {workspaces.some((w) => !w.forgotten) && (
                 <section className="welcome-recent" aria-label={t('workbench:workspace.recentTitle')}>
                   <header className="welcome-recent-head">{t('workbench:workspace.recentTitle')}</header>
-                  <div className="welcome-recent-list">
+                  <ScrollArea viewportClassName="welcome-recent-list">
                     {workspaces
                       .filter((w) => !w.forgotten)
                       .map((w) => {
@@ -6039,10 +6052,10 @@ export default function App() {
                           </button>
                         );
                       })}
-                  </div>
+                  </ScrollArea>
                 </section>
               )}
-            </div>
+            </ScrollArea>
           ) : (
             <>
               <header className="review-toolbar">
@@ -6252,9 +6265,10 @@ export default function App() {
                 </div>
               </header>
 
-              <div
-                className="report-scroll"
-                ref={centerScroll}
+              <ScrollArea
+                layout="fill"
+                viewportClassName="report-scroll"
+                viewportRef={centerScroll}
                 onScroll={(event) => {
                   const currentId = activeRenderedReportIdRef.current;
                   if (currentId) {
@@ -6512,7 +6526,7 @@ export default function App() {
                                         visibleFiles.map((file) => ({ path: file.displayPath })),
                                       );
                                       return (
-                                        <div className="scope-chips">
+                                        <ScrollArea viewportClassName="scope-chips">
                                           {visibleFiles.map((file, idx) => (
                                             <button
                                               key={file.pathKey}
@@ -6545,7 +6559,7 @@ export default function App() {
                                               {t('common:counts.moreFiles', { count: files.length - 12 })}
                                             </span>
                                           )}
-                                        </div>
+                                        </ScrollArea>
                                       );
                                     })()}
                                   {files && files.length === 0 && (
@@ -6704,7 +6718,7 @@ export default function App() {
                                 })),
                               );
                               return (
-                                <div className="scope-chips">
+                                <ScrollArea viewportClassName="scope-chips">
                                   {visibleStaged.map(({ repo, entry }, idx) => {
                                     const glyph = glyphOf(entry, true);
                                     return (
@@ -6739,7 +6753,7 @@ export default function App() {
                                       {t('common:counts.moreFiles', { count: stagedItems.length - 16 })}
                                     </span>
                                   )}
-                                </div>
+                                </ScrollArea>
                               );
                             })()
                           ) : (
@@ -6791,7 +6805,7 @@ export default function App() {
                     </div>
                   </div>
                 )}
-              </div>
+              </ScrollArea>
             </>
           )}
         </main>

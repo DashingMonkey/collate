@@ -87,6 +87,12 @@
   --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.06);
   --backdrop: rgba(15, 23, 42, 0.2);
 
+  /* 悬浮滚动条（与 Monaco 主题色板保持一致） */
+  --scrollbar-thumb: rgba(15, 23, 42, 0.14);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.24);
+  --scrollbar-thumb-active: rgba(15, 23, 42, 0.36);
+  --scrollbar-shadow: rgba(15, 23, 42, 0.08);
+
   /* 历史分支图谱泳道色 */
   --graph-0: #2563eb;
   --graph-1: #16a34a;
@@ -158,6 +164,11 @@
   --shadow-drawer: 0 20px 56px rgba(0, 0, 0, 0.58), 0 2px 6px rgba(0, 0, 0, 0.35);
   --shadow-modal: 0 28px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --backdrop: rgba(5, 7, 10, 0.46);
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.13);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.22);
+  --scrollbar-thumb-active: rgba(255, 255, 255, 0.34);
+  --scrollbar-shadow: rgba(0, 0, 0, 0.36);
 
   --graph-0: #5b8def;
   --graph-1: #3ecf8e;
@@ -397,6 +408,7 @@ svg {
 }
 
 /* ---------- 滚动条 ---------- */
+/* 原生滚动条兜底（用于 <textarea>、Markdown 原始 <pre> 等非 ScrollArea 容器） */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -414,6 +426,153 @@ svg {
 }
 ::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+/* 悬浮滚动条容器（Overlay Scrollbar）：零布局占位、零横向抖动 */
+.xscroll {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.xscroll.is-fill {
+  flex: 1 1 0%;
+}
+.xscroll.is-grow {
+  flex: 1 1 auto;
+}
+.xscroll-viewport {
+  min-width: 0;
+  min-height: 0;
+  scrollbar-width: none;
+}
+.xscroll.is-fill > .xscroll-viewport {
+  flex: 1 1 0%;
+}
+.xscroll.is-grow > .xscroll-viewport {
+  flex: 1 1 auto;
+}
+.xscroll-viewport::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.xscroll-track {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.xscroll-track.vertical {
+  top: 2px;
+  right: 1px;
+  bottom: 2px;
+  width: 8px;
+}
+.xscroll-track.horizontal {
+  left: 2px;
+  right: 2px;
+  bottom: 1px;
+  height: 8px;
+}
+.xscroll[data-has-x='true'] > .xscroll-track.vertical {
+  bottom: 10px;
+}
+.xscroll[data-has-y='true'] > .xscroll-track.horizontal {
+  right: 10px;
+}
+/* 默认 always：内容溢出即极淡常驻，兼顾防抖与防假底 */
+.xscroll[data-has-y='true'] > .xscroll-track.vertical,
+.xscroll[data-has-x='true'] > .xscroll-track.horizontal {
+  opacity: 1;
+}
+/* subtle（多栏侧边栏）：静止态更轻，hover/滚动/拖动时平滑提亮 */
+.xscroll.is-subtle[data-has-y='true'] > .xscroll-track.vertical,
+.xscroll.is-subtle[data-has-x='true'] > .xscroll-track.horizontal {
+  opacity: 0.62;
+}
+.xscroll.is-subtle:hover[data-has-y='true'] > .xscroll-track.vertical,
+.xscroll.is-subtle:hover[data-has-x='true'] > .xscroll-track.horizontal,
+.xscroll.is-subtle[data-scrolling='true'][data-has-y='true'] > .xscroll-track.vertical,
+.xscroll.is-subtle[data-scrolling='true'][data-has-x='true'] > .xscroll-track.horizontal,
+.xscroll.is-subtle[data-dragging='y'][data-has-y='true'] > .xscroll-track.vertical,
+.xscroll.is-subtle[data-dragging='x'][data-has-x='true'] > .xscroll-track.horizontal {
+  opacity: 1;
+  transition-duration: 100ms;
+}
+.xscroll-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  touch-action: none;
+  contain: layout style;
+  will-change: transform;
+}
+.xscroll[data-has-y='true'] > .xscroll-track.vertical > .xscroll-thumb,
+.xscroll[data-has-x='true'] > .xscroll-track.horizontal > .xscroll-thumb {
+  pointer-events: auto;
+}
+.xscroll-track.vertical > .xscroll-thumb {
+  width: 100%;
+}
+.xscroll-track.horizontal > .xscroll-thumb {
+  height: 100%;
+}
+.xscroll-thumb::after {
+  content: '';
+  position: absolute;
+  border-radius: 99px;
+  background: var(--scrollbar-thumb);
+  transition:
+    background-color 140ms ease,
+    width 120ms ease,
+    height 120ms ease;
+}
+.xscroll-track.vertical > .xscroll-thumb::after {
+  top: 0;
+  right: 1px;
+  bottom: 0;
+  width: 4px;
+}
+.xscroll-track.horizontal > .xscroll-thumb::after {
+  left: 0;
+  right: 0;
+  bottom: 1px;
+  height: 4px;
+}
+.xscroll:hover > .xscroll-track > .xscroll-thumb::after,
+.xscroll[data-scrolling='true'] > .xscroll-track > .xscroll-thumb::after {
+  background: var(--scrollbar-thumb-hover);
+}
+.xscroll-track.vertical > .xscroll-thumb:hover::after,
+.xscroll[data-dragging='y'] > .xscroll-track.vertical > .xscroll-thumb::after {
+  width: 6px;
+  background: var(--scrollbar-thumb-active);
+}
+.xscroll-track.horizontal > .xscroll-thumb:hover::after,
+.xscroll[data-dragging='x'] > .xscroll-track.horizontal > .xscroll-thumb::after {
+  height: 6px;
+  background: var(--scrollbar-thumb-active);
+}
+.xscroll-shadow-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  z-index: 19;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow: inset 0 6px 6px -6px var(--scrollbar-shadow);
+  transition: opacity 140ms ease;
+}
+.xscroll[data-scrolled-top='true'] > .xscroll-shadow-top {
+  opacity: 1;
 }
 
 /* ---------- 基础按钮、徽章与加载 ---------- */
@@ -671,19 +830,27 @@ svg {
   left: 0;
   min-width: 100%;
   max-height: 280px;
-  overflow-y: auto;
+  overflow: hidden;
   z-index: 80;
   display: flex;
   flex-direction: column;
-  gap: 1px;
   background: var(--pop);
   border: 1px solid var(--border-float);
   border-radius: var(--r-md);
   box-shadow: var(--shadow-pop);
-  padding: 4px;
+  padding: 0;
   transform-origin: top left;
   --xpop-y: -3px;
   animation: xpop 0.14s cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+.xselect-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 .xselect-menu.js-motion {
   animation: none;
@@ -723,8 +890,8 @@ svg {
 .menu-hover-pill.danger {
   background: var(--bad-soft);
 }
-.xselect-menu.has-hover-pill .xselect-item:not(.selected):hover,
-.xselect-menu.has-hover-pill .xselect-item:not(.selected).active,
+.xselect-menu .xselect-list.has-hover-pill .xselect-item:not(.selected):hover,
+.xselect-menu .xselect-list.has-hover-pill .xselect-item:not(.selected).active,
 .ws-list.has-hover-pill .ws-row:not(.selected):hover {
   background: transparent;
 }
@@ -1491,7 +1658,6 @@ svg {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
 }
@@ -2329,6 +2495,9 @@ svg {
   .menu-hover-pill,
   .chev-rot,
   .xselect-chev,
+  .xscroll-track,
+  .xscroll-thumb::after,
+  .xscroll-shadow-top,
   .ws-row,
   .ws-row-acts,
   .accent-choice,

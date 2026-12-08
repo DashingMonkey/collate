@@ -85,6 +85,7 @@ import { ACCENT_THEMES, fullPath } from '../workbench';
 import { Collapsible } from './Collapsible';
 import { InfoTip } from './InfoTip';
 import { confirmDialog } from './ConfirmDialog';
+import { ScrollArea } from './ScrollArea';
 import { Segmented } from './Segmented';
 import { SkillsSettings } from './SkillsSettings';
 import { Select } from './Select';
@@ -114,7 +115,7 @@ export function Modal({
   const confirmingRef = useRef(false);
   const { requestClose } = useModalDialog(ref, {
     initialFocusSelector,
-    contentSelector: '.modal-tabs, .settings-body, .rule-body',
+    contentSelector: '.modal-tabs, .settings-body-area, .rule-body',
   });
   const handleClose = () => {
     if (!beforeClose) {
@@ -876,8 +877,15 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
           {t('settings:tabs.application')}
         </button>
       </nav>
-      {/* 固定高度的面板主体：切 tab 高度不变，内容放不下时出现滚动条 */}
-      <div ref={tabBodyRef} className="settings-body">
+      {/* 固定高度的面板主体：切 tab 高度不变，内容放不下时悬浮滚动条不挤压内容 */}
+      <ScrollArea
+        className="settings-body-area"
+        layout="fill"
+        visibility="always"
+        topShadow
+        viewportRef={tabBodyRef}
+        viewportClassName="settings-body"
+      >
         {tab === 'skills' && <SkillsSettings />}
         {tab === 'providers' && (
           <div className="provider-layout">
@@ -1581,7 +1589,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                         <X size={12} />
                       </button>
                     </div>
-                    <div className="remote-models-list">
+                    <ScrollArea viewportClassName="remote-models-list">
                       {filteredRemoteModels.slice(0, 80).map((m) => {
                         const added = enabledModels.includes(m.id);
                         const ctx = formatContextTokens(
@@ -1604,7 +1612,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                       {filteredRemoteModels.length === 0 && (
                         <div className="models-empty">{t('settings:providers.noMatchingRemoteModels')}</div>
                       )}
-                    </div>
+                    </ScrollArea>
                   </div>
                 </Collapsible>
               </section>
@@ -2203,7 +2211,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
             </section>
           </div>
         )}
-      </div>
+      </ScrollArea>
     </Modal>
   );
 }

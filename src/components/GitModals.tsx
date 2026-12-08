@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { AlertTriangle, Copy, RotateCcw, Upload, X } from 'lucide-react';
 import { useModalDialog } from '../dialog';
 import { pushFailDetailText, type PushFailContext, type ResetTarget } from '../workbench';
+import { ScrollArea } from './ScrollArea';
 
 /** Reset（Soft / Hard）危险操作确认弹窗（参考 dsh-git-panel ConfirmModal）。 */
 export function ResetConfirmModal({
@@ -70,13 +71,13 @@ export function ResetConfirmModal({
                 count: target.discardPaths.length,
               })}
             </p>
-            <ul className="git-modal-path-list">
+            <ScrollArea axis="both" viewportAs="ul" viewportClassName="git-modal-path-list">
               {target.discardPaths.slice(0, 5).map((path) => (
                 <li key={path} title={path}>
                   {path}
                 </li>
               ))}
-            </ul>
+            </ScrollArea>
             {target.discardPaths.length > 5 && (
               <p className="git-modal-note warn">
                 {t('workbench:gitModals.hardResetDirtyMore', {
@@ -212,7 +213,9 @@ export function PushFailModal({
               </button>
             </div>
           )}
-          <pre className="git-modal-detail">{detail}</pre>
+          <ScrollArea viewportAs="pre" viewportClassName="git-modal-detail">
+            {detail}
+          </ScrollArea>
         </div>
         {undoError && <p className="git-modal-note danger">{undoError}</p>}
       </div>

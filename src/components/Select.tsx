@@ -12,6 +12,7 @@ import {
   usePresence,
   type FloatingMenuLayout,
 } from '../motion';
+import { ScrollArea } from './ScrollArea';
 
 export type SelectOption = { value: string; label: string; description?: string };
 
@@ -42,6 +43,7 @@ export function Select({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const hoverPillRef = useRef<HTMLSpanElement>(null);
   const viaKeyboardRef = useRef(false);
   const layoutRef = useRef<FloatingMenuLayout | null>(null);
@@ -65,8 +67,12 @@ export function Select({
     if (!trigger) return null;
     const triggerRect = trigger.getBoundingClientRect();
     const menu = menuRef.current;
+    const list = listRef.current;
     const measured = menu
-      ? { width: menu.offsetWidth || menu.scrollWidth, height: menu.scrollHeight + 2 }
+      ? {
+          width: menu.offsetWidth || menu.scrollWidth,
+          height: (list ? list.scrollHeight : menu.scrollHeight) + 2,
+        }
       : { width: triggerRect.width, height: Math.min(280, options.length * 34 + 10) };
     const next = computeFloatingMenuLayout(
       triggerRect,
@@ -177,10 +183,10 @@ export function Select({
   }, [open, mounted, finishExit]);
 
   const syncHoverPill = useCallback((idx: number) => {
-    const menu = menuRef.current;
+    const list = listRef.current;
     const pill = hoverPillRef.current;
-    if (!menu || !pill) return;
-    const item = menu.querySelectorAll<HTMLElement>('.xselect-item')[idx];
+    if (!list || !pill) return;
+    const item = list.querySelectorAll<HTMLElement>('.xselect-item')[idx];
     if (!item || item.classList.contains('selected')) {
       pill.style.opacity = '0';
       return;
@@ -192,9 +198,9 @@ export function Select({
 
   useEffect(() => {
     if (!open) return;
-    const menu = menuRef.current;
-    const item = menu?.querySelectorAll<HTMLElement>('.xselect-item')[active] ?? null;
-    scrollChildIntoView(menu, item);
+    const list = listRef.current;
+    const item = list?.querySelectorAll<HTMLElement>('.xselect-item')[active] ?? null;
+    scrollChildIntoView(list, item);
     syncHoverPill(active);
   }, [open, active, syncHoverPill]);
 
@@ -267,7 +273,7 @@ export function Select({
           <div
             ref={menuRef}
             popover="manual"
-            className={`xselect-menu is-portaled has-hover-pill js-motion ${variant}`}
+            className={`xselect-menu is-portaled js-motion ${variant}`}
             role="listbox"
             inert={!open}
             style={
@@ -284,31 +290,39 @@ export function Select({
                   }
                 : undefined
             }
-            onMouseLeave={() => {
-              if (hoverPillRef.current) hoverPillRef.current.style.opacity = '0';
-            }}
           >
-            <span ref={hoverPillRef} className="menu-hover-pill" aria-hidden="true" />
-            {options.map((o, i) => (
-              <button
-                type="button"
-                key={o.value}
-                role="option"
-                aria-selected={o.value === value}
-                className={`xselect-item ${o.value === value ? 'selected' : ''} ${i === active ? 'active' : ''}`}
-                onMouseEnter={() => {
-                  setActive(i);
-                  syncHoverPill(i);
-                }}
-                onClick={(e) => choose(o.value, e.detail === 0)}
-              >
-                <span className="xitem-main">
-                  {o.label}
-                  {o.description && <small>{o.description}</small>}
-                </span>
-                <Check size={14} className="xcheck" />
-              </button>
-            ))}
+            <ScrollArea
+              layout="grow"
+              viewportRef={listRef}
+              viewportClassName="xselect-list has-hover-pill"
+              viewportProps={{
+                onMouseLeave: () => {
+                  if (hoverPillRef.current) hoverPillRef.current.style.opacity = '0';
+                },
+              }}
+            >
+              <span ref={hoverPillRef} className="menu-hover-pill" aria-hidden="true" />
+              {options.map((o, i) => (
+                <button
+                  type="button"
+                  key={o.value}
+                  role="option"
+                  aria-selected={o.value === value}
+                  className={`xselect-item ${o.value === value ? 'selected' : ''} ${i === active ? 'active' : ''}`}
+                  onMouseEnter={() => {
+                    setActive(i);
+                    syncHoverPill(i);
+                  }}
+                  onClick={(e) => choose(o.value, e.detail === 0)}
+                >
+                  <span className="xitem-main">
+                    {o.label}
+                    {o.description && <small>{o.description}</small>}
+                  </span>
+                  <Check size={14} className="xcheck" />
+                </button>
+              ))}
+            </ScrollArea>
           </div>,
           // 若位于原生 showModal() <dialog> 内，须挂到该 dialog 子树中（避免被模态对话框标为 inert 不可点击），
           // 同时配合 popover="manual" 升入 Top Layer，确保不被弹窗 overflow 裁切。

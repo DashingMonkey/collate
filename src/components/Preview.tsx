@@ -10,6 +10,7 @@ import type { monaco } from '../monaco';
 import { call, useApp } from '../state';
 import { resolveAnchoredLineRange, type ResolvedLineRange } from '../workbench';
 import { Report } from './Report';
+import { ScrollArea } from './ScrollArea';
 
 let collateThemesRegistered = false;
 function ensureCollateThemes(ns: typeof monaco) {
@@ -618,9 +619,9 @@ export function Preview({
           {t('workbench:preview.loadingFixed')}
         </div>
       ) : 'rawMarkdown' in data ? (
-        <div className="preview-scroll">
+        <ScrollArea layout="fill" axis="both" viewportClassName="preview-scroll">
           <Report report={data} open={open} />
-        </div>
+        </ScrollArea>
       ) : 'before' in data ? (
         <>
           <div className="version-labels">

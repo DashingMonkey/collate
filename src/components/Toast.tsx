@@ -13,6 +13,7 @@ import {
 } from '../motion';
 import { useApp } from '../state';
 import type { Toast, ToastKind } from '../toast';
+import { ScrollArea } from './ScrollArea';
 
 export interface ToastPortalContainer {
   appendChild(node: Node): Node;
@@ -123,7 +124,9 @@ function ToastItem({
       </span>
       <div className="toast-content">
         {toast.title && <strong className="toast-title">{toast.title}</strong>}
-        <span className={`toast-message ${toast.title ? '' : 'solo'}`}>{toast.message}</span>
+        <ScrollArea axis="both" viewportClassName={`toast-message ${toast.title ? '' : 'solo'}`}>
+          {toast.message}
+        </ScrollArea>
         {action && (
           <div className="toast-actions">
             <button

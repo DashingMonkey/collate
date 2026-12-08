@@ -10,6 +10,7 @@ import {
   usePresence,
 } from '../motion';
 import { fullPath } from '../workbench';
+import { ScrollArea } from './ScrollArea';
 
 export function WorkspaceSwitcher({
   workspaces,
@@ -182,7 +183,12 @@ export function WorkspaceSwitcher({
               />
             </div>
           )}
-          <div ref={listRef} className="ws-list has-hover-pill" onMouseLeave={hideHoverPill}>
+          <ScrollArea
+            layout="grow"
+            viewportRef={listRef}
+            viewportClassName="ws-list has-hover-pill"
+            viewportProps={{ onMouseLeave: hideHoverPill }}
+          >
             <span ref={hoverPillRef} className="menu-hover-pill" aria-hidden="true" />
             {filtered.length === 0 && (
               <div className="ws-empty">
@@ -253,7 +259,7 @@ export function WorkspaceSwitcher({
                 </div>
               );
             })}
-          </div>
+          </ScrollArea>
           <div className="ws-menu-foot">
             <button
               type="button"
