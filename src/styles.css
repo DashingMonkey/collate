@@ -59,6 +59,7 @@
   --onprimary: #ffffff;
   --accentbg: rgba(194, 81, 26, 0.09);
   --accent-border: rgba(194, 81, 26, 0.28);
+  --focus-ring: color-mix(in srgb, var(--accent) 55%, transparent);
 
   /* 语义色 */
   --ok: #15803d;
@@ -304,7 +305,7 @@ input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 [tabindex]:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 1.5px solid var(--focus-ring);
   outline-offset: 1px;
 }
 .modal:focus,
@@ -1173,6 +1174,13 @@ svg {
 .ws-row .ws-pick.selected {
   background: transparent;
 }
+.ws-row .ws-pick:focus-visible {
+  outline: none;
+}
+.ws-row:has(.ws-pick:focus-visible) {
+  outline: 1.5px solid var(--focus-ring);
+  outline-offset: -1px;
+}
 .ws-pick-body {
   flex: 1;
   min-width: 0;
@@ -1923,6 +1931,7 @@ svg {
   align-items: center;
   gap: 4px;
   padding: 4px 6px;
+  border-radius: calc(var(--r-sm) - 1px);
 }
 .model-pick {
   flex: 1;
@@ -1935,6 +1944,13 @@ svg {
 }
 .model-pick:hover:not(:disabled) {
   background: transparent;
+}
+.model-pick:focus-visible {
+  outline: none;
+}
+.model-row:has(.model-pick:focus-visible) {
+  outline: 1.5px solid var(--focus-ring);
+  outline-offset: -1.5px;
 }
 .model-radio {
   width: 15px;
