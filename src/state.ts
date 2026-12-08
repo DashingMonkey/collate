@@ -52,7 +52,7 @@ export async function call<T>(request: Promise<Result<T>>) {
 
 export interface WorkspaceUI {
   phase: Phase;
-  sidebar: 'commit' | 'history' | 'reports';
+  sidebar: 'files' | 'commit' | 'history' | 'reports';
   collapsed: boolean;
   leftWidth: number;
   rightWidth: number;
@@ -96,6 +96,7 @@ export function resolveWorkspaceUi(
   return {
     phase: saved?.phase ?? defaultWorkspaceUi.phase,
     sidebar:
+      rawSidebar === 'files' ||
       rawSidebar === 'explorer' ||
       rawSidebar === 'commit' ||
       rawSidebar === 'history' ||

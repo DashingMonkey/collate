@@ -1736,14 +1736,21 @@ fn normalize_optional_prefix(raw: Option<&str>) -> Result<Option<String>> {
     }
 }
 
+const MAX_CODEBASE_SCOPE_PATHS: usize = 200;
+
 fn normalize_dir_prefixes(raw: Option<&Value>) -> Result<Vec<String>> {
     let Some(val) = raw.filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
     };
-    let arr = val
-        .as_array()
-        .filter(|a| a.len() <= 200)
-        .ok_or_else(|| invalid("paths"))?;
+    let arr = val.as_array().ok_or_else(|| invalid("paths"))?;
+    if arr.len() > MAX_CODEBASE_SCOPE_PATHS {
+        return Err(AppError::i18n(
+            "INVALID_ARGUMENT",
+            "reviews.tooManyScopePaths",
+            format!("单个仓库最多指定 {MAX_CODEBASE_SCOPE_PATHS} 个审查路径，请改选上级目录或整仓"),
+        )
+        .with_params([("limit", MAX_CODEBASE_SCOPE_PATHS.to_string())]));
+    }
     let mut normalized = Vec::with_capacity(arr.len());
     for item in arr {
         let s = item.as_str().ok_or_else(|| invalid("paths"))?;

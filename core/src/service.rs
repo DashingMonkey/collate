@@ -262,6 +262,12 @@ impl Service {
                 optional_string(&p, "pathKey"),
                 p["showIgnored"] == true,
             ),
+            "files.search" => self.search_files(
+                string(&p, "workspaceId")?,
+                string(&p, "query")?,
+                p["showIgnored"] == true,
+                p.get("limit").and_then(Value::as_u64).unwrap_or(150) as usize,
+            ),
             "files.read" => {
                 let ws = string(&p, "workspaceId")?;
                 let root = self.workspace_root(ws)?;
@@ -758,6 +764,69 @@ impl Service {
             json!({"repositoryIds":found,"complete":limitations.is_empty(),"limitations":limitations,"directoriesScanned":count}),
         )
     }
+    fn annotate_git_ignored(
+        &self,
+        root: &Path,
+        repo_roots: &[PathBuf],
+        raw_rels: &[Vec<u8>],
+    ) -> Vec<bool> {
+        let mut flags = vec![false; raw_rels.len()];
+        let Some(git) = self.git_optional() else {
+            return flags;
+        };
+        if repo_roots.is_empty() || raw_rels.is_empty() {
+            return flags;
+        }
+        let mut groups = std::collections::HashMap::<PathBuf, Vec<(usize, Vec<u8>)>>::new();
+        for (index, raw_rel) in raw_rels.iter().enumerate() {
+            let path = root.join(os(raw_rel));
+            if let Some(repo_root) = repo_roots
+                .iter()
+                .filter(|repo_root| path.starts_with(repo_root))
+                .max_by_key(|repo_root| repo_root.as_os_str().len())
+            {
+                let Ok(relative) = path.strip_prefix(repo_root) else {
+                    continue;
+                };
+                if relative.as_os_str().is_empty() {
+                    continue;
+                }
+                groups
+                    .entry(repo_root.clone())
+                    .or_default()
+                    .push((index, raw(relative.as_os_str())));
+            }
+        }
+        for (repo, paths) in groups {
+            let mut input = Vec::new();
+            for (_, path) in &paths {
+                input.extend_from_slice(path);
+                input.push(0);
+            }
+            // 按仓库容错降级：单个仓库 git check-ignore 失败时仅该仓保持 false，
+            // 不影响其他正常仓库的标注，也不阻断文件浏览器列目录。
+            let Ok(out) = git.run(
+                &repo,
+                &["check-ignore", "--stdin", "-z"],
+                Some(&input),
+                false,
+            ) else {
+                continue;
+            };
+            if !out.success && !out.stderr.trim().is_empty() {
+                continue;
+            }
+            let ignored: std::collections::HashSet<_> = out
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .collect();
+            for (index, path) in paths {
+                flags[index] = ignored.contains(path.as_slice());
+            }
+        }
+        flags
+    }
     fn list_files(&self, ws: &str, key: Option<&str>, show_ignored: bool) -> Result<Value> {
         let root = self.workspace_root(ws)?;
         let dir = if let Some(key) = key {
@@ -817,66 +886,26 @@ impl Service {
             .map(|(raw_rel, ..)| raw_rel.as_slice())
             .collect();
         let keys = self.store.tokens(ws, &raw_refs)?;
+        let raw_owned: Vec<Vec<u8>> = pending
+            .iter()
+            .map(|(raw_rel, ..)| raw_rel.clone())
+            .collect();
+        let ignored_flags = self.annotate_git_ignored(&root, &repo_roots, &raw_owned);
         let mut result: Vec<FileNode> = pending
             .iter()
             .zip(keys)
+            .zip(ignored_flags)
             .map(
-                |((_, name, display_path, directory, symlink), path_key)| FileNode {
+                |(((_, name, display_path, directory, symlink), path_key), ignored)| FileNode {
                     path_key,
                     name: name.clone(),
                     display_path: display_path.clone(),
                     directory: *directory,
                     symlink: *symlink,
-                    ignored: false,
+                    ignored,
                 },
             )
             .collect();
-        if let Some(git) = self.git_optional() {
-            let mut groups = std::collections::HashMap::<PathBuf, Vec<(usize, Vec<u8>)>>::new();
-            for (index, (raw_rel, ..)) in pending.iter().enumerate() {
-                let path = root.join(os(raw_rel));
-                if let Some(repo_root) = repo_roots
-                    .iter()
-                    .filter(|repo_root| path.starts_with(repo_root))
-                    .max_by_key(|repo_root| repo_root.as_os_str().len())
-                {
-                    let relative = path
-                        .strip_prefix(repo_root)
-                        .map_err(|_| invalid_i18n("workspace.pathOutOfBounds", "路径越界"))?;
-                    if relative.as_os_str().is_empty() {
-                        continue;
-                    }
-                    groups
-                        .entry(repo_root.clone())
-                        .or_default()
-                        .push((index, raw(relative.as_os_str())));
-                }
-            }
-            for (repo, paths) in groups {
-                let mut input = Vec::new();
-                for (_, path) in &paths {
-                    input.extend_from_slice(path);
-                    input.push(0);
-                }
-                let out = git.run(
-                    &repo,
-                    &["check-ignore", "--stdin", "-z"],
-                    Some(&input),
-                    false,
-                )?;
-                if !out.success && !out.stderr.trim().is_empty() {
-                    return Err(crate::git::git_error(&out.stderr));
-                }
-                let ignored: std::collections::HashSet<_> = out
-                    .stdout
-                    .split(|byte| *byte == 0)
-                    .filter(|path| !path.is_empty())
-                    .collect();
-                for (index, path) in paths {
-                    result[index].ignored = ignored.contains(path.as_slice());
-                }
-            }
-        }
         result.retain(|node| show_ignored || !node.ignored);
         result.sort_by(|a, b| {
             b.directory
@@ -884,6 +913,606 @@ impl Service {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         value(result)
+    }
+    fn search_files(
+        &self,
+        ws: &str,
+        query: &str,
+        show_ignored: bool,
+        limit: usize,
+    ) -> Result<Value> {
+        let needle = query.trim().replace('\\', "/").to_lowercase();
+        if needle.is_empty() {
+            return Ok(json!({ "items": [], "truncated": false }));
+        }
+        let max_results = limit.clamp(1, 200);
+        let candidate_cap = max_results * 4;
+        const MAX_SEARCH_DIRS: usize = 2_000;
+        const MAX_SEARCH_ENTRIES: usize = 25_000;
+        // 有界近似时间预算：避免大目录或慢磁盘长期占用 worker。
+        const SEARCH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+        let root = self.workspace_root(ws)?;
+        let repos = self.repositories(ws)?;
+        let repo_roots: Vec<PathBuf> = repos
+            .iter()
+            .filter_map(|repo| Git::paths(&self.store, &repo.id).ok().map(|p| p.root))
+            .collect();
+        let git_opt = self.git_optional();
+        // 只要 Git 可用，所有已登记仓库均由快路径（含失败保护）负责，非仓库 BFS 绝不下钻这些子树，
+        // 既避免 show_ignored=true 重复遍历大仓库挤占非仓库预算，也防止快路径失败时裸扫泄漏被忽略文件。
+        let skip_bfs_repo_roots: std::collections::HashSet<PathBuf> = if git_opt.is_some() {
+            repo_roots.iter().cloned().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        let started = Instant::now();
+        let mut scanned_entries = 0usize;
+        let mut truncated = false;
+        let mut fast_matches: Vec<(Vec<u8>, String, String, bool, bool, bool)> = Vec::new();
+        let mut non_repo_matches: Vec<(Vec<u8>, String, String, bool, bool, bool)> = Vec::new();
+        let mut ignored_matches: Vec<(Vec<u8>, String, String, bool, bool, bool)> = Vec::new();
+        let mut seen_rel_paths: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        let mut covered_repo_order: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+        let join_native_bytes = |repo_prefix: &Path, sub: &[u8]| -> PathBuf {
+            let mut p = if repo_prefix.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                repo_prefix.to_path_buf()
+            };
+            for seg in sub.split(|b| *b == b'/') {
+                if !seg.is_empty() {
+                    p.push(os(seg));
+                }
+            }
+            p
+        };
+
+        // 1. 无论 show_ignored 是否开启，均先对工作空间内 Git 仓库走单次 `git ls-files` 快路径：
+        //    源码永不被忽略目录预算挤掉，且按原始字节分段构造 PathBuf，保持非 UTF-8 文件名与 files.list 的 path_key 一致。
+        if let Some(git) = git_opt.as_ref() {
+            for repo_root in &repo_roots {
+                if fast_matches.len() >= candidate_cap
+                    || scanned_entries >= MAX_SEARCH_ENTRIES
+                    || started.elapsed() > SEARCH_TIMEOUT
+                {
+                    truncated = true;
+                    break;
+                }
+                let Ok(repo_prefix) = repo_root.strip_prefix(&root) else {
+                    continue;
+                };
+                let Ok(listed_bytes) = git.bytes(
+                    repo_root,
+                    &[
+                        "ls-files",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "-z",
+                    ],
+                ) else {
+                    truncated = true;
+                    continue;
+                };
+                let Ok(deleted_bytes) = git.bytes(repo_root, &["ls-files", "--deleted", "-z"])
+                else {
+                    truncated = true;
+                    continue;
+                };
+                covered_repo_order.push((repo_root.clone(), repo_prefix.to_path_buf()));
+                let deleted: std::collections::HashSet<&[u8]> = deleted_bytes
+                    .split(|b| *b == 0)
+                    .filter(|b| !b.is_empty())
+                    .collect();
+                let mut seen_repo_dirs: std::collections::HashSet<Vec<u8>> =
+                    std::collections::HashSet::new();
+                for rel_bytes in listed_bytes
+                    .split(|b| *b == 0)
+                    .filter(|b| !b.is_empty() && !deleted.contains(b))
+                {
+                    scanned_entries += 1;
+                    if scanned_entries > MAX_SEARCH_ENTRIES {
+                        truncated = true;
+                        break;
+                    }
+                    // 反向派生仓库内所有含可审文件的父目录，使其同样可被搜索命中。
+                    let mut end = rel_bytes.len();
+                    while let Some(slash) = rel_bytes[..end].iter().rposition(|&b| b == b'/') {
+                        let dir_bytes = &rel_bytes[..slash];
+                        if !dir_bytes.is_empty() && seen_repo_dirs.insert(dir_bytes.to_vec()) {
+                            let ws_dir = join_native_bytes(repo_prefix, dir_bytes);
+                            let raw_dir = raw(ws_dir.as_os_str());
+                            if seen_rel_paths.insert(raw_dir.clone()) {
+                                let display_dir = ws_dir.to_string_lossy().into_owned();
+                                if display_dir
+                                    .replace('\\', "/")
+                                    .to_lowercase()
+                                    .contains(&needle)
+                                {
+                                    let name_bytes = dir_bytes
+                                        .rsplit(|b| *b == b'/')
+                                        .next()
+                                        .unwrap_or(dir_bytes);
+                                    let name = String::from_utf8_lossy(name_bytes).into_owned();
+                                    fast_matches.push((
+                                        raw_dir,
+                                        name,
+                                        display_dir,
+                                        true,
+                                        false,
+                                        false,
+                                    ));
+                                    if fast_matches.len() >= candidate_cap {
+                                        truncated = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        end = slash;
+                    }
+                    if fast_matches.len() >= candidate_cap {
+                        break;
+                    }
+                    let ws_file = join_native_bytes(repo_prefix, rel_bytes);
+                    let raw_file = raw(ws_file.as_os_str());
+                    if seen_rel_paths.insert(raw_file.clone()) {
+                        let display_file = ws_file.to_string_lossy().into_owned();
+                        if display_file
+                            .replace('\\', "/")
+                            .to_lowercase()
+                            .contains(&needle)
+                        {
+                            let name_bytes =
+                                rel_bytes.rsplit(|b| *b == b'/').next().unwrap_or(rel_bytes);
+                            let name = String::from_utf8_lossy(name_bytes).into_owned();
+                            fast_matches.push((raw_file, name, display_file, false, false, false));
+                            if fast_matches.len() >= candidate_cap {
+                                truncated = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 非仓库区域 BFS：扫描非 Git 目录与多仓库外层目录，不下钻任何已登记仓库子树。
+        //    先于阶段 3 执行，保证 show_ignored=true 时非仓库目录永不被仓库忽略项抢占预算。
+        let need_non_repo_bfs = !skip_bfs_repo_roots.contains(&root);
+        if need_non_repo_bfs {
+            if started.elapsed() > SEARCH_TIMEOUT {
+                truncated = true;
+            } else {
+                let capability =
+                    cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+                let mut queue: VecDeque<PathBuf> = VecDeque::from([PathBuf::new()]);
+                let mut visited_dirs = 0usize;
+                let mut bfs_scanned = 0usize;
+
+                while let Some(rel_dir) = queue.pop_front() {
+                    if visited_dirs >= MAX_SEARCH_DIRS
+                        || bfs_scanned >= MAX_SEARCH_ENTRIES
+                        || (visited_dirs > 0 && started.elapsed() > SEARCH_TIMEOUT)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    visited_dirs += 1;
+                    let read_target = if rel_dir.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        rel_dir.as_path()
+                    };
+                    let entries = match capability.read_dir(read_target) {
+                        Ok(iter) => iter,
+                        Err(_) => {
+                            truncated = true;
+                            continue;
+                        }
+                    };
+                    let mut subdirs: Vec<PathBuf> = Vec::new();
+                    for entry_res in entries {
+                        let Ok(entry) = entry_res else {
+                            truncated = true;
+                            continue;
+                        };
+                        let file_name = entry.file_name();
+                        if file_name == ".git" {
+                            continue;
+                        }
+                        bfs_scanned += 1;
+                        if bfs_scanned > MAX_SEARCH_ENTRIES {
+                            truncated = true;
+                            break;
+                        }
+                        let Ok(ty) = entry.file_type() else {
+                            truncated = true;
+                            continue;
+                        };
+                        let directory = ty.is_dir();
+                        let symlink = ty.is_symlink();
+                        let rel_path = if rel_dir.as_os_str().is_empty() {
+                            PathBuf::from(&file_name)
+                        } else {
+                            rel_dir.join(&file_name)
+                        };
+                        let full_path = root.join(&rel_path);
+                        let is_repo_dir = directory && skip_bfs_repo_roots.contains(&full_path);
+
+                        if !show_ignored
+                            && directory
+                            && !is_repo_dir
+                            && should_skip_scan_dir(&file_name)
+                        {
+                            continue;
+                        }
+
+                        let raw_rel = raw(rel_path.as_os_str());
+                        if seen_rel_paths.insert(raw_rel.clone()) {
+                            let display_path = rel_path.to_string_lossy().into_owned();
+                            if display_path
+                                .replace('\\', "/")
+                                .to_lowercase()
+                                .contains(&needle)
+                            {
+                                let name = file_name.to_string_lossy().into_owned();
+                                non_repo_matches.push((
+                                    raw_rel,
+                                    name,
+                                    display_path,
+                                    directory,
+                                    symlink,
+                                    false,
+                                ));
+                                if non_repo_matches.len() >= candidate_cap {
+                                    truncated = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if directory && !symlink && !is_repo_dir {
+                            if show_ignored && is_heavy_ignored_cache_dir(&file_name) {
+                                // 保留重目录本身可被命中，但不深入展开数万级第三方依赖/构建缓存。
+                                truncated = true;
+                            } else {
+                                subdirs.push(rel_path);
+                            }
+                        }
+                    }
+                    if non_repo_matches.len() >= candidate_cap || bfs_scanned > MAX_SEARCH_ENTRIES {
+                        break;
+                    }
+                    subdirs.sort();
+                    for sub in subdirs {
+                        queue.push_back(sub);
+                    }
+                }
+            }
+        }
+
+        // 3. show_ignored=true 时补充已覆盖仓库的被忽略项：
+        //    通过 `git ls-files --others --ignored --exclude-standard --directory -z` 精确获取被忽略文件与顶层被忽略目录，
+        //    仅对普通被忽略目录（非 node_modules/target 等重型缓存）执行有界 BFS，零重复扫描仓库已跟踪子树。
+        if show_ignored
+            && let Some(git) = git_opt.as_ref()
+            && !covered_repo_order.is_empty()
+        {
+            let mut ignored_scanned = 0usize;
+            let mut ignored_bfs_dirs: Vec<PathBuf> = Vec::new();
+            for (repo_root, repo_prefix) in &covered_repo_order {
+                if ignored_matches.len() >= candidate_cap
+                    || ignored_scanned >= MAX_SEARCH_ENTRIES
+                    || started.elapsed() > SEARCH_TIMEOUT
+                {
+                    truncated = true;
+                    break;
+                }
+                let Ok(ignored_bytes) = git.bytes(
+                    repo_root,
+                    &[
+                        "ls-files",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "--directory",
+                        "-z",
+                    ],
+                ) else {
+                    truncated = true;
+                    continue;
+                };
+                let mut seen_repo_dirs: std::collections::HashSet<Vec<u8>> =
+                    std::collections::HashSet::new();
+                for entry_bytes in ignored_bytes.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+                    ignored_scanned += 1;
+                    if ignored_scanned > MAX_SEARCH_ENTRIES {
+                        truncated = true;
+                        break;
+                    }
+                    let is_dir_entry = entry_bytes.ends_with(b"/");
+                    let trimmed_bytes = entry_bytes.strip_suffix(b"/").unwrap_or(entry_bytes);
+                    if trimmed_bytes.is_empty() {
+                        continue;
+                    }
+                    // 反向派生未被整体忽略的祖先目录（例如 logs/a.log -> logs）。
+                    let mut end = trimmed_bytes.len();
+                    while let Some(slash) = trimmed_bytes[..end].iter().rposition(|&b| b == b'/') {
+                        let dir_bytes = &trimmed_bytes[..slash];
+                        if !dir_bytes.is_empty() && seen_repo_dirs.insert(dir_bytes.to_vec()) {
+                            let ws_dir = join_native_bytes(repo_prefix, dir_bytes);
+                            let raw_dir = raw(ws_dir.as_os_str());
+                            if seen_rel_paths.insert(raw_dir.clone()) {
+                                let display_dir = ws_dir.to_string_lossy().into_owned();
+                                if display_dir
+                                    .replace('\\', "/")
+                                    .to_lowercase()
+                                    .contains(&needle)
+                                {
+                                    let name_bytes = dir_bytes
+                                        .rsplit(|b| *b == b'/')
+                                        .next()
+                                        .unwrap_or(dir_bytes);
+                                    let name = String::from_utf8_lossy(name_bytes).into_owned();
+                                    ignored_matches.push((
+                                        raw_dir,
+                                        name,
+                                        display_dir,
+                                        true,
+                                        false,
+                                        false,
+                                    ));
+                                    if ignored_matches.len() >= candidate_cap {
+                                        truncated = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        end = slash;
+                    }
+                    if ignored_matches.len() >= candidate_cap {
+                        break;
+                    }
+
+                    let ws_path = join_native_bytes(repo_prefix, trimmed_bytes);
+                    let full_path = root.join(&ws_path);
+                    // 已被独立登记的嵌套仓库由它自己的快路径负责，不作为外层被忽略目录展开或强标 ignored。
+                    if is_dir_entry && skip_bfs_repo_roots.contains(&full_path) {
+                        continue;
+                    }
+                    let raw_path = raw(ws_path.as_os_str());
+                    let name_bytes = trimmed_bytes
+                        .rsplit(|b| *b == b'/')
+                        .next()
+                        .unwrap_or(trimmed_bytes);
+                    if seen_rel_paths.insert(raw_path.clone()) {
+                        let display_path = ws_path.to_string_lossy().into_owned();
+                        if display_path
+                            .replace('\\', "/")
+                            .to_lowercase()
+                            .contains(&needle)
+                        {
+                            let name = String::from_utf8_lossy(name_bytes).into_owned();
+                            ignored_matches.push((
+                                raw_path,
+                                name,
+                                display_path,
+                                is_dir_entry,
+                                false,
+                                true,
+                            ));
+                            if ignored_matches.len() >= candidate_cap {
+                                truncated = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if is_dir_entry {
+                        if is_heavy_ignored_cache_dir(&os(name_bytes)) {
+                            truncated = true;
+                        } else {
+                            match fs::symlink_metadata(&full_path) {
+                                Ok(meta)
+                                    if meta.file_type().is_dir()
+                                        && !meta.file_type().is_symlink() =>
+                                {
+                                    ignored_bfs_dirs.push(ws_path);
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    truncated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !ignored_bfs_dirs.is_empty() {
+                if ignored_matches.len() >= candidate_cap
+                    || ignored_scanned >= MAX_SEARCH_ENTRIES
+                    || started.elapsed() > SEARCH_TIMEOUT
+                {
+                    truncated = true;
+                } else {
+                    ignored_bfs_dirs.sort();
+                    let capability =
+                        cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+                    let mut queue: VecDeque<PathBuf> = ignored_bfs_dirs.into_iter().collect();
+                    let mut visited_dirs = 0usize;
+
+                    while let Some(rel_dir) = queue.pop_front() {
+                        if visited_dirs >= MAX_SEARCH_DIRS
+                            || ignored_scanned >= MAX_SEARCH_ENTRIES
+                            || (visited_dirs > 0 && started.elapsed() > SEARCH_TIMEOUT)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        visited_dirs += 1;
+                        let entries = match capability.read_dir(rel_dir.as_path()) {
+                            Ok(iter) => iter,
+                            Err(_) => {
+                                truncated = true;
+                                continue;
+                            }
+                        };
+                        let mut subdirs: Vec<PathBuf> = Vec::new();
+                        for entry_res in entries {
+                            let Ok(entry) = entry_res else {
+                                truncated = true;
+                                continue;
+                            };
+                            let file_name = entry.file_name();
+                            if file_name == ".git" {
+                                continue;
+                            }
+                            ignored_scanned += 1;
+                            if ignored_scanned > MAX_SEARCH_ENTRIES {
+                                truncated = true;
+                                break;
+                            }
+                            let Ok(ty) = entry.file_type() else {
+                                truncated = true;
+                                continue;
+                            };
+                            let directory = ty.is_dir();
+                            let symlink = ty.is_symlink();
+                            let rel_path = rel_dir.join(&file_name);
+                            let full_path = root.join(&rel_path);
+                            if directory && skip_bfs_repo_roots.contains(&full_path) {
+                                continue;
+                            }
+                            let raw_rel = raw(rel_path.as_os_str());
+                            if seen_rel_paths.insert(raw_rel.clone()) {
+                                let display_path = rel_path.to_string_lossy().into_owned();
+                                if display_path
+                                    .replace('\\', "/")
+                                    .to_lowercase()
+                                    .contains(&needle)
+                                {
+                                    let name = file_name.to_string_lossy().into_owned();
+                                    ignored_matches.push((
+                                        raw_rel,
+                                        name,
+                                        display_path,
+                                        directory,
+                                        symlink,
+                                        true,
+                                    ));
+                                    if ignored_matches.len() >= candidate_cap {
+                                        truncated = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if directory && !symlink {
+                                if is_heavy_ignored_cache_dir(&file_name) {
+                                    truncated = true;
+                                } else {
+                                    subdirs.push(rel_path);
+                                }
+                            }
+                        }
+                        if ignored_matches.len() >= candidate_cap
+                            || ignored_scanned > MAX_SEARCH_ENTRIES
+                        {
+                            break;
+                        }
+                        subdirs.sort();
+                        for sub in subdirs {
+                            queue.push_back(sub);
+                        }
+                    }
+                }
+            }
+        }
+
+        // `git ls-files --ignored --directory` 会把“本身未忽略但仅含被忽略文件”的目录（如仅含 *.log 的 logs/）
+        // 也折叠输出，因此对最终进入 ignored_matches 的少量候选执行单次批量 check-ignore，确保 ignored 标记与 files.list 完全一致。
+        if !ignored_matches.is_empty() {
+            let raw_owned: Vec<Vec<u8>> = ignored_matches
+                .iter()
+                .map(|(raw_rel, ..)| raw_rel.clone())
+                .collect();
+            let ignored_flags = self.annotate_git_ignored(&root, &repo_roots, &raw_owned);
+            for (item, ignored) in ignored_matches.iter_mut().zip(ignored_flags) {
+                item.5 = ignored;
+            }
+        }
+
+        let mut matches = fast_matches;
+        matches.extend(non_repo_matches);
+        matches.extend(ignored_matches);
+
+        matches.sort_by(|a, b| {
+            let rank = |name: &str, display_path: &str| -> u8 {
+                let lower_name = name.to_lowercase();
+                if lower_name == needle {
+                    0
+                } else if lower_name.starts_with(&needle) {
+                    1
+                } else if lower_name.contains(&needle) {
+                    2
+                } else if display_path
+                    .replace('\\', "/")
+                    .to_lowercase()
+                    .contains(&needle)
+                {
+                    3
+                } else {
+                    4
+                }
+            };
+            let ra = rank(&a.1, &a.2);
+            let rb = rank(&b.1, &b.2);
+            let da = a.2.matches(['/', '\\']).count();
+            let db = b.2.matches(['/', '\\']).count();
+            ra.cmp(&rb)
+                .then_with(|| a.5.cmp(&b.5))
+                .then_with(|| da.cmp(&db))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.2.to_lowercase().cmp(&b.2.to_lowercase()))
+        });
+        if matches.len() > max_results {
+            matches.truncate(max_results);
+            truncated = true;
+        }
+        // 为快路径命中的结果补充符号链接标记（仅对最终 <=200 条命中做轻量 metadata 核验）。
+        for item in &mut matches {
+            if !item.4
+                && let Ok(meta) = fs::symlink_metadata(root.join(os(&item.0)))
+            {
+                item.4 = meta.file_type().is_symlink();
+            }
+        }
+        let raw_refs: Vec<&[u8]> = matches
+            .iter()
+            .map(|(raw_rel, ..)| raw_rel.as_slice())
+            .collect();
+        let keys = self.store.tokens(ws, &raw_refs)?;
+        let items: Vec<FileNode> = matches
+            .into_iter()
+            .zip(keys)
+            .map(
+                |((_, name, display_path, directory, symlink, ignored), path_key)| FileNode {
+                    path_key,
+                    name,
+                    display_path,
+                    directory,
+                    symlink,
+                    ignored,
+                },
+            )
+            .collect();
+        Ok(json!({ "items": items, "truncated": truncated }))
     }
     fn read_working(&self, root: &Path, path: &[u8]) -> Result<Content> {
         // working_file 只读本地文件、不执行任何命令，Git 缺失时同样可用。
@@ -1278,6 +1907,25 @@ const SKIP_SCAN_DIRS: &[&str] = &[
     "obj",
 ];
 
+/// show_ignored=true 时仍不深入下钻的超大第三方依赖/编译缓存目录（保留目录条目本身可命中）。
+const HEAVY_IGNORED_CACHE_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "venv",
+    ".venv",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    "Pods",
+];
+
+fn is_heavy_ignored_cache_dir(name: &std::ffi::OsStr) -> bool {
+    let text = name.to_string_lossy();
+    HEAVY_IGNORED_CACHE_DIRS.contains(&text.as_ref())
+}
+
 fn should_skip_scan_dir(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
     text.starts_with('.') || SKIP_SCAN_DIRS.contains(&text.as_ref())
@@ -1366,6 +2014,7 @@ pub const METHODS: &[&str] = &[
     "repository.list",
     "repository.tree",
     "files.list",
+    "files.search",
     "files.read",
     "git.status",
     "git.diff",

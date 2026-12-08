@@ -16,15 +16,18 @@ import {
   COMPOSER_MIN_HEIGHT,
   HISTORY_AUTO_LOAD_LIMIT,
   MAX_MULTI_REVIEW_MODELS,
+  MAX_SCOPE_PATHS_PER_REPO,
   POLL_BASE_MS,
   POLL_MAX_MS,
   POLL_REVIEW_MS,
   activeSessionFailure,
   activeWorkspaceReviewTasks,
+  addScopeTargets,
   applyMultiSelect,
   batchIncompleteTasks,
   batchReusableSnapshotIds,
   buildChangeGroups,
+  buildExplorerGitDecorations,
   buildPushFailContext,
   clampCommitPopoverTop,
   clampComposerHeight,
@@ -37,6 +40,8 @@ import {
   directoryCoverage,
   encodeModelChoice,
   findHistorySashTarget,
+  findRepoAtWorkspaceDir,
+  findScopeOverflowRepo,
   formatDuration,
   formatScopeChipLabels,
   fullPath,
@@ -44,6 +49,7 @@ import {
   isCodebaseReport,
   isCommitReport,
   isCommittedOperation,
+  isDirectoryScopePath,
   isPartiallyStaged,
   isPushFailedOperation,
   isStaged,
@@ -58,6 +64,8 @@ import {
   pushFailDetailText,
   registerBatchResume,
   registerBatchRetry,
+  removeScopeTargets,
+  replaceScopeTargets,
   reportDurationMs,
   reportFileStats,
   reportFileTarget,
@@ -80,7 +88,9 @@ import {
   resolveHistoryExpandedRepos,
   resolveShiftAnchor,
   resolveTheme,
+  resolveWorkspaceNodeTargets,
   sanitizeSelectedModels,
+  scopeCoverageForTargets,
   settleSessionBatchTask,
   shouldAutoLoadHistoryPage,
   shouldCloseAnchoredPopoverOnScroll,
@@ -2775,5 +2785,281 @@ describe('multi-model independent review selection and batch task helpers', () =
     ).toBe(COMPOSER_MIN_HEIGHT);
     expect(stepComposerHeight({ currentPx: 150, maxPx: 240, key: 'Home' })).toBe(COMPOSER_MIN_HEIGHT);
     expect(stepComposerHeight({ currentPx: 150, maxPx: 240, key: 'End' })).toBe(240);
+  });
+
+  it('resolves Explorer nodes across single-repo, multi-repo, nested container, and non-git workspaces', () => {
+    const mkRepo = (id: string, displayName: string, rootDisplayPath: string) => ({
+      id,
+      displayName,
+      rootDisplayPath,
+      commonDirectoryIdentity: id,
+      objectFormat: 'sha1',
+      unsupportedFeatures: [],
+    });
+
+    // 1. 单仓工作空间（工作空间根目录即仓库根）
+    const single = [mkRepo('r1', 'collate', '/work/collate')];
+    expect(findRepoAtWorkspaceDir('/work/collate', single, '', 'darwin')?.id).toBe('r1');
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work/collate',
+        repositories: single,
+        displayPath: 'src/App.tsx',
+        isDirectory: false,
+        platform: 'darwin',
+      }),
+    ).toEqual([{ repoId: 'r1', repoName: 'collate', path: 'src/App.tsx', kind: 'file' }]);
+
+    // 2. 多仓工作空间：仓库根目录、仓内文件、包裹多仓的上级目录、仓外普通文件
+    const multi = [
+      mkRepo('r-api', 'api', '/work/services/api'),
+      mkRepo('r-web', 'web', '/work/services/web'),
+      mkRepo('r-docs', 'docs', '/work/docs'),
+    ];
+    expect(findRepoAtWorkspaceDir('/work', multi, 'services/api', 'darwin')?.id).toBe('r-api');
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work',
+        repositories: multi,
+        displayPath: 'services/api',
+        isDirectory: true,
+        platform: 'darwin',
+      }),
+    ).toEqual([{ repoId: 'r-api', repoName: 'api', path: '', kind: 'repo' }]);
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work',
+        repositories: multi,
+        displayPath: 'services/api/src/index.ts',
+        isDirectory: false,
+        platform: 'darwin',
+      }),
+    ).toEqual([{ repoId: 'r-api', repoName: 'api', path: 'src/index.ts', kind: 'file' }]);
+    // 包裹多个子仓库的上级容器目录自动解析为全部子仓库。
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work',
+        repositories: multi,
+        displayPath: 'services',
+        isDirectory: true,
+        platform: 'darwin',
+      }),
+    ).toEqual([
+      { repoId: 'r-api', repoName: 'api', path: '', kind: 'repo' },
+      { repoId: 'r-web', repoName: 'web', path: '', kind: 'repo' },
+    ]);
+    // 仓库外普通文件返回空数组（仍可只读预览，不参与 Git 审查范围）。
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work',
+        repositories: multi,
+        displayPath: 'README.md',
+        isDirectory: false,
+        platform: 'darwin',
+      }),
+    ).toEqual([]);
+  });
+
+  it('merges, compacts, replaces, removes, and scores mixed file and directory review scopes', () => {
+    const fileA = { repoId: 'r1', repoName: 'app', path: 'src/App.tsx', kind: 'file' as const };
+    const fileB = {
+      repoId: 'r1',
+      repoName: 'app',
+      path: 'src/components/Sidebar.tsx',
+      kind: 'file' as const,
+    };
+    const dirComp = { repoId: 'r1', repoName: 'app', path: 'src/components', kind: 'dir' as const };
+    const dirSrc = { repoId: 'r1', repoName: 'app', path: 'src', kind: 'dir' as const };
+    const wholeR2 = { repoId: 'r2', repoName: 'core', path: '', kind: 'repo' as const };
+
+    // 混合多选文件 + 文件夹：文件夹自动收敛掉其子文件。
+    let scope = addScopeTargets([], [fileA, fileB, dirComp, wholeR2]);
+    expect(scope).toEqual([
+      {
+        repoId: 'r1',
+        repoName: 'app',
+        paths: ['src/App.tsx', 'src/components'],
+        pathKinds: { 'src/App.tsx': 'file', 'src/components': 'dir' },
+      },
+      { repoId: 'r2', repoName: 'core', paths: [], pathKinds: {} },
+    ]);
+
+    // 四态覆盖：精确选中、上级已含、部分包含、未选。
+    expect(scopeCoverageForTargets(scope, [fileA])).toBe('exact');
+    expect(scopeCoverageForTargets(scope, [fileB])).toBe('ancestor');
+    expect(scopeCoverageForTargets(scope, [dirSrc])).toBe('partial');
+    expect(scopeCoverageForTargets(scope, [wholeR2])).toBe('exact');
+    expect(
+      scopeCoverageForTargets(scope, [{ repoId: 'r2', repoName: 'core', path: 'src/lib.rs', kind: 'file' }]),
+    ).toBe('ancestor');
+
+    // 文件统计准确计入单文件（1）与目录文件数，不受目录表缺单文件条目影响。
+    const tree = {
+      totalFiles: 20,
+      directories: [
+        { path: 'src', fileCount: 15 },
+        { path: 'src/components', fileCount: 6 },
+      ],
+    };
+    expect(countSelectedDirectoryFiles(tree, scope[0].paths, scope[0].pathKinds)).toBe(7);
+    expect(isDirectoryScopePath(tree, scope[0].pathKinds, 'src/App.tsx')).toBe(false);
+    expect(isDirectoryScopePath(tree, scope[0].pathKinds, 'src/components')).toBe(true);
+
+    // 移出 r1 的全部显式路径后应直接移出该仓库，绝不误扩大成全仓审查。
+    scope = removeScopeTargets(scope, [fileA, dirComp]);
+    expect(scope).toEqual([{ repoId: 'r2', repoName: 'core', paths: [], pathKinds: {} }]);
+
+    // 替换范围。
+    expect(replaceScopeTargets([fileA])).toEqual([
+      { repoId: 'r1', repoName: 'app', paths: ['src/App.tsx'], pathKinds: { 'src/App.tsx': 'file' } },
+    ]);
+  });
+
+  it('propagates Git status decorations to files and ancestor folders in Explorer', () => {
+    const repos = [
+      {
+        id: 'r1',
+        displayName: 'app',
+        rootDisplayPath: '/ws/app',
+        commonDirectoryIdentity: 'r1',
+        objectFormat: 'sha1',
+        unsupportedFeatures: [],
+      },
+    ];
+    const statuses = {
+      r1: {
+        repoId: 'r1',
+        revision: 1,
+        coreSessionId: 's1',
+        branchName: 'main',
+        expected: { headOid: 'a', indexTreeOid: 'b', branchRef: 'refs/heads/main', fingerprint: 'f' },
+        indexConflict: false,
+        upstream: null,
+        entries: [
+          {
+            pathKey: 'k1',
+            displayPath: 'src/components/Button.tsx',
+            oldPathKey: null,
+            oldDisplayPath: null,
+            indexStatus: '.',
+            worktreeStatus: 'M',
+            conflict: false,
+            headMode: '100644',
+            indexMode: '100644',
+          },
+          {
+            pathKey: 'k2',
+            displayPath: 'src/new.ts',
+            oldPathKey: null,
+            oldDisplayPath: null,
+            indexStatus: '?',
+            worktreeStatus: '?',
+            conflict: false,
+            headMode: '000000',
+            indexMode: '000000',
+          },
+        ],
+      },
+    };
+    const decos = buildExplorerGitDecorations('/ws', repos, statuses, 'darwin');
+    expect(decos.files.get('app/src/components/Button.tsx')).toBe('modified');
+    expect(decos.files.get('app/src/new.ts')).toBe('untracked');
+    expect(decos.dirs.get('app/src/components')).toBe('modified');
+    // modified 优先级高于 untracked。
+    expect(decos.dirs.get('app/src')).toBe('modified');
+    expect(decos.dirs.get('app')).toBe('modified');
+  });
+
+  it('handles win32 case-insensitive scope merging/coverage/removal, nested repo longest prefix, and whole-repo preservation', () => {
+    const mkRepo = (id: string, displayName: string, rootDisplayPath: string) => ({
+      id,
+      displayName,
+      rootDisplayPath,
+      commonDirectoryIdentity: id,
+      objectFormat: 'sha1',
+      unsupportedFeatures: [],
+    });
+
+    // 1. 嵌套仓库/子模块命中“最长前缀”仓库，而非外层父仓库。
+    const nested = [
+      mkRepo('outer', 'outer', '/work/outer'),
+      mkRepo('inner', 'inner', '/work/outer/vendor/inner'),
+    ];
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work',
+        repositories: nested,
+        displayPath: 'outer/vendor/inner/src/lib.rs',
+        isDirectory: false,
+        platform: 'darwin',
+      }),
+    ).toEqual([{ repoId: 'inner', repoName: 'inner', path: 'src/lib.rs', kind: 'file' }]);
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '/work',
+        repositories: nested,
+        displayPath: 'outer/src/main.rs',
+        isDirectory: false,
+        platform: 'darwin',
+      }),
+    ).toEqual([{ repoId: 'outer', repoName: 'outer', path: 'src/main.rs', kind: 'file' }]);
+
+    // 2. Windows 路径解析、大小写折叠去重、父目录收敛、覆盖判定、计数与移出均保持一致且保留原始大小写。
+    const winRepos = [mkRepo('r-win', 'App', 'C:\\Users\\Dev\\Work\\App')];
+    expect(
+      resolveWorkspaceNodeTargets({
+        workspaceRoot: '\\\\?\\c:\\users\\dev\\work',
+        repositories: winRepos,
+        displayPath: 'app\\Src\\App.tsx',
+        isDirectory: false,
+        platform: 'win32',
+      }),
+    ).toEqual([{ repoId: 'r-win', repoName: 'App', path: 'Src/App.tsx', kind: 'file' }]);
+
+    const winFile1 = { repoId: 'r-win', repoName: 'App', path: 'Src/App.tsx', kind: 'file' as const };
+    const winFile2 = { repoId: 'r-win', repoName: 'App', path: 'src/app.tsx', kind: 'file' as const };
+    const winDir = { repoId: 'r-win', repoName: 'App', path: 'src', kind: 'dir' as const };
+
+    let winScope = addScopeTargets([], [winFile1, winFile2], 'win32');
+    // 同路径不同大小写只保留一条（保留首次原始大小写），计数不重复。
+    expect(winScope[0].paths).toEqual(['Src/App.tsx']);
+    expect(scopeCoverageForTargets(winScope, [winFile2], 'win32')).toBe('exact');
+    expect(scopeCoverageForTargets(winScope, [winDir], 'win32')).toBe('partial');
+
+    const winTree = { totalFiles: 12, directories: [{ path: 'Src', fileCount: 5 }] };
+    expect(countSelectedDirectoryFiles(winTree, winScope[0].paths, winScope[0].pathKinds, 'win32')).toBe(1);
+    expect(isDirectoryScopePath(winTree, winScope[0].pathKinds, 'src/app.tsx', 'win32')).toBe(false);
+
+    // 用不同大小写的父目录合并时应收敛子文件，并用折叠键在目录表中命中 5 个文件。
+    winScope = addScopeTargets(winScope, [winDir], 'win32');
+    expect(winScope[0].paths).toEqual(['src']);
+    expect(countSelectedDirectoryFiles(winTree, winScope[0].paths, winScope[0].pathKinds, 'win32')).toBe(5);
+    expect(scopeCoverageForTargets(winScope, [winFile1], 'win32')).toBe('ancestor');
+
+    // 不同大小写移出目录应清空该仓。
+    expect(
+      removeScopeTargets(winScope, [{ repoId: 'r-win', repoName: 'App', path: 'SRC', kind: 'dir' }], 'win32'),
+    ).toEqual([]);
+
+    // 3. 整仓 + 子目录合并不降级为子目录；整仓态下尝试移出单个子项保持整仓不变。
+    const whole = addScopeTargets([], [{ repoId: 'r-win', repoName: 'App', path: '', kind: 'repo' }]);
+    const mergedWhole = addScopeTargets(whole, [winDir, winFile1], 'win32');
+    expect(mergedWhole).toEqual([{ repoId: 'r-win', repoName: 'App', paths: [], pathKinds: {} }]);
+    const afterChildRemove = removeScopeTargets(mergedWhole, [winFile1], 'win32');
+    expect(afterChildRemove).toEqual([{ repoId: 'r-win', repoName: 'App', paths: [], pathKinds: {} }]);
+  });
+
+  it('detects per-repository scope path overflow against the 200-path core limit', () => {
+    expect(MAX_SCOPE_PATHS_PER_REPO).toBe(200);
+    const atLimit = Array.from({ length: MAX_SCOPE_PATHS_PER_REPO }, (_, idx) => `src/f_${idx}.ts`);
+    const within = [{ repoId: 'r1', repoName: 'app', paths: atLimit, pathKinds: {} }];
+    expect(findScopeOverflowRepo(within)).toBeNull();
+
+    const over = [
+      { repoId: 'r1', repoName: 'app', paths: atLimit, pathKinds: {} },
+      { repoId: 'r2', repoName: 'web', paths: [...atLimit, 'src/extra.ts'], pathKinds: {} },
+    ];
+    expect(findScopeOverflowRepo(over)?.repoId).toBe('r2');
+    expect(findScopeOverflowRepo(over)?.repoName).toBe('web');
   });
 });

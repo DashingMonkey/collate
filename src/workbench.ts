@@ -4,6 +4,7 @@ import type {
   AccentTheme,
   AppError,
   ChangeEntry,
+  CodebaseReviewSelection,
   ColorTheme,
   GitOperation,
   ModelSelection,
@@ -12,6 +13,7 @@ import type {
   Report,
   ReportReadFile,
   ReportTargetMeta,
+  Repository,
   RepositoryStatus,
   RepositoryTree,
   Snapshot,
@@ -1398,44 +1400,514 @@ export function showToolbarReviewButton(params: {
   return params.running;
 }
 
-export function directoryCoverage(selected: string[], dir: string): 'exact' | 'ancestor' | 'none' {
-  const norm = dir
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^\/+|\/+$/g, '');
+export function directoryCoverage(
+  selected: string[],
+  dir: string,
+  platform?: string,
+): 'exact' | 'ancestor' | 'none' {
+  const norm = normalizeRelPath(dir);
   if (!norm) return 'none';
+  const ci = platform === 'win32';
   for (const item of selected) {
-    if (item === norm) return 'exact';
-    if (norm.startsWith(`${item}/`)) return 'ancestor';
+    const itemNorm = normalizeRelPath(item);
+    if (!itemNorm) continue;
+    if (pathEquals(itemNorm, norm, ci)) return 'exact';
+    if (pathStrictDescendant(norm, itemNorm, ci)) return 'ancestor';
   }
   return 'none';
 }
 
 /** 切换目录过滤前缀：选定父目录时自动收敛掉其已选子目录，保持已选目录互不重叠。 */
-export function toggleDirectoryPrefix(current: string[], dir: string): string[] {
-  const norm = dir
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^\/+|\/+$/g, '');
+export function toggleDirectoryPrefix(current: string[], dir: string, platform?: string): string[] {
+  const norm = normalizeRelPath(dir);
   if (!norm) return current;
-  if (current.includes(norm)) {
-    return current.filter((item) => item !== norm);
+  const ci = platform === 'win32';
+  if (current.some((item) => pathEquals(normalizeRelPath(item), norm, ci))) {
+    return current.filter((item) => !pathEquals(normalizeRelPath(item), norm, ci));
   }
-  if (current.some((item) => norm.startsWith(`${item}/`))) {
+  if (current.some((item) => pathStrictDescendant(norm, normalizeRelPath(item), ci))) {
     return current;
   }
-  return [...current.filter((item) => !item.startsWith(`${norm}/`)), norm].sort();
+  return [...current.filter((item) => !pathStrictDescendant(normalizeRelPath(item), norm, ci)), norm].sort();
 }
 
-/** 计算当前仓库选中目录范围覆盖的有效文件数（未选目录表示整个仓库）。 */
+/** 计算当前仓库选中范围（目录或文件）覆盖的有效文件数（未选具体路径表示整个仓库）。 */
 export function countSelectedDirectoryFiles(
   tree: Pick<RepositoryTree, 'totalFiles' | 'directories'> | undefined,
   selectedPaths: string[],
+  pathKinds?: Readonly<Record<string, 'file' | 'dir'>>,
+  platform?: string,
 ): number {
   if (!tree) return 0;
   if (selectedPaths.length === 0) return tree.totalFiles;
-  const byPath = new Map(tree.directories.map((d) => [d.path, d.fileCount]));
-  return selectedPaths.reduce((sum, prefix) => sum + (byPath.get(prefix) ?? 0), 0);
+  const ci = platform === 'win32';
+  const byPath = new Map(
+    tree.directories.map((d) => [pathFoldKey(normalizeRelPath(d.path), ci), d.fileCount]),
+  );
+  const kindByKey = new Map<string, 'file' | 'dir'>();
+  if (pathKinds) {
+    for (const [k, v] of Object.entries(pathKinds)) {
+      kindByKey.set(pathFoldKey(normalizeRelPath(k), ci), v);
+    }
+  }
+  const seen = new Set<string>();
+  const total = selectedPaths.reduce((sum, prefix) => {
+    const key = pathFoldKey(normalizeRelPath(prefix), ci);
+    if (!key || !seen.add(key)) return sum;
+    const dirCount = byPath.get(key);
+    if (dirCount !== undefined) return sum + dirCount;
+    if (kindByKey.get(key) === 'file') return sum + 1;
+    return sum;
+  }, 0);
+  return Math.min(tree.totalFiles, total);
+}
+
+/** 判断审查范围中的路径项是否为目录（优先采用显式 pathKinds，否则按仓库目录表判定）。 */
+export function isDirectoryScopePath(
+  tree: Pick<RepositoryTree, 'directories'> | undefined,
+  pathKinds: Readonly<Record<string, 'file' | 'dir'>> | undefined,
+  path: string,
+  platform?: string,
+): boolean {
+  const ci = platform === 'win32';
+  const norm = normalizeRelPath(path);
+  if (pathKinds) {
+    const direct = pathKinds[path] ?? pathKinds[norm];
+    if (direct) return direct === 'dir';
+    if (ci) {
+      for (const [k, v] of Object.entries(pathKinds)) {
+        if (pathEquals(normalizeRelPath(k), norm, true)) return v === 'dir';
+      }
+    }
+  }
+  if (tree) return tree.directories.some((d) => pathEquals(normalizeRelPath(d.path), norm, ci));
+  return true;
+}
+
+/** 与核心 `normalize_dir_prefixes` 对齐的单仓库审查路径数硬上限。 */
+export const MAX_SCOPE_PATHS_PER_REPO = 200;
+
+/** 检查代码库审查范围中是否存在单仓库路径数超限的条目；超限时返回首个超限仓库。 */
+export function findScopeOverflowRepo(
+  scope: readonly CodebaseReviewSelection[],
+  maxPaths = MAX_SCOPE_PATHS_PER_REPO,
+): CodebaseReviewSelection | null {
+  return scope.find((item) => item.paths.length > maxPaths) ?? null;
+}
+
+export interface ExplorerScopeTarget {
+  repoId: string;
+  repoName: string;
+  /** 仓库内相对路径；空字符串表示整个仓库。 */
+  path: string;
+  kind: 'repo' | 'dir' | 'file';
+}
+
+export type ScopeCoverageState = 'exact' | 'ancestor' | 'partial' | 'none';
+
+export type ExplorerGitDecoration = 'conflict' | 'modified' | 'added' | 'untracked';
+
+/** 归一化工作区或仓库内相对路径为正斜杠且无首尾斜杠的形式。 */
+export function normalizeRelPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+}
+
+function normalizeAbsForCompare(raw: string, platform?: string): string {
+  const cleaned = fullPath(raw, platform).replace(/\\/g, '/');
+  const trimmed =
+    cleaned.length > 1 && !/^[A-Za-z]:\/$/.test(cleaned) ? cleaned.replace(/\/+$/, '') : cleaned;
+  return platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+}
+
+function pathFoldKey(path: string, caseInsensitive: boolean): string {
+  return caseInsensitive ? path.toLowerCase() : path;
+}
+
+function pathStrictDescendant(target: string, ancestor: string, caseInsensitive: boolean): boolean {
+  const a = pathFoldKey(target, caseInsensitive);
+  const b = pathFoldKey(ancestor, caseInsensitive);
+  return b.length > 0 && a.startsWith(`${b}/`);
+}
+
+function pathPrefixMatch(target: string, prefix: string, caseInsensitive: boolean): boolean {
+  const a = pathFoldKey(target, caseInsensitive);
+  const b = pathFoldKey(prefix, caseInsensitive);
+  return a === b || a.startsWith(`${b}/`);
+}
+
+function pathEquals(left: string, right: string, caseInsensitive: boolean): boolean {
+  return pathFoldKey(left, caseInsensitive) === pathFoldKey(right, caseInsensitive);
+}
+
+/** 计算仓库根目录相对工作空间根目录的路径前缀（工作空间即仓库时返回空字符串，不在空间内返回 null）。 */
+export function repoPrefixInWorkspace(
+  workspaceRoot: string,
+  repoRoot: string,
+  platform?: string,
+): string | null {
+  if (!workspaceRoot || !repoRoot) return null;
+  const wsCmp = normalizeAbsForCompare(workspaceRoot, platform);
+  const repoCmp = normalizeAbsForCompare(repoRoot, platform);
+  if (wsCmp === repoCmp) return '';
+  const wsPrefix = wsCmp.endsWith('/') ? wsCmp : `${wsCmp}/`;
+  if (!repoCmp.startsWith(wsPrefix)) return null;
+  const rawRepo = fullPath(repoRoot, platform).replace(/\\/g, '/').replace(/\/+$/, '');
+  const rawWs = fullPath(workspaceRoot, platform).replace(/\\/g, '/');
+  const rawWsLen = rawWs.endsWith('/') ? rawWs.length : rawWs.length + 1;
+  return normalizeRelPath(rawRepo.slice(rawWsLen));
+}
+
+/** 若工作区某目录恰好是已发现 Git 仓库的根目录，返回该仓库 descriptor。 */
+export function findRepoAtWorkspaceDir(
+  workspaceRoot: string,
+  repositories: readonly Repository[],
+  displayPath: string,
+  platform?: string,
+): Repository | null {
+  const rel = normalizeRelPath(displayPath);
+  const ci = platform === 'win32';
+  for (const repo of repositories) {
+    const prefix = repoPrefixInWorkspace(workspaceRoot, repo.rootDisplayPath, platform);
+    if (prefix === null) continue;
+    if (rel === '' && prefix === '') return repo;
+    if (prefix !== '' && pathEquals(rel, prefix, ci)) return repo;
+  }
+  return null;
+}
+
+/**
+ * 将工作区文件浏览器中的任意文件/目录节点解析为可加入代码库审查的目标集合：
+ * - 单仓工作区或仓库内部节点：解析到最长前缀匹配仓库（正确处理嵌套仓库/子模块）；
+ * - 多仓工作区中的仓库根目录：解析为整个仓库 (`kind: 'repo', path: ''`)；
+ * - 包裹多个子仓库的上级容器目录：解析为所包含的全部子仓库；
+ * - 不属于任何已发现 Git 仓库的外部文件/目录：返回空数组（仍可只读预览，不参与 Git 仓审查）。
+ */
+export function resolveWorkspaceNodeTargets(params: {
+  workspaceRoot: string;
+  repositories: readonly Repository[];
+  displayPath: string;
+  isDirectory: boolean;
+  platform?: string;
+}): ExplorerScopeTarget[] {
+  const { workspaceRoot, repositories, displayPath, isDirectory, platform } = params;
+  if (!workspaceRoot || repositories.length === 0) return [];
+  const rel = normalizeRelPath(displayPath);
+  const ci = platform === 'win32';
+  const mapped: Array<{ repo: Repository; prefix: string }> = [];
+  for (const repo of repositories) {
+    const prefix = repoPrefixInWorkspace(workspaceRoot, repo.rootDisplayPath, platform);
+    if (prefix !== null) mapped.push({ repo, prefix });
+  }
+  if (mapped.length === 0) return [];
+  if (!rel) {
+    return mapped.map(({ repo }) => ({
+      repoId: repo.id,
+      repoName: repo.displayName,
+      path: '',
+      kind: 'repo',
+    }));
+  }
+
+  let best: { repo: Repository; prefix: string } | null = null;
+  for (const item of mapped) {
+    const matched = item.prefix === '' || pathPrefixMatch(rel, item.prefix, ci);
+    if (matched && (!best || item.prefix.length > best.prefix.length)) {
+      best = item;
+    }
+  }
+  if (best) {
+    if (best.prefix !== '' && pathEquals(rel, best.prefix, ci)) {
+      return [{ repoId: best.repo.id, repoName: best.repo.displayName, path: '', kind: 'repo' }];
+    }
+    const subPath = best.prefix === '' ? rel : normalizeRelPath(rel.slice(best.prefix.length + 1));
+    if (!subPath) {
+      return [{ repoId: best.repo.id, repoName: best.repo.displayName, path: '', kind: 'repo' }];
+    }
+    return [
+      {
+        repoId: best.repo.id,
+        repoName: best.repo.displayName,
+        path: subPath,
+        kind: isDirectory ? 'dir' : 'file',
+      },
+    ];
+  }
+
+  if (isDirectory) {
+    const contained = mapped.filter(({ prefix }) => prefix !== '' && pathPrefixMatch(prefix, rel, ci));
+    if (contained.length > 0) {
+      return contained.map(({ repo }) => ({
+        repoId: repo.id,
+        repoName: repo.displayName,
+        path: '',
+        kind: 'repo',
+      }));
+    }
+  }
+
+  return [];
+}
+
+/** 合并并收敛同一仓库下的文件/目录路径列表：去重并消去已被已选父目录覆盖的子项（win32 大小写折叠比对，保留原始大小写存储）。 */
+export function mergeScopePaths(
+  currentPaths: readonly string[],
+  currentKinds: Readonly<Record<string, 'file' | 'dir'>> | undefined,
+  additions: readonly { path: string; kind: 'dir' | 'file' }[],
+  platform?: string,
+): { paths: string[]; pathKinds: Record<string, 'file' | 'dir'> } {
+  const ci = platform === 'win32';
+  const entries = new Map<string, { path: string; kind: 'file' | 'dir' }>();
+  for (const p of currentPaths) {
+    const norm = normalizeRelPath(p);
+    if (!norm) continue;
+    const key = pathFoldKey(norm, ci);
+    const kind = currentKinds?.[p] ?? currentKinds?.[norm] ?? 'dir';
+    const prev = entries.get(key);
+    entries.set(key, {
+      path: prev?.path ?? norm,
+      kind: prev?.kind === 'dir' || kind === 'dir' ? 'dir' : 'file',
+    });
+  }
+  for (const item of additions) {
+    const norm = normalizeRelPath(item.path);
+    if (!norm) continue;
+    const key = pathFoldKey(norm, ci);
+    const prev = entries.get(key);
+    entries.set(key, {
+      path: prev?.path ?? norm,
+      kind: prev?.kind === 'dir' || item.kind === 'dir' ? 'dir' : 'file',
+    });
+  }
+  // 按折叠键排序，确保父目录始终排在子路径之前（即使 Windows 下父子大小写不同）。
+  const sortedKeys = [...entries.keys()].sort();
+  const compactKeys: string[] = [];
+  for (const candidateKey of sortedKeys) {
+    const coveredByParent = compactKeys.some(
+      (parentKey) => entries.get(parentKey)?.kind === 'dir' && candidateKey.startsWith(`${parentKey}/`),
+    );
+    if (!coveredByParent) compactKeys.push(candidateKey);
+  }
+  const paths: string[] = [];
+  const pathKinds: Record<string, 'file' | 'dir'> = {};
+  for (const key of compactKeys) {
+    const entry = entries.get(key);
+    if (!entry) continue;
+    paths.push(entry.path);
+    pathKinds[entry.path] = entry.kind;
+  }
+  return { paths, pathKinds };
+}
+
+/** 将文件浏览器选中的一组目标合并进代码库审查范围（保持同仓路径互不重叠）。 */
+export function addScopeTargets(
+  current: readonly CodebaseReviewSelection[],
+  targets: readonly ExplorerScopeTarget[],
+  platform?: string,
+): CodebaseReviewSelection[] {
+  if (targets.length === 0) return [...current];
+  const byRepo = new Map<
+    string,
+    { repoName: string; whole: boolean; items: { path: string; kind: 'dir' | 'file' }[] }
+  >();
+  for (const t of targets) {
+    let bucket = byRepo.get(t.repoId);
+    if (!bucket) {
+      bucket = { repoName: t.repoName, whole: false, items: [] };
+      byRepo.set(t.repoId, bucket);
+    }
+    const norm = normalizeRelPath(t.path);
+    if (t.kind === 'repo' || !norm) {
+      bucket.whole = true;
+      bucket.items = [];
+    } else if (!bucket.whole) {
+      bucket.items.push({ path: norm, kind: t.kind });
+    }
+  }
+
+  const next = current.map((item) => ({
+    ...item,
+    paths: [...item.paths],
+    ...(item.pathKinds ? { pathKinds: { ...item.pathKinds } } : {}),
+  }));
+
+  for (const [repoId, bucket] of byRepo) {
+    const idx = next.findIndex((item) => item.repoId === repoId);
+    if (idx < 0) {
+      if (bucket.whole) {
+        next.push({ repoId, repoName: bucket.repoName, paths: [], pathKinds: {} });
+      } else {
+        const merged = mergeScopePaths([], undefined, bucket.items, platform);
+        next.push({ repoId, repoName: bucket.repoName, paths: merged.paths, pathKinds: merged.pathKinds });
+      }
+      continue;
+    }
+    const existing = next[idx];
+    if (bucket.whole || existing.paths.length === 0) {
+      next[idx] = { repoId, repoName: existing.repoName, paths: [], pathKinds: {} };
+    } else {
+      const merged = mergeScopePaths(existing.paths, existing.pathKinds, bucket.items, platform);
+      next[idx] = {
+        repoId,
+        repoName: existing.repoName,
+        paths: merged.paths,
+        pathKinds: merged.pathKinds,
+      };
+    }
+  }
+  return next;
+}
+
+/** 用选中的一组目标替换当前代码库审查范围。 */
+export function replaceScopeTargets(
+  targets: readonly ExplorerScopeTarget[],
+  platform?: string,
+): CodebaseReviewSelection[] {
+  return addScopeTargets([], targets, platform);
+}
+
+/** 从当前代码库审查范围中移出指定目标；若某仓库的显式路径被全部移出则一并移出该仓库，防止误扩大到全仓。 */
+export function removeScopeTargets(
+  current: readonly CodebaseReviewSelection[],
+  targets: readonly ExplorerScopeTarget[],
+  platform?: string,
+): CodebaseReviewSelection[] {
+  if (current.length === 0 || targets.length === 0) return [...current];
+  const ci = platform === 'win32';
+  const byRepo = new Map<string, { whole: boolean; items: { path: string; kind: 'dir' | 'file' }[] }>();
+  for (const t of targets) {
+    let bucket = byRepo.get(t.repoId);
+    if (!bucket) {
+      bucket = { whole: false, items: [] };
+      byRepo.set(t.repoId, bucket);
+    }
+    const norm = normalizeRelPath(t.path);
+    if (t.kind === 'repo' || !norm) {
+      bucket.whole = true;
+    } else {
+      bucket.items.push({ path: norm, kind: t.kind });
+    }
+  }
+
+  const next: CodebaseReviewSelection[] = [];
+  for (const existing of current) {
+    const bucket = byRepo.get(existing.repoId);
+    if (!bucket) {
+      next.push(existing);
+      continue;
+    }
+    if (bucket.whole) continue;
+    if (existing.paths.length === 0) {
+      // 全仓模式下无法仅剔除单个子项，保持原状（UI 对此类节点展示“已被上级包含”状态）。
+      next.push(existing);
+      continue;
+    }
+    const remaining = existing.paths.filter((p) => {
+      const normP = normalizeRelPath(p);
+      return !bucket.items.some(
+        (rm) =>
+          pathEquals(normP, rm.path, ci) || (rm.kind === 'dir' && pathStrictDescendant(normP, rm.path, ci)),
+      );
+    });
+    if (remaining.length === 0) continue;
+    const nextKinds: Record<string, 'file' | 'dir'> = {};
+    for (const p of remaining) {
+      if (existing.pathKinds?.[p]) nextKinds[p] = existing.pathKinds[p];
+    }
+    next.push({ ...existing, paths: remaining, pathKinds: nextKinds });
+  }
+  return next;
+}
+
+/** 计算文件浏览器中单个节点相对于当前审查范围的四态覆盖情况（精确选中 / 上级已含 / 子项部分选中 / 未选）。 */
+export function scopeCoverageForTargets(
+  reviewRepos: readonly CodebaseReviewSelection[],
+  targets: readonly ExplorerScopeTarget[],
+  platform?: string,
+): ScopeCoverageState {
+  if (reviewRepos.length === 0 || targets.length === 0) return 'none';
+  const ci = platform === 'win32';
+  const states: ScopeCoverageState[] = targets.map((t) => {
+    const sel = reviewRepos.find((r) => r.repoId === t.repoId);
+    if (!sel) return 'none';
+    const norm = normalizeRelPath(t.path);
+    if (t.kind === 'repo' || !norm) {
+      return sel.paths.length === 0 ? 'exact' : 'partial';
+    }
+    if (sel.paths.length === 0) return 'ancestor';
+    const cov = directoryCoverage(sel.paths, norm, platform);
+    if (cov === 'exact') return 'exact';
+    if (cov === 'ancestor') return 'ancestor';
+    if (t.kind === 'dir' && sel.paths.some((p) => pathStrictDescendant(normalizeRelPath(p), norm, ci))) {
+      return 'partial';
+    }
+    return 'none';
+  });
+
+  if (states.every((s) => s === 'exact')) return 'exact';
+  if (states.every((s) => s === 'exact' || s === 'ancestor')) return 'ancestor';
+  if (states.some((s) => s !== 'none')) return 'partial';
+  return 'none';
+}
+
+const DECORATION_PRIORITY: Record<ExplorerGitDecoration, number> = {
+  conflict: 4,
+  modified: 3,
+  added: 2,
+  untracked: 1,
+};
+
+function mergeDecoration(
+  prev: ExplorerGitDecoration | undefined,
+  next: ExplorerGitDecoration,
+): ExplorerGitDecoration {
+  if (!prev) return next;
+  return DECORATION_PRIORITY[next] > DECORATION_PRIORITY[prev] ? next : prev;
+}
+
+/** 从各仓库 Git 状态派生工作区文件浏览器的状态着色（文件徽章 + 上级目录变更圆点传播）。 */
+export function buildExplorerGitDecorations(
+  workspaceRoot: string,
+  repositories: readonly Repository[],
+  statuses: Readonly<Record<string, RepositoryStatus>>,
+  platform?: string,
+): {
+  files: Map<string, ExplorerGitDecoration>;
+  dirs: Map<string, ExplorerGitDecoration>;
+} {
+  const files = new Map<string, ExplorerGitDecoration>();
+  const dirs = new Map<string, ExplorerGitDecoration>();
+  if (!workspaceRoot || repositories.length === 0) return { files, dirs };
+
+  const ci = platform === 'win32';
+  for (const repo of repositories) {
+    const status = statuses[repo.id];
+    if (!status?.entries.length) continue;
+    const prefix = repoPrefixInWorkspace(workspaceRoot, repo.rootDisplayPath, platform);
+    if (prefix === null) continue;
+    for (const entry of status.entries) {
+      const rel = normalizeRelPath(entry.displayPath);
+      if (!rel) continue;
+      let deco: ExplorerGitDecoration | null = null;
+      if (entry.conflict) deco = 'conflict';
+      else if (isUntracked(entry)) deco = 'untracked';
+      else if (entry.indexStatus === 'A') deco = 'added';
+      else if (isStaged(entry) || isWorktreeChanged(entry)) deco = 'modified';
+      if (!deco) continue;
+
+      const wsRel = pathFoldKey(prefix ? `${prefix}/${rel}` : rel, ci);
+      files.set(wsRel, mergeDecoration(files.get(wsRel), deco));
+      let idx = wsRel.lastIndexOf('/');
+      while (idx > 0) {
+        const parent = wsRel.slice(0, idx);
+        dirs.set(parent, mergeDecoration(dirs.get(parent), deco));
+        idx = parent.lastIndexOf('/');
+      }
+    }
+  }
+  return { files, dirs };
 }
 
 export interface ResetTarget {

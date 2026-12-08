@@ -314,7 +314,8 @@
     "runOwnerNotFound": "任务归属不存在",
     "runAlreadyEnded": "任务不存在或已结束",
     "invalidDirFilter": "目录过滤路径无效",
-    "dirFilterRelativeSegment": "目录过滤路径不能包含相对跳转"
+    "dirFilterRelativeSegment": "目录过滤路径不能包含相对跳转",
+    "tooManyScopePaths": "单个仓库最多指定 {{limit}} 个审查路径，请改选上级目录或直接选择整仓"
   },
   "skills": {
     "readFailed": "读取技能文件失败，文件可能已被移动或删除",

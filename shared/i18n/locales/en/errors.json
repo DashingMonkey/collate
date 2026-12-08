@@ -314,7 +314,8 @@
     "runOwnerNotFound": "Run owner not found",
     "runAlreadyEnded": "Run does not exist or has already ended",
     "invalidDirFilter": "Invalid directory filter path",
-    "dirFilterRelativeSegment": "Directory filter path cannot contain relative segments"
+    "dirFilterRelativeSegment": "Directory filter path cannot contain relative segments",
+    "tooManyScopePaths": "At most {{limit}} paths per repository; select a parent folder or the whole repository instead"
   },
   "skills": {
     "readFailed": "Failed to read the skill file; it may have been moved or deleted",

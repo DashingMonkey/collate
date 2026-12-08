@@ -566,6 +566,11 @@ svg {
   height: 11px;
   border-width: 1.6px;
 }
+.spinner.xs {
+  width: 9px;
+  height: 9px;
+  border-width: 1.5px;
+}
 .spin {
   animation: spin 0.8s linear infinite;
 }

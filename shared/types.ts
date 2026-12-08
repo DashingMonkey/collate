@@ -110,6 +110,8 @@ export interface CodebaseReviewSelection {
   repoId: string;
   repoName: string;
   paths: string[];
+  /** 记录已选路径的类型（文件或目录），用于准确统计文件数与展示标签图标。 */
+  pathKinds?: Record<string, 'file' | 'dir'>;
 }
 export interface ModelSelection {
   profileId: string;

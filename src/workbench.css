@@ -4382,6 +4382,472 @@
   }
 }
 
+.panel-heading .icon-btn.toggled {
+  background: var(--accentbg);
+  color: var(--accent);
+}
+.side-empty-stack {
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ---------- 文件浏览器（Explorer） ---------- */
+.explorer-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.explorer-notice {
+  margin: 6px 8px 2px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--sub);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  flex: none;
+}
+.explorer-notice svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--muted);
+}
+.explorer-ws-head {
+  height: 30px;
+  padding: 0 8px 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--chrome) 55%, transparent);
+  flex: none;
+}
+.explorer-ws-name {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.explorer-root-scope-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  font-size: 11px;
+  font-weight: 500;
+  gap: 4px;
+  color: var(--sub);
+  background: transparent;
+  border: 1px solid var(--line);
+  flex: none;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+.explorer-root-scope-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+.explorer-root-scope-btn.in-scope {
+  background: var(--accentbg);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.explorer-root-scope-btn.partial {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.explorer-tree-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 6px 10px;
+  outline: none;
+}
+.explorer-node-wrap {
+  position: relative;
+}
+.explorer-row {
+  position: relative;
+  height: 27px;
+  padding-right: 4px;
+  border-radius: var(--r-sm);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+  transition: background-color 0.1s ease;
+}
+.explorer-row:hover {
+  background: var(--hover);
+}
+.explorer-row.focused:not(.selected):not(.multi-selected) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.explorer-row.selected {
+  background: var(--accentbg);
+}
+.explorer-row.selected::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 5px;
+  bottom: 5px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--primary);
+}
+.explorer-row.multi-selected {
+  background: color-mix(in srgb, var(--primary) 17%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--primary);
+}
+.explorer-row.in-scope:not(.selected):not(.multi-selected) {
+  background: color-mix(in srgb, var(--accentbg) 58%, transparent);
+}
+.explorer-row.is-ignored {
+  opacity: 0.52;
+}
+.explorer-guides {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.explorer-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: color-mix(in srgb, var(--line) 72%, transparent);
+  transition: background-color 0.12s ease;
+}
+.explorer-tree-scroll:hover .explorer-guide {
+  background: var(--line);
+}
+.explorer-chev {
+  width: 16px;
+  height: 20px;
+  padding: 0;
+  flex: none;
+  color: var(--muted);
+  border-radius: 4px;
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+}
+.explorer-chev:not(.is-leaf):hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.explorer-chev.is-leaf {
+  pointer-events: none;
+  opacity: 0;
+}
+.explorer-check {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border-radius: 3.5px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--onprimary);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  opacity: 0;
+  transition:
+    opacity 0.1s ease,
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+.explorer-row:hover .explorer-check,
+.explorer-row.focused .explorer-check,
+.explorer-row.multi-selected .explorer-check,
+.explorer-tree-scroll.is-selecting .explorer-check,
+.explorer-check.state-selected,
+.explorer-check.state-exact,
+.explorer-check.state-ancestor,
+.explorer-check.state-partial {
+  opacity: 1;
+}
+.explorer-check:hover {
+  border-color: var(--primary);
+}
+.explorer-check.state-selected {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--onprimary);
+}
+.explorer-check.state-exact {
+  background: var(--accentbg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.explorer-check.state-ancestor {
+  background: color-mix(in srgb, var(--accentbg) 65%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: color-mix(in srgb, var(--accent) 75%, var(--muted));
+}
+.explorer-check.state-partial {
+  background: var(--accentbg);
+  border-color: var(--accent-border);
+}
+.explorer-check-dot {
+  display: block;
+  width: 5px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--accent);
+}
+.explorer-check-spacer {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.explorer-open {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 2px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  background: transparent;
+  text-align: left;
+}
+.explorer-open:hover:not(:disabled) {
+  background: transparent;
+}
+.explorer-ic {
+  flex: none;
+  color: var(--muted);
+}
+.explorer-ic.is-dir {
+  color: color-mix(in srgb, var(--sub) 82%, var(--accent));
+}
+.explorer-ic.is-repo {
+  color: var(--accent);
+}
+.explorer-ic.is-code {
+  color: var(--sub);
+}
+.explorer-ic.is-config {
+  color: var(--muted);
+}
+.explorer-ic.is-symlink {
+  color: var(--muted);
+}
+.explorer-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.explorer-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: var(--text-sm);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.explorer-row.selected .explorer-name {
+  color: var(--accent);
+  font-weight: 500;
+}
+.explorer-row.git-modified .explorer-name {
+  color: var(--warn);
+}
+.explorer-row.git-added .explorer-name,
+.explorer-row.git-untracked .explorer-name {
+  color: var(--ok);
+}
+.explorer-row.git-conflict .explorer-name {
+  color: var(--danger);
+}
+.explorer-row.selected.git-modified .explorer-name,
+.explorer-row.selected.git-added .explorer-name,
+.explorer-row.selected.git-untracked .explorer-name {
+  color: var(--accent);
+}
+.explorer-parent-dir {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--muted);
+  direction: rtl;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.explorer-repo-branch {
+  flex: 0 1 auto;
+  max-width: 84px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--soft);
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 99px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.explorer-dir-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  flex: none;
+  margin-right: 2px;
+}
+.explorer-dir-dot.modified {
+  background: var(--warn);
+}
+.explorer-dir-dot.added,
+.explorer-dir-dot.untracked {
+  background: var(--ok);
+}
+.explorer-dir-dot.conflict {
+  background: var(--danger);
+}
+.explorer-git-badge {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex: none;
+  width: 14px;
+  text-align: center;
+}
+.explorer-git-badge.modified {
+  color: var(--warn);
+}
+.explorer-git-badge.added,
+.explorer-git-badge.untracked {
+  color: var(--ok);
+}
+.explorer-git-badge.conflict {
+  color: var(--danger);
+}
+.explorer-row-acts {
+  display: flex;
+  align-items: center;
+  flex: none;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+.explorer-row:hover .explorer-row-acts,
+.explorer-row.focused .explorer-row-acts,
+.explorer-row.in-scope .explorer-row-acts,
+.explorer-row-acts:focus-within {
+  opacity: 1;
+}
+.explorer-scope-btn.in-scope {
+  color: var(--accent);
+}
+.explorer-scope-tag.ancestor {
+  width: 20px;
+  height: 20px;
+  display: inline-grid;
+  place-items: center;
+  color: color-mix(in srgb, var(--accent) 70%, var(--muted));
+}
+.explorer-inline-state {
+  height: 22px;
+  display: flex;
+  align-items: center;
+  font-size: 11px;
+  color: var(--muted);
+  user-select: none;
+}
+.explorer-truncated-note {
+  margin: 8px 6px 4px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+.explorer-selection-bar {
+  flex: none;
+  padding: 8px 10px;
+  border-top: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--accentbg) 55%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.explorer-selection-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-xs);
+}
+.explorer-selection-count {
+  font-weight: 600;
+  color: var(--accent);
+}
+.explorer-selection-detail {
+  color: var(--sub);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.explorer-selection-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.explorer-selection-acts .btn.primary {
+  flex: 1;
+  min-width: 0;
+}
+.explorer-scope-banner {
+  flex: none;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--accentbg) 42%, var(--sidebar));
+  color: var(--accent);
+  font-size: var(--text-xs);
+  gap: 6px;
+  justify-content: flex-start;
+  transition: background-color 0.12s ease;
+}
+.explorer-scope-banner:hover {
+  background: var(--accentbg);
+}
+.explorer-scope-banner-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.explorer-scope-banner-cta {
+  font-weight: 600;
+  flex: none;
+}
+
 @media (max-width: 1180px) {
   .report,
   .review-running,
@@ -4429,6 +4895,12 @@
   .commit-review-act,
   .report-history-item,
   .report-history-tools,
+  .explorer-row,
+  .explorer-check,
+  .explorer-row-acts,
+  .explorer-guide,
+  .explorer-root-scope-btn,
+  .explorer-scope-banner,
   .diagram-toolbar.inline {
     transition: none !important;
   }

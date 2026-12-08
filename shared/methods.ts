@@ -25,6 +25,7 @@ export const IPC_METHODS = [
   'repository.discover',
   'repository.tree',
   'files.list',
+  'files.search',
   'files.read',
   'git.status',
   'git.configure',

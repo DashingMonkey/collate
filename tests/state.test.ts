@@ -305,6 +305,8 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
     expect(resolveWorkspaceUi({ composerHeight: Number.NaN }).composerHeight).toBe(
       defaultWorkspaceUi.composerHeight,
     );
+    expect(resolveWorkspaceUi({ sidebar: 'files' }).sidebar).toBe('files');
+    expect(resolveWorkspaceUi({ sidebar: 'explorer' as unknown as 'commit' }).sidebar).toBe('commit');
   });
 
   it('refresh 在多仓库工作空间下将单仓并发数限制在 4 以内', async () => {

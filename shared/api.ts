@@ -67,6 +67,7 @@ export interface ParamsMap {
   'repository.discover': WorkspaceParams;
   'repository.tree': RepoParams & { source: 'working' | 'head' };
   'files.list': WorkspaceParams & { pathKey?: string; showIgnored: boolean };
+  'files.search': WorkspaceParams & { query: string; showIgnored: boolean; limit?: number };
   'files.read': WorkspaceParams & { pathKey: string };
   'git.status': RepoParams;
   'git.configure': { mode: 'choose' | 'auto' | 'recheck' };
@@ -248,6 +249,7 @@ export interface Outputs {
   'repository.discover': Discovery;
   'repository.tree': RepositoryTree;
   'files.list': FileNode[];
+  'files.search': { items: FileNode[]; truncated: boolean };
   'files.read': Content;
   'git.status': RepositoryStatus;
   'git.configure': Capabilities;

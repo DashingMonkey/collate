@@ -19,10 +19,15 @@ import {
   BookOpen,
   Check,
   ChevronRight,
+  ChevronsDownUp,
   Copy,
   Download,
   Eye,
+  EyeOff,
+  FileCode2,
   FileText,
+  Files,
+  Folder,
   FolderGit2,
   FolderOpen,
   FolderTree,
@@ -90,10 +95,12 @@ import {
   COMPOSER_DEFAULT_HEIGHT,
   COMPOSER_MIN_HEIGHT,
   MAX_MULTI_REVIEW_MODELS,
+  MAX_SCOPE_PATHS_PER_REPO,
   POLL_BASE_MS,
   POLL_REVIEW_MS,
   activeSessionFailure,
   activeWorkspaceReviewTasks,
+  addScopeTargets,
   applyMultiSelect,
   batchReusableSnapshotIds,
   buildChangeGroups,
@@ -105,12 +112,14 @@ import {
   createSessionBatchTracker,
   directoryCoverage,
   encodeModelChoice,
+  findScopeOverflowRepo,
   formatDuration,
   formatScopeChipLabels,
   fullPath,
   hasActiveReviewTask,
   isCodebaseReport,
   isCommitReport,
+  isDirectoryScopePath,
   isPartiallyStaged,
   isPushFailedOperation,
   isStaged,
@@ -123,6 +132,8 @@ import {
   pruneDeletedBatchReports,
   registerBatchResume,
   registerBatchRetry,
+  removeScopeTargets,
+  replaceScopeTargets,
   resetDiscardPaths,
   resolveActiveReportId,
   resolveBatchToolbarTabs,
@@ -142,11 +153,13 @@ import {
   toggleDirectoryPrefix,
   touchReportKeepAlive,
   workspaceStatusSignature,
+  type ExplorerScopeTarget,
   type PushFailContext,
   type ResetTarget,
   type SelectedReportRef,
   type SessionBatchTracker,
 } from './workbench';
+import { FileExplorer } from './components/FileExplorer';
 import { HistoryPaneView, ReportHistory } from './components/Sidebar';
 import { Markdown, Report } from './components/Report';
 import { TokenUsagePill } from './components/TokenUsagePill';
@@ -2047,6 +2060,10 @@ export default function App() {
     [selectedReport, setSelectedReport] = useState<SelectedReportRef | null>(null),
     [activeRepoId, setActiveRepoId] = useState(''),
     [query, setQuery] = useState(''),
+    [explorerQuery, setExplorerQuery] = useState(''),
+    [filesRefreshToken, setFilesRefreshToken] = useState(0),
+    [explorerCollapseToken, setExplorerCollapseToken] = useState(0),
+    [explorerHasExpanded, setExplorerHasExpanded] = useState(false),
     [reviewCommits, setReviewCommits] = useState<CommitReviewSelection[]>([]),
     [commitFilesMap, setCommitFilesMap] = useState<Record<string, SnapshotFile[]>>({}),
     [showCommitReady, setShowCommitReady] = useState(false),
@@ -2186,7 +2203,7 @@ export default function App() {
   const railPillRef = useRef<HTMLSpanElement>(null);
   const railBarRef = useRef<HTMLSpanElement>(null);
   const railInitRef = useRef(false);
-  const prevSidebarRef = useRef<'commit' | 'history' | 'reports'>(ui.sidebar);
+  const prevSidebarRef = useRef<'files' | 'commit' | 'history' | 'reports'>(ui.sidebar);
   const panelRef = useRef<HTMLElement>(null);
   const panelInnerRef = useRef<HTMLDivElement>(null);
   const panelScrollRef = useRef<HTMLDivElement>(null);
@@ -2291,7 +2308,12 @@ export default function App() {
       }
     }
 
-    const order: Array<'commit' | 'history' | 'reports'> = ['commit', 'history', 'reports'];
+    const order: Array<'files' | 'commit' | 'history' | 'reports'> = [
+      'files',
+      'commit',
+      'history',
+      'reports',
+    ];
     const prevIdx = order.indexOf(prevSidebarRef.current);
     const nextIdx = order.indexOf(ui.sidebar);
     if (prevIdx !== nextIdx && !ui.collapsed && panelScrollRef.current) {
@@ -2959,16 +2981,98 @@ export default function App() {
     [reviewRepos, loadRepoTree],
   );
 
-  const toggleRepoDirFilter = useCallback((repoId: string, dir: string) => {
-    setReviewRepos((prev) =>
-      prev.map((item) =>
-        item.repoId === repoId ? { ...item, paths: toggleDirectoryPrefix(item.paths, dir) } : item,
-      ),
-    );
+  const addScopeTargetsToReview = useCallback(
+    (targets: ExplorerScopeTarget[], options?: { replace?: boolean }): boolean => {
+      if (targets.length === 0) return false;
+      const replace = Boolean(options?.replace);
+      const nextScope = replace
+        ? replaceScopeTargets(targets, platform)
+        : addScopeTargets(reviewRepos, targets, platform);
+      const overflow = findScopeOverflowRepo(nextScope, MAX_SCOPE_PATHS_PER_REPO);
+      if (overflow) {
+        useApp.getState().notify(
+          'warning',
+          i18n.t('workbench:explorer.scopeLimitExceeded', {
+            repo: overflow.repoName,
+            limit: MAX_SCOPE_PATHS_PER_REPO,
+          }),
+        );
+        return false;
+      }
+      const repoIds = [...new Set(targets.map((item) => item.repoId))];
+      setReviewCommits([]);
+      setShowCommitReady(false);
+      setReviewRepos(nextScope);
+      for (const repoId of repoIds) loadRepoTree(repoId, repoReviewSource);
+      if (running) {
+        useApp
+          .getState()
+          .notify('info', i18n.t('workbench:explorer.scopeUpdatedWhileRunning', { count: targets.length }));
+        return true;
+      }
+      setShowRepoReady(true);
+      setSelectedReport(null);
+      setSelectedBatchTask(null);
+      useApp
+        .getState()
+        .notify(
+          'info',
+          replace
+            ? i18n.t('workbench:explorer.scopeReplacedToast', { count: targets.length })
+            : i18n.t('workbench:explorer.scopeAddedToast', { count: targets.length }),
+        );
+      return true;
+    },
+    [reviewRepos, loadRepoTree, repoReviewSource, running, platform],
+  );
+
+  const removeScopeTargetsFromReview = useCallback(
+    (targets: ExplorerScopeTarget[]) => {
+      if (targets.length === 0) return;
+      setReviewRepos((prev) => {
+        const next = removeScopeTargets(prev, targets, platform);
+        if (next.length === 0) setShowRepoReady(false);
+        return next;
+      });
+    },
+    [platform],
+  );
+
+  const openScopeReadyFromExplorer = useCallback(() => {
+    if (!reviewRepos.length || running) return;
+    setReviewCommits([]);
+    setShowCommitReady(false);
+    for (const item of reviewRepos) loadRepoTree(item.repoId, repoReviewSource);
+    setShowRepoReady(true);
+    setSelectedReport(null);
+    setSelectedBatchTask(null);
+  }, [reviewRepos, running, loadRepoTree, repoReviewSource]);
+
+  const openFilesSidebar = useCallback(() => {
+    useApp.getState().setUi({ sidebar: 'files', collapsed: false });
   }, []);
 
+  const toggleRepoDirFilter = useCallback(
+    (repoId: string, dir: string) => {
+      setReviewRepos((prev) =>
+        prev.map((item) => {
+          if (item.repoId !== repoId) return item;
+          const nextPaths = toggleDirectoryPrefix(item.paths, dir, platform);
+          const nextKinds: Record<string, 'file' | 'dir'> = {};
+          for (const p of nextPaths) {
+            nextKinds[p] = item.pathKinds?.[p] ?? 'dir';
+          }
+          return { ...item, paths: nextPaths, pathKinds: nextKinds };
+        }),
+      );
+    },
+    [platform],
+  );
+
   const clearRepoDirFilter = useCallback((repoId: string) => {
-    setReviewRepos((prev) => prev.map((item) => (item.repoId === repoId ? { ...item, paths: [] } : item)));
+    setReviewRepos((prev) =>
+      prev.map((item) => (item.repoId === repoId ? { ...item, paths: [], pathKinds: {} } : item)),
+    );
   }, []);
 
   const toggleExpandRepoDirs = useCallback(
@@ -3092,6 +3196,8 @@ export default function App() {
       pendingReportId && activeId ? { workspaceId: activeId, reportId: pendingReportId } : null,
     );
     setQuery('');
+    setExplorerQuery('');
+    setExplorerHasExpanded(false);
     setReviewCommits([]);
     setCommitFilesMap({});
     setShowCommitReady(false);
@@ -3615,6 +3721,7 @@ export default function App() {
       if (event.topic === 'repository.invalidated') {
         if (!event.workspaceId || event.workspaceId === useApp.getState().activeId) {
           runRefresh('event');
+          setFilesRefreshToken((n) => n + 1);
         }
       }
       if (event.topic === 'settings.changed') {
@@ -4216,11 +4323,13 @@ export default function App() {
   const leftWidth = Math.max(256, Math.min(500, ui.leftWidth));
   const reportCount = tasks.filter((t) => t.reportId).length;
   const panelRefreshLabel =
-    ui.sidebar === 'commit'
-      ? t('workbench:rail.refreshRepos')
-      : ui.sidebar === 'history'
-        ? t('workbench:rail.refreshHistory')
-        : t('workbench:rail.refreshReports');
+    ui.sidebar === 'files'
+      ? t('workbench:rail.refreshFiles')
+      : ui.sidebar === 'commit'
+        ? t('workbench:rail.refreshRepos')
+        : ui.sidebar === 'history'
+          ? t('workbench:rail.refreshHistory')
+          : t('workbench:rail.refreshReports');
 
   const refreshSidebarPanel = useCallback(async () => {
     const store = useApp.getState();
@@ -4241,12 +4350,12 @@ export default function App() {
         await call(window.collate.repository.discover({ workspaceId }));
       }
       await store.refresh();
-      if (
-        tab === 'history' &&
-        useApp.getState().activeId === workspaceId &&
-        panelRefreshSeqRef.current === seq
-      ) {
-        setHistoryRefreshToken((n) => n + 1);
+      if (useApp.getState().activeId === workspaceId && panelRefreshSeqRef.current === seq) {
+        if (tab === 'history') {
+          setHistoryRefreshToken((n) => n + 1);
+        } else if (tab === 'files') {
+          setFilesRefreshToken((n) => n + 1);
+        }
       }
     } catch (e) {
       if (useApp.getState().activeId === workspaceId) store.setError(e);
@@ -4290,7 +4399,7 @@ export default function App() {
     handle.addEventListener('lostpointercapture', onUp);
   }
 
-  function switchTab(tab: 'commit' | 'history' | 'reports') {
+  function switchTab(tab: 'files' | 'commit' | 'history' | 'reports') {
     const store = useApp.getState();
     if (ui.sidebar === tab && !ui.collapsed) store.setUi({ collapsed: true });
     else store.setUi({ sidebar: tab, collapsed: false });
@@ -4306,10 +4415,16 @@ export default function App() {
     () =>
       reviewRepos.reduce(
         (sum, sel) =>
-          sum + countSelectedDirectoryFiles(repoTrees[`${sel.repoId}:${repoReviewSource}`], sel.paths),
+          sum +
+          countSelectedDirectoryFiles(
+            repoTrees[`${sel.repoId}:${repoReviewSource}`],
+            sel.paths,
+            sel.pathKinds,
+            platform,
+          ),
         0,
       ),
-    [reviewRepos, repoTrees, repoReviewSource],
+    [reviewRepos, repoTrees, repoReviewSource, platform],
   );
   const anyRepoTreeLoading = useMemo(
     () => reviewRepos.some((sel) => Boolean(repoTreeLoading[`${sel.repoId}:${repoReviewSource}`])),
@@ -4822,6 +4937,15 @@ export default function App() {
           <span ref={railPillRef} className="rail-pill" aria-hidden="true" />
           <span ref={railBarRef} className="rail-bar" aria-hidden="true" />
           <button
+            data-rail-tab="files"
+            className={ui.sidebar === 'files' && !ui.collapsed ? 'on' : ''}
+            title={t('workbench:rail.files')}
+            aria-label={t('workbench:rail.filesPanelAria')}
+            onClick={() => switchTab('files')}
+          >
+            <Files size={18} />
+          </button>
+          <button
             data-rail-tab="commit"
             className={ui.sidebar === 'commit' && !ui.collapsed ? 'on' : ''}
             title={t('workbench:rail.commit')}
@@ -4870,12 +4994,14 @@ export default function App() {
           <div ref={panelInnerRef} className="panel-inner">
             <header className="panel-heading">
               <h2>
-                {ui.sidebar === 'commit'
-                  ? t('workbench:rail.commit')
-                  : ui.sidebar === 'history'
-                    ? t('workbench:rail.history')
-                    : t('workbench:rail.reports')}
-                {ui.sidebar !== 'reports' && (
+                {ui.sidebar === 'files'
+                  ? t('workbench:rail.files')
+                  : ui.sidebar === 'commit'
+                    ? t('workbench:rail.commit')
+                    : ui.sidebar === 'history'
+                      ? t('workbench:rail.history')
+                      : t('workbench:rail.reports')}
+                {(ui.sidebar === 'commit' || ui.sidebar === 'history') && (
                   <>
                     {' '}
                     <span className="count">{ui.sidebar === 'commit' ? fileCount : repositories.length}</span>
@@ -4883,6 +5009,36 @@ export default function App() {
                 )}
               </h2>
               <span className="spacer" />
+              {ui.sidebar === 'files' && activeId && (
+                <>
+                  <button
+                    className={`icon-btn sm ${ui.showIgnored ? 'toggled' : ''}`}
+                    title={
+                      ui.showIgnored
+                        ? t('workbench:explorer.hideIgnored')
+                        : t('workbench:explorer.showIgnored')
+                    }
+                    aria-label={
+                      ui.showIgnored
+                        ? t('workbench:explorer.hideIgnored')
+                        : t('workbench:explorer.showIgnored')
+                    }
+                    aria-pressed={ui.showIgnored}
+                    onClick={() => useApp.getState().setUi({ showIgnored: !ui.showIgnored })}
+                  >
+                    {ui.showIgnored ? <Eye size={13} /> : <EyeOff size={13} />}
+                  </button>
+                  <button
+                    className="icon-btn sm"
+                    title={t('workbench:explorer.collapseAll')}
+                    aria-label={t('workbench:explorer.collapseAll')}
+                    disabled={!explorerHasExpanded}
+                    onClick={() => setExplorerCollapseToken((n) => n + 1)}
+                  >
+                    <ChevronsDownUp size={13} />
+                  </button>
+                </>
+              )}
               <button
                 className="icon-btn sm"
                 title={panelRefreshLabel}
@@ -4893,6 +5049,29 @@ export default function App() {
                 <RefreshCw size={13} className={panelRefreshing ? 'spin' : ''} />
               </button>
             </header>
+
+            {ui.sidebar === 'files' && activeId && (
+              <div className="panel-filter">
+                <div className="filter-box">
+                  <Search size={12} />
+                  <input
+                    value={explorerQuery}
+                    placeholder={t('workbench:explorer.searchPlaceholder')}
+                    aria-label={t('workbench:explorer.searchAria')}
+                    onChange={(event) => setExplorerQuery(event.target.value)}
+                  />
+                  {explorerQuery && (
+                    <button
+                      className="icon-btn xs"
+                      aria-label={t('workbench:rail.clearFilter')}
+                      onClick={() => setExplorerQuery('')}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {ui.sidebar === 'commit' && repositories.length > 0 && (
               <div className="panel-filter">
@@ -4919,8 +5098,33 @@ export default function App() {
 
             <div
               ref={panelScrollRef}
-              className={`panel-scroll${ui.sidebar === 'history' && repositories.length > 0 ? ' is-paneview' : ''}`}
+              className={`panel-scroll${(ui.sidebar === 'history' && repositories.length > 0) || (ui.sidebar === 'files' && Boolean(activeId)) ? ' is-paneview' : ''}`}
             >
+              {ui.sidebar === 'files' && activeId && activeWorkspace && (
+                <FileExplorer
+                  workspaceId={activeId}
+                  workspaceName={activeWorkspace.displayName}
+                  workspaceRoot={activeWorkspace.rootDisplayPath}
+                  repositories={repositories}
+                  statuses={statuses}
+                  platform={platform}
+                  showIgnored={ui.showIgnored}
+                  query={explorerQuery}
+                  preview={preview}
+                  reviewRepos={reviewRepos}
+                  refreshToken={filesRefreshToken}
+                  collapseAllToken={explorerCollapseToken}
+                  open={openPreview}
+                  closePreview={closePreview}
+                  onAddScopeTargets={addScopeTargetsToReview}
+                  onRemoveScopeTargets={removeScopeTargetsFromReview}
+                  onOpenScopeReady={openScopeReadyFromExplorer}
+                  onHasExpandedChange={setExplorerHasExpanded}
+                />
+              )}
+              {ui.sidebar === 'files' && !activeId && (
+                <div className="side-empty">{t('workbench:workspace.unopened')}</div>
+              )}
               {ui.sidebar === 'commit' && (
                 <>
                   {repositories.map((repository) => (
@@ -4950,7 +5154,13 @@ export default function App() {
                         {t('workbench:rail.loadingRepos')}
                       </div>
                     ) : (
-                      <div className="side-empty">{t('workbench:rail.noGitRepos')}</div>
+                      <div className="side-empty side-empty-stack">
+                        <span>{t('workbench:rail.noGitRepos')}</span>
+                        <button type="button" className="btn small ghost" onClick={openFilesSidebar}>
+                          <Files size={12} />
+                          {t('workbench:explorer.browseFilesBtn')}
+                        </button>
+                      </div>
                     ))}
                 </>
               )}
@@ -5033,7 +5243,16 @@ export default function App() {
             )}
 
             <footer className="panel-footer">
-              {ui.sidebar === 'commit' ? (
+              {ui.sidebar === 'files' ? (
+                <>
+                  <Files size={13} />
+                  <span>
+                    {t('workbench:explorer.footerHint', {
+                      mod: platform === 'darwin' ? '⌘' : 'Ctrl',
+                    })}
+                  </span>
+                </>
+              ) : ui.sidebar === 'commit' ? (
                 <>
                   <GitCommitHorizontal size={13} />
                   <span>
@@ -5710,6 +5929,9 @@ export default function App() {
                               )}
                             </span>
                             <div className="repo-scope-tools">
+                              <button type="button" className="text-button" onClick={openFilesSidebar}>
+                                {t('workbench:workbench.pickInExplorer')}
+                              </button>
                               {repositories.length > reviewRepos.length && (
                                 <button type="button" className="text-button" onClick={addAllReposToReview}>
                                   {t('workbench:workbench.addAllRepos')}
@@ -5750,7 +5972,15 @@ export default function App() {
                                   ? tree.directories.filter((d) => d.path.toLowerCase().includes(dirQuery))
                                   : tree.directories
                                 : [];
-                              const selectedCount = countSelectedDirectoryFiles(tree, sel.paths);
+                              const selectedCount = countSelectedDirectoryFiles(
+                                tree,
+                                sel.paths,
+                                sel.pathKinds,
+                                platform,
+                              );
+                              const hasFileSelection = sel.paths.some(
+                                (p) => !isDirectoryScopePath(tree, sel.pathKinds, p, platform),
+                              );
                               return (
                                 <div className="commit-target-card repo-target-card" key={sel.repoId}>
                                   <div className="commit-target-head">
@@ -5785,7 +6015,11 @@ export default function App() {
                                     >
                                       <FolderTree size={11} />
                                       {sel.paths.length > 0
-                                        ? t('workbench:workbench.dirsCount', { count: sel.paths.length })
+                                        ? hasFileSelection
+                                          ? t('workbench:workbench.scopeItemsCount', {
+                                              count: sel.paths.length,
+                                            })
+                                          : t('workbench:workbench.dirsCount', { count: sel.paths.length })
                                         : t('workbench:workbench.filterDirs')}
                                       <ChevronRight
                                         size={11}
@@ -5806,18 +6040,30 @@ export default function App() {
                                   </div>
                                   {sel.paths.length > 0 && (
                                     <div className="scope-chips">
-                                      {sel.paths.map((dir) => (
-                                        <button
-                                          type="button"
-                                          key={dir}
-                                          className="scope-chip dir-chip"
-                                          title={t('workbench:workbench.removeDirFilterTitle', { dir })}
-                                          onClick={() => toggleRepoDirFilter(sel.repoId, dir)}
-                                        >
-                                          <span>{dir}/</span>
-                                          <X size={10} />
-                                        </button>
-                                      ))}
+                                      {sel.paths.map((itemPath) => {
+                                        const isDir = isDirectoryScopePath(
+                                          tree,
+                                          sel.pathKinds,
+                                          itemPath,
+                                          platform,
+                                        );
+                                        const displayLabel = isDir ? `${itemPath}/` : itemPath;
+                                        return (
+                                          <button
+                                            type="button"
+                                            key={itemPath}
+                                            className={`scope-chip dir-chip ${isDir ? 'is-dir' : 'is-file'}`}
+                                            title={t('workbench:workbench.removePathFilterTitle', {
+                                              path: displayLabel,
+                                            })}
+                                            onClick={() => toggleRepoDirFilter(sel.repoId, itemPath)}
+                                          >
+                                            {isDir ? <Folder size={11} /> : <FileCode2 size={11} />}
+                                            <span className="scope-chip-name">{displayLabel}</span>
+                                            <X size={10} />
+                                          </button>
+                                        );
+                                      })}
                                     </div>
                                   )}
                                   <Collapsible open={isExpanded}>
@@ -5884,7 +6130,7 @@ export default function App() {
                                         >
                                           {filteredDirs.map((entry) => {
                                             const depth = entry.path.split('/').length - 1;
-                                            const cov = directoryCoverage(sel.paths, entry.path);
+                                            const cov = directoryCoverage(sel.paths, entry.path, platform);
                                             const checked = cov !== 'none';
                                             return (
                                               <button
@@ -5919,9 +6165,7 @@ export default function App() {
                               );
                             })}
                           </div>
-                          {repositories.length > reviewRepos.length && (
-                            <p className="ready-hint">{t('workbench:workbench.repoReadyHint')}</p>
-                          )}
+                          <p className="ready-hint">{t('workbench:workbench.repoReadyHint')}</p>
                         </div>
 
                         {renderMultiModelQueueSection()}

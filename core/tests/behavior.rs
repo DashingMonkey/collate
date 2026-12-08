@@ -2793,3 +2793,528 @@ fn concurrent_workers_share_wal_and_state_without_sqlite_busy() {
         "each concurrent status call must get a unique revision"
     );
 }
+
+#[test]
+fn files_search_finds_nested_files_respects_gitignore_and_mixed_file_dir_scope_works() {
+    let mut f = Fixture::new(true);
+    fs::create_dir_all(f.repo.join("src/components")).unwrap();
+    fs::create_dir_all(f.repo.join("src/utils")).unwrap();
+    fs::create_dir_all(f.repo.join(".github/workflows")).unwrap();
+    fs::create_dir_all(f.repo.join("dist")).unwrap();
+    fs::write(f.repo.join(".gitignore"), "dist/\n*.log\n").unwrap();
+    fs::write(
+        f.repo.join("src/App.tsx"),
+        "export const App = () => null;\n",
+    )
+    .unwrap();
+    fs::write(
+        f.repo.join("src/components/Button.tsx"),
+        "export const Button = () => null;\n",
+    )
+    .unwrap();
+    fs::write(f.repo.join("src/utils/secret.ts"), "export const x = 1;\n").unwrap();
+    fs::write(f.repo.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+    fs::write(f.repo.join("dist/bundle.tsx"), "ignored bundle\n").unwrap();
+    git(&f.repo, &["add", ".gitignore", "src", ".github"]);
+    git(&f.repo, &["commit", "-m", "feat: seed explorer fixtures"]);
+
+    // 1. files.search 默认跳过被 .gitignore 忽略的目录与文件，命中折叠深层文件、目录与受跟踪点目录（如 .github）。
+    let norm = |p: &str| p.replace('\\', "/");
+    let hidden = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "tsx", "showIgnored": false}),
+    );
+    let hidden_paths: Vec<&str> = hidden["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["displayPath"].as_str())
+        .collect();
+    assert!(
+        hidden_paths
+            .iter()
+            .any(|p| norm(p).ends_with("src/App.tsx"))
+    );
+    assert!(
+        hidden_paths
+            .iter()
+            .any(|p| norm(p).ends_with("src/components/Button.tsx"))
+    );
+    assert!(
+        !hidden_paths
+            .iter()
+            .any(|p| norm(p).ends_with("dist/bundle.tsx"))
+    );
+
+    let ci_hits = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "workflows/ci.yml", "showIgnored": false}),
+    );
+    assert!(
+        ci_hits["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["displayPath"]
+                .as_str()
+                .is_some_and(|p| norm(p).ends_with(".github/workflows/ci.yml"))),
+        "tracked dotfiles/dotdirs such as .github must remain searchable"
+    );
+
+    let dir_hits = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "components", "showIgnored": false}),
+    );
+    assert!(
+        dir_hits["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["directory"] == true
+                && item["displayPath"]
+                    .as_str()
+                    .is_some_and(|p| norm(p).ends_with("src/components"))),
+        "parent directories of git-listed files must be searchable"
+    );
+
+    // 开启 showIgnored 后可搜索到被忽略文件且带有 ignored=true 标记。
+    let shown = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "bundle", "showIgnored": true}),
+    );
+    let shown_items = shown["items"].as_array().unwrap();
+    assert_eq!(shown_items.len(), 1);
+    assert_eq!(shown_items[0]["ignored"], true);
+
+    // 非 Git 侧目录不可读时，files.search 必须将 truncated 置为 true，不得静默吞掉错误。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let blocked = f.workspace.join("unreadable_dir");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("hidden.txt"), "secret\n").unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = f.call(
+            "files.search",
+            json!({"workspaceId": f.ws, "query": "hidden", "showIgnored": false}),
+        );
+        let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755));
+        assert_eq!(
+            res["truncated"], true,
+            "unreadable directory during search must mark truncated=true"
+        );
+    }
+
+    // 2. 代码库审查支持混合指定“单个文件 + 文件夹”，并严格限制 context.list / context.read 边界。
+    let profile = f.profile();
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "mode": "codebase",
+            "targets": [{
+                "repoId": f.rid,
+                "source": "working",
+                "paths": ["src/App.tsx", "src/components", "src/components/Button.tsx"]
+            }],
+            "intent": "仅审查 App 与组件目录",
+            "profileId": profile,
+            "policy": {"exclusions": [".env*"]},
+        }),
+    );
+    let review_id = review["reviewId"].as_str().unwrap();
+    let listed = f.call(
+        "context.list",
+        json!({"reviewId": review_id, "repoId": f.rid}),
+    );
+    let listed_paths: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["path"].as_str())
+        .collect();
+    assert_eq!(
+        listed_paths,
+        vec!["src/App.tsx", "src/components/Button.tsx"]
+    );
+
+    // 范围外文件即使拥有有效 pathKey 也必须拒绝读取。
+    let outside_key = f
+        .service
+        .store
+        .token(&f.rid, b"src/utils/secret.ts")
+        .unwrap();
+    let err = f
+        .service
+        .handle(
+            "context.read",
+            json!({"reviewId": review_id, "repoId": f.rid, "pathKey": outside_key}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "FORBIDDEN_PATH");
+}
+
+#[test]
+fn files_search_show_ignored_prunes_heavy_cache_dirs_and_single_repo_limit_truncates() {
+    let mut f = Fixture::new(true);
+    let norm = |p: &str| p.replace('\\', "/");
+    fs::create_dir_all(f.repo.join("src/components")).unwrap();
+    fs::create_dir_all(f.repo.join("dist")).unwrap();
+    fs::create_dir_all(f.repo.join("node_modules/pkg")).unwrap();
+    fs::write(f.repo.join(".gitignore"), "dist/\nnode_modules/\n").unwrap();
+    fs::write(
+        f.repo.join("src/App.tsx"),
+        "export const App = () => null;\n",
+    )
+    .unwrap();
+    fs::write(
+        f.repo.join("src/components/Button.tsx"),
+        "export const Button = () => null;\n",
+    )
+    .unwrap();
+    fs::write(f.repo.join("dist/bundle.tsx"), "ignored bundle\n").unwrap();
+    for idx in 0..20 {
+        fs::write(
+            f.repo.join(format!("node_modules/pkg/mod_{idx}.tsx")),
+            "export const dep = true;\n",
+        )
+        .unwrap();
+    }
+    git(&f.repo, &["add", ".gitignore", "src"]);
+    git(
+        &f.repo,
+        &["commit", "-m", "feat: seed ignored and cache dirs"],
+    );
+
+    // 1. 开启 showIgnored 时：快路径确保源码永不被重目录饿死；普通忽略目录（dist）仍被搜到；
+    //    node_modules 本身可命中，但不深入展开内部文件并显式标记 truncated=true。
+    let shown = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "tsx", "showIgnored": true}),
+    );
+    let items = shown["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|item| item["displayPath"]
+            .as_str()
+            .is_some_and(|p| norm(p).ends_with("src/App.tsx"))
+            && item["ignored"] == false),
+        "source files must still be returned as non-ignored when showIgnored=true"
+    );
+    assert!(
+        items.iter().any(|item| item["displayPath"]
+            .as_str()
+            .is_some_and(|p| norm(p).ends_with("dist/bundle.tsx"))
+            && item["ignored"] == true),
+        "non-cache ignored files like dist/bundle.tsx must still be found"
+    );
+    assert!(
+        !items.iter().any(|item| item["displayPath"]
+            .as_str()
+            .is_some_and(|p| norm(p).contains("node_modules/pkg/"))),
+        "heavy dependency cache directories must not be descended into"
+    );
+    assert_eq!(shown["truncated"], true);
+
+    let nm_hits = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "node_modules", "showIgnored": true}),
+    );
+    assert!(
+        nm_hits["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["directory"] == true
+                && item["ignored"] == true
+                && item["displayPath"]
+                    .as_str()
+                    .is_some_and(|p| norm(p).ends_with("node_modules"))),
+        "heavy ignored cache directory itself should remain searchable"
+    );
+
+    // 2. 单仓库直接作为工作区根打开时，支持 limit 截断与无前缀路径匹配。
+    let single_ws = f.call("workspace.open", json!({"path": f.repo}))["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let limited = f.call(
+        "files.search",
+        json!({"workspaceId": single_ws, "query": "tsx", "showIgnored": false, "limit": 1}),
+    );
+    assert_eq!(limited["items"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["truncated"], true);
+
+    let full = f.call(
+        "files.search",
+        json!({"workspaceId": single_ws, "query": "tsx", "showIgnored": false, "limit": 50}),
+    );
+    let full_paths: Vec<String> = full["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["displayPath"].as_str().map(norm))
+        .collect();
+    assert!(full_paths.iter().any(|p| p == "src/App.tsx"));
+    assert!(full_paths.iter().any(|p| p == "src/components/Button.tsx"));
+    assert!(!full_paths.iter().any(|p| p == "dist/bundle.tsx"));
+    assert_eq!(full["truncated"], false);
+}
+
+#[test]
+fn reviews_create_rejects_more_than_200_codebase_scope_paths_with_i18n_error() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+    let paths: Vec<String> = (0..201).map(|i| format!("src/file_{i}.ts")).collect();
+    let err = f
+        .service
+        .handle(
+            "reviews.create",
+            json!({
+                "workspaceId": f.ws,
+                "mode": "codebase",
+                "targets": [{
+                    "repoId": f.rid,
+                    "source": "working",
+                    "paths": paths
+                }],
+                "intent": "测试范围条目数上限",
+                "profileId": profile,
+                "policy": {"exclusions": []},
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "INVALID_ARGUMENT");
+    assert_eq!(err.i18n_key.as_deref(), Some("reviews.tooManyScopePaths"));
+    assert_eq!(
+        err.params
+            .as_ref()
+            .and_then(|p| p.get("limit"))
+            .map(String::as_str),
+        Some("200")
+    );
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn files_search_non_utf8_path_token_matches_files_list_and_is_readable() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut f = Fixture::new(true);
+    let name = std::ffi::OsString::from_vec(vec![
+        b'l', b'a', b't', b'i', b'n', b'-', 0xff, b'.', b't', b'x', b't',
+    ]);
+    fs::write(f.repo.join(&name), "raw-bytes-ok\n").unwrap();
+
+    let root_items = f.call(
+        "files.list",
+        json!({"workspaceId": f.ws, "showIgnored": false}),
+    );
+    let repo_key = root_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "repo")
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let repo_items = f.call(
+        "files.list",
+        json!({"workspaceId": f.ws, "pathKey": repo_key, "showIgnored": false}),
+    );
+    let list_key = repo_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("latin-"))
+        })
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let search = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "latin-", "showIgnored": false}),
+    );
+    let search_key = search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("latin-"))
+        })
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(search_key, list_key);
+    let content = f.call(
+        "files.read",
+        json!({"workspaceId": f.ws, "pathKey": search_key}),
+    );
+    assert_eq!(content["text"], "raw-bytes-ok\n");
+}
+
+#[test]
+fn files_search_show_ignored_is_superset_and_keeps_non_repo_dirs_searchable() {
+    let mut f = Fixture::new(true);
+    let norm = |p: &str| p.replace('\\', "/");
+    fs::create_dir_all(f.repo.join("src")).unwrap();
+    fs::create_dir_all(f.repo.join("dist/nested")).unwrap();
+    fs::create_dir_all(f.repo.join("logs")).unwrap();
+    fs::create_dir_all(f.workspace.join("zzz_docs")).unwrap();
+    fs::write(f.repo.join(".gitignore"), "dist/\n*.log\n").unwrap();
+    fs::write(f.repo.join("src/App.tsx"), "export const App = 1;\n").unwrap();
+    fs::write(f.repo.join("dist/nested/chunk.js"), "ignored chunk\n").unwrap();
+    fs::write(f.repo.join("logs/app.log"), "ignored log\n").unwrap();
+    fs::write(f.workspace.join("zzz_docs/guide.md"), "# Guide\n").unwrap();
+    git(&f.repo, &["add", ".gitignore", "src"]);
+    git(&f.repo, &["commit", "-m", "feat: seed superset fixture"]);
+
+    let non_repo_hidden = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "guide", "showIgnored": false}),
+    );
+    let non_repo_shown = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "guide", "showIgnored": true}),
+    );
+    for res in [&non_repo_hidden, &non_repo_shown] {
+        assert!(
+            res["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["displayPath"]
+                    .as_str()
+                    .is_some_and(|p| norm(p) == "zzz_docs/guide.md")
+                    && item["ignored"] == false),
+            "non-repo directory files must remain searchable regardless of showIgnored"
+        );
+    }
+
+    let log_hits = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "logs", "showIgnored": true}),
+    );
+    let log_items = log_hits["items"].as_array().unwrap();
+    assert!(
+        log_items.iter().any(|item| item["directory"] == true
+            && item["ignored"] == false
+            && item["displayPath"]
+                .as_str()
+                .is_some_and(|p| norm(p).ends_with("logs"))),
+        "non-ignored parent directory of ignored file should be derived as ignored=false"
+    );
+    assert!(
+        log_items.iter().any(|item| item["directory"] == false
+            && item["ignored"] == true
+            && item["displayPath"]
+                .as_str()
+                .is_some_and(|p| norm(p).ends_with("logs/app.log"))),
+        "ignored file under non-ignored directory must be returned with ignored=true"
+    );
+
+    let chunk_hits = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "chunk", "showIgnored": true}),
+    );
+    assert!(
+        chunk_hits["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["ignored"] == true
+                && item["displayPath"]
+                    .as_str()
+                    .is_some_and(|p| norm(p).ends_with("dist/nested/chunk.js"))),
+        "nested files inside ordinary ignored directories must remain searchable"
+    );
+    assert_eq!(chunk_hits["truncated"], false);
+}
+
+#[test]
+fn files_list_and_search_degrade_safely_when_repo_git_is_broken() {
+    let mut f = Fixture::new(true);
+    let norm = |p: &str| p.replace('\\', "/");
+    fs::create_dir_all(f.repo.join("src")).unwrap();
+    fs::create_dir_all(f.repo.join("dist")).unwrap();
+    fs::create_dir_all(f.workspace.join("notes")).unwrap();
+    fs::write(f.repo.join(".gitignore"), "dist/\n").unwrap();
+    fs::write(f.repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(f.repo.join("dist/secret.txt"), "should not leak\n").unwrap();
+    fs::write(f.workspace.join("notes/readme.md"), "plain doc\n").unwrap();
+    git(&f.repo, &["add", ".gitignore", "src"]);
+    git(&f.repo, &["commit", "-m", "feat: seed repo"]);
+
+    // 破坏已登记仓库的 .git/config（保留 .git 目录使其仍保留在工作区仓库登记表中），
+    // 模拟 git ls-files / git check-ignore 运行时报错。
+    fs::write(f.repo.join(".git/config"), "[core\n  broken = \n").unwrap();
+
+    // 1. files.list 降级容错：单仓 check-ignore 失败不阻断目录浏览。
+    let root_items = f.call(
+        "files.list",
+        json!({"workspaceId": f.ws, "showIgnored": false}),
+    );
+    let repo_key = root_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "repo")
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let repo_items = f.call(
+        "files.list",
+        json!({"workspaceId": f.ws, "pathKey": repo_key, "showIgnored": false}),
+    );
+    assert!(
+        repo_items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "src"),
+        "files.list must degrade gracefully instead of failing when git check-ignore errors"
+    );
+
+    // 2. files.search 不得将快路径失败的仓库降级为裸 BFS 泄漏被忽略文件，且须标记 truncated=true；
+    //    同时同级非仓库目录仍可正常被搜索到。
+    let leaked = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "secret", "showIgnored": false}),
+    );
+    assert_eq!(leaked["truncated"], true);
+    assert!(
+        !leaked["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["displayPath"]
+                .as_str()
+                .is_some_and(|p| norm(p).ends_with("dist/secret.txt"))),
+        "failed git fast path must not fall back to unignored BFS leaking ignored files"
+    );
+
+    let plain = f.call(
+        "files.search",
+        json!({"workspaceId": f.ws, "query": "readme", "showIgnored": false}),
+    );
+    assert_eq!(plain["truncated"], true);
+    assert!(
+        plain["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["displayPath"]
+                .as_str()
+                .is_some_and(|p| norm(p) == "notes/readme.md")),
+        "non-repo files should still be searchable when a sibling repo fails git ls-files"
+    );
+}
