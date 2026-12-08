@@ -1402,10 +1402,6 @@
 .report-history-list:focus-visible {
   outline: none;
 }
-.report-history-item.multi-selected {
-  background: color-mix(in srgb, var(--primary) 17%, transparent);
-  border-color: var(--accent-border);
-}
 .context-menu-sep {
   height: 1px;
   background: var(--line);
@@ -1631,6 +1627,10 @@
 }
 .report-history-item.active {
   background: var(--accentbg);
+  border-color: var(--accent-border);
+}
+.report-history-item.multi-selected {
+  background: color-mix(in srgb, var(--primary) 17%, transparent);
   border-color: var(--accent-border);
 }
 .report-history-open {
