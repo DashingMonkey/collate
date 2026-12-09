@@ -2089,7 +2089,6 @@ export default function App() {
     [commitFilesMap, setCommitFilesMap] = useState<Record<string, SnapshotFile[]>>({}),
     [showCommitReady, setShowCommitReady] = useState(false),
     [reviewRepos, setReviewRepos] = useState<CodebaseReviewSelection[]>([]),
-    [repoReviewSource, setRepoReviewSource] = useState<'working' | 'head'>('working'),
     [showRepoReady, setShowRepoReady] = useState(false),
     [repoTrees, setRepoTrees] = useState<Record<string, RepositoryTree>>({}),
     [repoTreeLoading, setRepoTreeLoading] = useState<Record<string, boolean>>({}),
@@ -2881,7 +2880,7 @@ export default function App() {
           ? prev
           : [...prev, { repoId: repo.id, repoName: repo.displayName, paths: [] }],
       );
-      loadRepoTree(repo.id, repoReviewSource);
+      loadRepoTree(repo.id, 'working');
       if (running) {
         useApp
           .getState()
@@ -2900,7 +2899,7 @@ export default function App() {
           );
       }
     },
-    [reviewRepos, loadRepoTree, repoReviewSource, running],
+    [reviewRepos, loadRepoTree, running],
   );
 
   const removeReviewRepo = useCallback((repoId: string) => {
@@ -3014,7 +3013,7 @@ export default function App() {
     if (stayInCodebase) {
       if (reviewRepos.length > 0) {
         for (const item of reviewRepos) {
-          loadRepoTree(item.repoId, repoReviewSource, false, item.targetKind);
+          loadRepoTree(item.repoId, 'working', false, item.targetKind);
         }
         setShowRepoReady(true);
       } else {
@@ -3026,7 +3025,7 @@ export default function App() {
     setShowRepoReady(false);
     setExpandedDirRepos(new Set());
     setDirQueries({});
-  }, [running, clearSettledBatch, knownHasGitRepos, report, reviewRepos, loadRepoTree, repoReviewSource]);
+  }, [running, clearSettledBatch, knownHasGitRepos, report, reviewRepos, loadRepoTree]);
 
   const enterRepoReady = useCallback(() => {
     if (!effectiveRepos.length) return;
@@ -3036,11 +3035,11 @@ export default function App() {
       ? reviewRepos
       : effectiveRepos.map((repo) => ({ repoId: repo.id, repoName: repo.displayName, paths: [] }));
     if (!reviewRepos.length) setReviewRepos(next);
-    for (const item of next) loadRepoTree(item.repoId, repoReviewSource, false, item.targetKind);
+    for (const item of next) loadRepoTree(item.repoId, 'working', false, item.targetKind);
     setShowRepoReady(true);
     setSelectedReport(null);
     setSelectedBatchTask(null);
-  }, [effectiveRepos, reviewRepos, loadRepoTree, repoReviewSource]);
+  }, [effectiveRepos, reviewRepos, loadRepoTree]);
 
   const addAllReposToReview = useCallback(() => {
     const existing = new Set(reviewRepos.map((item) => item.repoId));
@@ -3053,19 +3052,8 @@ export default function App() {
       const fresh = added.filter((item) => !seen.has(item.repoId));
       return fresh.length ? [...prev, ...fresh] : prev;
     });
-    for (const item of added) loadRepoTree(item.repoId, repoReviewSource);
-  }, [effectiveRepos, reviewRepos, loadRepoTree, repoReviewSource]);
-
-  const switchRepoReviewSource = useCallback(
-    (nextSource: 'working' | 'head') => {
-      setRepoReviewSource(nextSource);
-      for (const item of reviewRepos) {
-        if (item.targetKind === 'workspace') continue;
-        loadRepoTree(item.repoId, nextSource, false, item.targetKind);
-      }
-    },
-    [reviewRepos, loadRepoTree],
-  );
+    for (const item of added) loadRepoTree(item.repoId, 'working');
+  }, [effectiveRepos, reviewRepos, loadRepoTree]);
 
   const addScopeTargetsToReview = useCallback(
     (targets: ExplorerScopeTarget[], options?: { replace?: boolean }): boolean => {
@@ -3091,12 +3079,7 @@ export default function App() {
       setReviewRepos(nextScope);
       for (const item of nextScope) {
         if (affectedIds.has(item.repoId)) {
-          loadRepoTree(
-            item.repoId,
-            item.targetKind === 'workspace' ? 'working' : repoReviewSource,
-            false,
-            item.targetKind,
-          );
+          loadRepoTree(item.repoId, 'working', false, item.targetKind);
         }
       }
       if (running) {
@@ -3119,7 +3102,7 @@ export default function App() {
         );
       return true;
     },
-    [reviewRepos, loadRepoTree, repoReviewSource, running, platform, activeId],
+    [reviewRepos, loadRepoTree, running, platform, activeId],
   );
 
   const addWholeWorkspaceToReview = useCallback(() => {
@@ -3173,13 +3156,13 @@ export default function App() {
     setReviewCommits([]);
     setShowCommitReady(false);
     for (const item of reviewRepos) {
-      loadRepoTree(item.repoId, repoReviewSource, false, item.targetKind);
+      loadRepoTree(item.repoId, 'working', false, item.targetKind);
     }
     if (activeId) useApp.getState().clearSessionFailure(activeId);
     setShowRepoReady(true);
     setSelectedReport(null);
     setSelectedBatchTask(null);
-  }, [reviewRepos, running, loadRepoTree, repoReviewSource, activeId]);
+  }, [reviewRepos, running, loadRepoTree, activeId]);
 
   const openFilesSidebar = useCallback(() => {
     useApp.getState().setUi({ sidebar: 'files', collapsed: false });
@@ -3218,10 +3201,10 @@ export default function App() {
         return next;
       });
       if (expanding) {
-        loadRepoTree(repoId, repoReviewSource, false, targetKind);
+        loadRepoTree(repoId, 'working', false, targetKind);
       }
     },
-    [loadRepoTree, repoReviewSource],
+    [loadRepoTree],
   );
 
   function deleteReports(reportIds: string[]) {
@@ -3921,7 +3904,7 @@ export default function App() {
       : repoMode
         ? reviewRepos.map((r) => ({
             repoId: r.repoId,
-            source: r.targetKind === 'workspace' ? 'working' : repoReviewSource,
+            source: 'working',
             ...(r.targetKind ? { targetKind: r.targetKind } : {}),
             ...(r.paths.length ? { paths: r.paths } : {}),
           }))
@@ -3942,8 +3925,6 @@ export default function App() {
     setSelectedReport(null);
     setSelectedBatchTask(null);
     setReadyCompletedReport(null);
-    setShowCommitReady(false);
-    setShowRepoReady(false);
     clearSettledBatch(store.activeId);
     store.clearSessionFailure(store.activeId);
     store.setBusy('reviewStart', true);
@@ -3958,6 +3939,8 @@ export default function App() {
             repositories: reviewRepositories,
           }),
         );
+        setShowCommitReady(false);
+        setShowRepoReady(false);
         const batchId = createdList[0]?.batchId ?? null;
         const createdIds = new Set(createdList.map((item) => item.taskId));
         for (const item of createdList) {
@@ -3996,6 +3979,8 @@ export default function App() {
           repositories: reviewRepositories,
         }),
       );
+      setShowCommitReady(false);
+      setShowRepoReady(false);
       sessionReviewTasksRef.current.add(created.taskId);
       useApp.setState((s) => ({
         tasks: {
@@ -4007,8 +3992,6 @@ export default function App() {
         },
       }));
     } catch (e) {
-      if (commitMode) setShowCommitReady(true);
-      else if (repoMode) setShowRepoReady(true);
       store.setError(e);
     } finally {
       store.setBusy('reviewStart', false);
@@ -4555,28 +4538,26 @@ export default function App() {
         (sum, sel) =>
           sum +
           countSelectedDirectoryFiles(
-            repoTrees[repoTreeKey(sel.repoId, repoReviewSource, sel.targetKind)],
+            repoTrees[repoTreeKey(sel.repoId, 'working', sel.targetKind)],
             sel.paths,
             sel.pathKinds,
             platform,
           ),
         0,
       ),
-    [reviewRepos, repoTrees, repoReviewSource, platform],
+    [reviewRepos, repoTrees, platform],
   );
   const anyRepoTreeLoading = useMemo(
     () =>
-      reviewRepos.some((sel) =>
-        Boolean(repoTreeLoading[repoTreeKey(sel.repoId, repoReviewSource, sel.targetKind)]),
-      ),
-    [reviewRepos, repoTreeLoading, repoReviewSource],
+      reviewRepos.some((sel) => Boolean(repoTreeLoading[repoTreeKey(sel.repoId, 'working', sel.targetKind)])),
+    [reviewRepos, repoTreeLoading],
   );
   const anyRepoTreeTruncated = useMemo(
     () =>
       reviewRepos.some((sel) =>
-        Boolean(repoTrees[repoTreeKey(sel.repoId, repoReviewSource, sel.targetKind)]?.truncated),
+        Boolean(repoTrees[repoTreeKey(sel.repoId, 'working', sel.targetKind)]?.truncated),
       ),
-    [reviewRepos, repoTrees, repoReviewSource],
+    [reviewRepos, repoTrees],
   );
 
   function closeHistory(repoId: string, oid?: string) {
@@ -4664,6 +4645,11 @@ export default function App() {
     }
     const canResume = Boolean(targetTask.resumable);
     const isResuming = resumingTaskIds.has(targetTask.taskId);
+    const handleSingleBack = () => {
+      if (commitMode) setShowCommitReady(true);
+      else if (repoMode && reviewRepos.length > 0) setShowRepoReady(true);
+      useApp.getState().clearSessionFailure(activeId);
+    };
     const isRetrying = retryingTaskIds.has(targetTask.taskId);
     const canRetryBatch = Boolean(
       !isSingle && targetTask.batchId && batchContextRef.current[targetTask.batchId] && targetTask.profileId,
@@ -4738,11 +4724,7 @@ export default function App() {
               )
             )}
             {isSingle && (
-              <button
-                type="button"
-                className="btn ghost small"
-                onClick={() => useApp.getState().clearSessionFailure(activeId)}
-              >
+              <button type="button" className="btn ghost small" onClick={handleSingleBack}>
                 {t('common:actions.back')}
               </button>
             )}
@@ -4814,11 +4796,7 @@ export default function App() {
             )
           )}
           {isSingle && (
-            <button
-              type="button"
-              className="btn ghost small"
-              onClick={() => useApp.getState().clearSessionFailure(activeId)}
-            >
+            <button type="button" className="btn ghost small" onClick={handleSingleBack}>
               {t('common:actions.back')}
             </button>
           )}
@@ -4827,30 +4805,35 @@ export default function App() {
     );
   };
 
-  const renderCodebaseReadyView = () => {
+  const renderScopeReadyView = (activeMode: 'staged' | 'codebase') => {
+    const isCodebase = activeMode === 'codebase';
     const selectedGitRepoCount = reviewRepos.filter((item) => item.targetKind !== 'workspace').length;
     const allWorkspaceOnly =
       reviewRepos.length > 0 && reviewRepos.every((item) => item.targetKind === 'workspace');
     const isMixedTargets = hasWorkspaceTarget && selectedGitRepoCount > 0;
-    const showSourceToggle = hasGitRepos && selectedGitRepoCount > 0;
-    const heroTitle =
-      !hasGitRepos && reviewRepos.length === 0
+    const heroTitle = !isCodebase
+      ? fileCount > 0
+        ? t('workbench:workbench.stagedReadyTitle')
+        : t('workbench:workbench.stagedEmptyTitle')
+      : !hasGitRepos && reviewRepos.length === 0
         ? t('workbench:workbench.workspaceEmptyTitle')
         : hasGitRepos && !hasWorkspaceTarget
           ? t('workbench:workbench.repoReadyTitle')
           : t('workbench:workbench.codebaseReadyTitle');
-    const startButtonLabel =
-      hasGitRepos && !hasWorkspaceTarget
-        ? t('workbench:workbench.startRepoReview')
-        : t('workbench:workbench.startCodeReview');
     const modKey = platform === 'darwin' ? '⌘' : 'Ctrl';
 
     return (
-      <div className="report-empty repo-ready-view">
+      <div className={`report-empty is-ready-view${isCodebase ? ' repo-ready-view' : ''}`}>
         <div className="ready-wrap">
           <div className="ready-hero">
             <span className="ready-mark">
-              {hasGitRepos && !allWorkspaceOnly ? <FolderGit2 size={20} /> : <Folder size={20} />}
+              {!isCodebase ? (
+                <ShieldCheck size={20} />
+              ) : hasGitRepos && !allWorkspaceOnly ? (
+                <FolderGit2 size={20} />
+              ) : (
+                <Folder size={20} />
+              )}
             </span>
             <h1>{heroTitle}</h1>
             <span className="spacer" />
@@ -4860,10 +4843,22 @@ export default function App() {
                 role="tablist"
                 aria-label={t('workbench:workbench.reviewScopeModeAria')}
               >
-                <button type="button" role="tab" aria-selected={false} onClick={clearReviewRepos}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!isCodebase}
+                  className={!isCodebase ? 'active' : ''}
+                  onClick={isCodebase ? clearReviewRepos : undefined}
+                >
                   {t('workbench:workbench.modeStaged')}
                 </button>
-                <button type="button" role="tab" aria-selected={true} className="active">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isCodebase}
+                  className={isCodebase ? 'active' : ''}
+                  onClick={!isCodebase ? enterRepoReady : undefined}
+                >
                   {t('workbench:workbench.modeCodebase')}
                 </button>
               </Segmented>
@@ -4871,362 +4866,376 @@ export default function App() {
           </div>
 
           <div className="ready-card">
-            <div className="ready-card-sec">
-              <div className="ready-sec-label">
-                <span>
-                  {reviewRepos.length === 0 ? (
-                    <>
-                      {t('workbench:workbench.reviewScopeLabel')} ·{' '}
-                      <span className="muted">{t('workbench:workbench.scopeEmptyBadge')}</span>
-                    </>
-                  ) : allWorkspaceOnly ? (
-                    <>
-                      {t('workbench:workbench.reviewScopeLabel')}
-                      {!anyRepoTreeLoading && (
-                        <span className="tabular">
-                          {' '}
-                          · {t('common:counts.files', { count: totalSelectedRepoFiles })}
-                        </span>
-                      )}
-                      {!anyRepoTreeLoading && anyRepoTreeTruncated && (
-                        <span
-                          className="scope-truncated-tag"
-                          title={t('workbench:workbench.scopeTreeTruncatedTitle')}
-                        >
-                          {t('workbench:workbench.scopeTreeTruncated')}
-                        </span>
-                      )}
-                    </>
-                  ) : isMixedTargets ? (
-                    <>
-                      {t('workbench:workbench.reviewScopeLabel')} ·{' '}
-                      <span className="tabular">
-                        {t('workbench:workbench.selectedTargetsCount', { count: reviewRepos.length })}
-                      </span>
-                      {!anyRepoTreeLoading && (
-                        <span className="tabular">
-                          {' '}
-                          · {t('common:counts.files', { count: totalSelectedRepoFiles })}
-                        </span>
-                      )}
-                      {!anyRepoTreeLoading && anyRepoTreeTruncated && (
-                        <span
-                          className="scope-truncated-tag"
-                          title={t('workbench:workbench.scopeTreeTruncatedTitle')}
-                        >
-                          {t('workbench:workbench.scopeTreeTruncated')}
-                        </span>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      {t('workbench:workbench.selectedRepos')} ·{' '}
-                      <span className="tabular">
-                        {t('common:counts.repos', { count: reviewRepos.length })}
-                      </span>
-                      {!anyRepoTreeLoading && (
-                        <span className="tabular">
-                          {' '}
-                          · {t('common:counts.files', { count: totalSelectedRepoFiles })}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </span>
-                <div className="repo-scope-tools">
-                  <button type="button" className="text-button" onClick={openFilesSidebar}>
-                    {t('workbench:workbench.pickInExplorer')}
-                  </button>
-                  {hasGitRepos && effectiveRepos.length > selectedGitRepoCount && (
-                    <button type="button" className="text-button" onClick={addAllReposToReview}>
-                      {t('workbench:workbench.addAllRepos')}
-                    </button>
-                  )}
-                  {!hasGitRepos && reviewRepos.length === 0 && activeWorkspace && (
-                    <button type="button" className="text-button" onClick={addWholeWorkspaceToReview}>
-                      {t('workbench:workbench.addWholeWorkspaceBtn')}
-                    </button>
-                  )}
-                  {showSourceToggle && (
-                    <Segmented
-                      className="repo-source-seg"
-                      role="group"
-                      aria-label={t('workbench:workbench.codeSourceAria')}
-                    >
-                      <button
-                        type="button"
-                        className={repoReviewSource === 'working' ? 'active' : ''}
-                        onClick={() => switchRepoReviewSource('working')}
-                      >
-                        {t('workbench:report.sourceWorking')}
-                      </button>
-                      <button
-                        type="button"
-                        className={repoReviewSource === 'head' ? 'active' : ''}
-                        onClick={() => switchRepoReviewSource('head')}
-                      >
-                        HEAD
-                      </button>
-                    </Segmented>
-                  )}
+            {!isCodebase ? (
+              <div key="staged" className="ready-card-sec ready-mode-enter">
+                <div className="ready-sec-label">
+                  <span>{t('workbench:workbench.stagedScope')}</span>
+                  <span className="tabular">
+                    {t('workbench:workbench.stagedScopeStats', {
+                      repos: t('common:counts.repos', { count: repos.length }),
+                      files: t('common:counts.files', { count: fileCount }),
+                    })}
+                  </span>
                 </div>
+                {stagedItems.length > 0 ? (
+                  (() => {
+                    const visibleStaged = stagedItems.slice(0, 16);
+                    const labels = formatScopeChipLabels(
+                      visibleStaged.map(({ repo, entry }) => ({
+                        path: entry.displayPath,
+                        repoName: repos.length > 1 ? repo.displayName : undefined,
+                      })),
+                    );
+                    return (
+                      <ScrollArea viewportClassName="scope-chips">
+                        {visibleStaged.map(({ repo, entry }, idx) => {
+                          const glyph = glyphOf(entry, true);
+                          return (
+                            <button
+                              key={`${repo.id}:${entry.pathKey}`}
+                              className="scope-chip"
+                              data-preview-trigger
+                              title={`${repo.displayName}/${entry.displayPath}`}
+                              onClick={() =>
+                                openPreview({
+                                  kind: 'change',
+                                  repoId: repo.id,
+                                  pathKey: entry.pathKey,
+                                  oldPathKey: entry.oldPathKey ?? undefined,
+                                  group: 'index',
+                                  title: entry.displayPath,
+                                  position: 'drawer',
+                                  origin: 'left',
+                                })
+                              }
+                            >
+                              <span className={`file-status ${glyph.kind}`}>{glyph.letter}</span>
+                              <span className="scope-chip-name">{labels[idx].name}</span>
+                              {labels[idx].hint && (
+                                <span className="scope-chip-hint">{labels[idx].hint}</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                        {stagedItems.length > 16 && (
+                          <span className="pill">
+                            {t('common:counts.moreFiles', { count: stagedItems.length - 16 })}
+                          </span>
+                        )}
+                      </ScrollArea>
+                    );
+                  })()
+                ) : (
+                  <p className="muted">{t('workbench:workbench.stagedEmptyHint')}</p>
+                )}
               </div>
-              {reviewRepos.length === 0 ? (
-                <div className="scope-empty-box">
-                  <p className="muted">{t('workbench:workbench.workspaceEmptyHint', { mod: modKey })}</p>
-                  <div className="scope-empty-actions">
-                    {(ui.sidebar !== 'files' || ui.collapsed) && (
-                      <button type="button" className="btn small" onClick={openFilesSidebar}>
-                        <Files size={12} />
-                        {t('workbench:explorer.browseFilesBtn')}
+            ) : (
+              <div key="codebase" className="ready-card-sec ready-mode-enter">
+                <div className="ready-sec-label">
+                  <span>
+                    {reviewRepos.length === 0 || allWorkspaceOnly || isMixedTargets
+                      ? t('workbench:workbench.reviewScopeLabel')
+                      : t('workbench:workbench.selectedRepos')}
+                  </span>
+                  <div className="repo-scope-tools">
+                    {hasGitRepos && effectiveRepos.length > selectedGitRepoCount && (
+                      <button type="button" className="text-button" onClick={addAllReposToReview}>
+                        {t('workbench:workbench.addAllRepos')}
                       </button>
                     )}
-                    {!hasGitRepos && activeWorkspace && (
-                      <button type="button" className="btn small ghost" onClick={addWholeWorkspaceToReview}>
-                        <Folder size={12} />
+                    {!hasGitRepos && reviewRepos.length === 0 && activeWorkspace && (
+                      <button type="button" className="text-button" onClick={addWholeWorkspaceToReview}>
                         {t('workbench:workbench.addWholeWorkspaceBtn')}
                       </button>
                     )}
+                    {reviewRepos.length === 0 ? (
+                      <span className="muted">{t('workbench:workbench.scopeEmptyBadge')}</span>
+                    ) : allWorkspaceOnly ? (
+                      <>
+                        {!anyRepoTreeLoading && (
+                          <span className="tabular">
+                            {t('common:counts.files', { count: totalSelectedRepoFiles })}
+                          </span>
+                        )}
+                        {!anyRepoTreeLoading && anyRepoTreeTruncated && (
+                          <span
+                            className="scope-truncated-tag"
+                            title={t('workbench:workbench.scopeTreeTruncatedTitle')}
+                          >
+                            {t('workbench:workbench.scopeTreeTruncated')}
+                          </span>
+                        )}
+                      </>
+                    ) : isMixedTargets ? (
+                      <>
+                        <span className="tabular">
+                          {t('workbench:workbench.selectedTargetsCount', { count: reviewRepos.length })}
+                          {!anyRepoTreeLoading && (
+                            <> · {t('common:counts.files', { count: totalSelectedRepoFiles })}</>
+                          )}
+                        </span>
+                        {!anyRepoTreeLoading && anyRepoTreeTruncated && (
+                          <span
+                            className="scope-truncated-tag"
+                            title={t('workbench:workbench.scopeTreeTruncatedTitle')}
+                          >
+                            {t('workbench:workbench.scopeTreeTruncated')}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="tabular">
+                        {t('common:counts.repos', { count: reviewRepos.length })}
+                        {!anyRepoTreeLoading && (
+                          <> · {t('common:counts.files', { count: totalSelectedRepoFiles })}</>
+                        )}
+                      </span>
+                    )}
                   </div>
                 </div>
-              ) : (
-                <>
-                  <div className="commit-target-list">
-                    {reviewRepos.map((sel) => {
-                      const isWorkspaceTarget = sel.targetKind === 'workspace';
-                      const effectiveSource = isWorkspaceTarget ? 'working' : repoReviewSource;
-                      const treeKey = repoTreeKey(sel.repoId, effectiveSource, sel.targetKind);
-                      const tree = repoTrees[treeKey];
-                      const treeLoading = Boolean(repoTreeLoading[treeKey]);
-                      const branch = isWorkspaceTarget ? undefined : statuses[sel.repoId]?.branchName;
-                      const isExpanded = expandedDirRepos.has(sel.repoId);
-                      const dirQuery = (dirQueries[sel.repoId] ?? '').trim().toLowerCase();
-                      const filteredDirs = tree
-                        ? dirQuery
-                          ? tree.directories.filter((d) => d.path.toLowerCase().includes(dirQuery))
-                          : tree.directories
-                        : [];
-                      const selectedCount = countSelectedDirectoryFiles(
-                        tree,
-                        sel.paths,
-                        sel.pathKinds,
-                        platform,
-                      );
-                      const hasFileSelection = sel.paths.some(
-                        (p) => !isDirectoryScopePath(tree, sel.pathKinds, p, platform),
-                      );
-                      return (
-                        <div className="commit-target-card repo-target-card" key={sel.repoId}>
-                          <div className="commit-target-head">
-                            <span className="pill accent">
-                              {isWorkspaceTarget && <Folder size={10} />}
-                              {sel.repoName}
-                            </span>
-                            {branch && (
-                              <span className="repo-branch" title={branch}>
-                                <GitBranch size={10} />
-                                <span>{branch}</span>
+                {reviewRepos.length === 0 ? (
+                  <div className="scope-empty-box">
+                    <p className="muted">{t('workbench:workbench.workspaceEmptyHint', { mod: modKey })}</p>
+                    <div className="scope-empty-actions">
+                      {(ui.sidebar !== 'files' || ui.collapsed) && (
+                        <button type="button" className="btn small" onClick={openFilesSidebar}>
+                          <Files size={12} />
+                          {t('workbench:explorer.browseFilesBtn')}
+                        </button>
+                      )}
+                      {!hasGitRepos && activeWorkspace && (
+                        <button type="button" className="btn small ghost" onClick={addWholeWorkspaceToReview}>
+                          <Folder size={12} />
+                          {t('workbench:workbench.addWholeWorkspaceBtn')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="commit-target-list">
+                      {reviewRepos.map((sel) => {
+                        const isWorkspaceTarget = sel.targetKind === 'workspace';
+                        const treeKey = repoTreeKey(sel.repoId, 'working', sel.targetKind);
+                        const tree = repoTrees[treeKey];
+                        const treeLoading = Boolean(repoTreeLoading[treeKey]);
+                        const branch = isWorkspaceTarget ? undefined : statuses[sel.repoId]?.branchName;
+                        const isExpanded = expandedDirRepos.has(sel.repoId);
+                        const dirQuery = (dirQueries[sel.repoId] ?? '').trim().toLowerCase();
+                        const filteredDirs = tree
+                          ? dirQuery
+                            ? tree.directories.filter((d) => d.path.toLowerCase().includes(dirQuery))
+                            : tree.directories
+                          : [];
+                        const selectedCount = countSelectedDirectoryFiles(
+                          tree,
+                          sel.paths,
+                          sel.pathKinds,
+                          platform,
+                        );
+                        const hasFileSelection = sel.paths.some(
+                          (p) => !isDirectoryScopePath(tree, sel.pathKinds, p, platform),
+                        );
+                        return (
+                          <div className="commit-target-card repo-target-card" key={sel.repoId}>
+                            <div className="commit-target-head">
+                              <span className="pill accent">
+                                {isWorkspaceTarget && <Folder size={10} />}
+                                {sel.repoName}
                               </span>
-                            )}
-                            {isMixedTargets && isWorkspaceTarget && (
-                              <span
-                                className="repo-branch workspace-source-tag"
-                                title={t('workbench:workbench.workspaceWorkingOnlyTitle')}
-                              >
-                                <span>{t('workbench:report.sourceWorking')}</span>
-                              </span>
-                            )}
-                            <span className="commit-target-sub tabular">
-                              {treeLoading
-                                ? t('workbench:workbench.counting')
-                                : tree
-                                  ? sel.paths.length > 0
-                                    ? t('workbench:workbench.selectedFilesRatio', {
-                                        selected: selectedCount,
-                                        total: tree.totalFiles,
-                                      })
-                                    : t('common:counts.files', { count: tree.totalFiles })
-                                  : '—'}
-                              {!treeLoading && tree?.truncated && (
-                                <span
-                                  className="scope-truncated-tag"
-                                  title={t('workbench:workbench.scopeTreeTruncatedTitle')}
-                                >
-                                  {t('workbench:workbench.scopeTreeTruncated')}
+                              {branch && (
+                                <span className="repo-branch" title={branch}>
+                                  <GitBranch size={10} />
+                                  <span>{branch}</span>
                                 </span>
                               )}
-                            </span>
-                            <span className="spacer" />
-                            <button
-                              type="button"
-                              className={`tool-chip ${isExpanded || sel.paths.length > 0 ? 'ai' : ''}`}
-                              aria-expanded={isExpanded}
-                              aria-label={t('workbench:workbench.filterDirsAria', {
-                                name: sel.repoName,
-                              })}
-                              onClick={() => toggleExpandRepoDirs(sel.repoId, sel.targetKind)}
-                            >
-                              <FolderTree size={11} />
-                              {sel.paths.length > 0
-                                ? hasFileSelection
-                                  ? t('workbench:workbench.scopeItemsCount', {
-                                      count: sel.paths.length,
-                                    })
-                                  : t('workbench:workbench.dirsCount', { count: sel.paths.length })
-                                : t('workbench:workbench.filterDirs')}
-                              <ChevronRight size={11} className={`chev-rot ${isExpanded ? 'open' : ''}`} />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-btn xs"
-                              title={t('workbench:changes.removeFromReviewScope')}
-                              aria-label={t('workbench:workbench.removeRepoAria', {
-                                name: sel.repoName,
-                              })}
-                              onClick={() => removeReviewRepo(sel.repoId)}
-                            >
-                              <X size={12} />
-                            </button>
-                          </div>
-                          {sel.paths.length > 0 && (
-                            <ScrollArea viewportClassName="scope-chips">
-                              {sel.paths.map((itemPath) => {
-                                const isDir = isDirectoryScopePath(tree, sel.pathKinds, itemPath, platform);
-                                const displayLabel = isDir ? `${itemPath}/` : itemPath;
-                                return (
-                                  <button
-                                    type="button"
-                                    key={itemPath}
-                                    className={`scope-chip dir-chip ${isDir ? 'is-dir' : 'is-file'}`}
-                                    title={t('workbench:workbench.removePathFilterTitle', {
-                                      path: displayLabel,
-                                    })}
-                                    onClick={() => toggleRepoDirFilter(sel.repoId, itemPath)}
+                              <span className="commit-target-sub tabular">
+                                {treeLoading
+                                  ? t('workbench:workbench.counting')
+                                  : tree
+                                    ? sel.paths.length > 0
+                                      ? t('workbench:workbench.selectedFilesRatio', {
+                                          selected: selectedCount,
+                                          total: tree.totalFiles,
+                                        })
+                                      : t('common:counts.files', { count: tree.totalFiles })
+                                    : '—'}
+                                {!treeLoading && tree?.truncated && (
+                                  <span
+                                    className="scope-truncated-tag"
+                                    title={t('workbench:workbench.scopeTreeTruncatedTitle')}
                                   >
-                                    {isDir ? <Folder size={11} /> : <FileCode2 size={11} />}
-                                    <span className="scope-chip-name">{displayLabel}</span>
-                                    <X size={10} />
-                                  </button>
-                                );
-                              })}
-                            </ScrollArea>
-                          )}
-                          <Collapsible open={isExpanded}>
-                            <div className="dir-filter-panel">
-                              <div className="dir-filter-bar">
-                                <div className="filter-box dir-filter-search">
-                                  <Search size={11} />
-                                  <input
-                                    value={dirQueries[sel.repoId] ?? ''}
-                                    placeholder={t('workbench:workbench.filterDirPlaceholder')}
-                                    aria-label={t('workbench:workbench.searchDirAria', {
-                                      name: sel.repoName,
-                                    })}
-                                    onChange={(e) =>
-                                      setDirQueries((prev) => ({
-                                        ...prev,
-                                        [sel.repoId]: e.target.value,
-                                      }))
-                                    }
-                                  />
-                                  {dirQueries[sel.repoId] && (
+                                    {t('workbench:workbench.scopeTreeTruncated')}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="spacer" />
+                              <button
+                                type="button"
+                                className={`tool-chip ${isExpanded || sel.paths.length > 0 ? 'ai' : ''}`}
+                                aria-expanded={isExpanded}
+                                aria-label={t('workbench:workbench.filterDirsAria', {
+                                  name: sel.repoName,
+                                })}
+                                onClick={() => toggleExpandRepoDirs(sel.repoId, sel.targetKind)}
+                              >
+                                <FolderTree size={11} />
+                                {sel.paths.length > 0
+                                  ? hasFileSelection
+                                    ? t('workbench:workbench.scopeItemsCount', {
+                                        count: sel.paths.length,
+                                      })
+                                    : t('workbench:workbench.dirsCount', { count: sel.paths.length })
+                                  : t('workbench:workbench.filterDirs')}
+                                <ChevronRight size={11} className={`chev-rot ${isExpanded ? 'open' : ''}`} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn xs"
+                                title={t('workbench:changes.removeFromReviewScope')}
+                                aria-label={t('workbench:workbench.removeRepoAria', {
+                                  name: sel.repoName,
+                                })}
+                                onClick={() => removeReviewRepo(sel.repoId)}
+                              >
+                                <X size={12} />
+                              </button>
+                            </div>
+                            {sel.paths.length > 0 && (
+                              <ScrollArea viewportClassName="scope-chips">
+                                {sel.paths.map((itemPath) => {
+                                  const isDir = isDirectoryScopePath(tree, sel.pathKinds, itemPath, platform);
+                                  const displayLabel = isDir ? `${itemPath}/` : itemPath;
+                                  return (
                                     <button
                                       type="button"
-                                      className="icon-btn xs"
-                                      aria-label={t('workbench:workbench.clearDirSearchAria')}
-                                      onClick={() => setDirQueries((prev) => ({ ...prev, [sel.repoId]: '' }))}
+                                      key={itemPath}
+                                      className={`scope-chip dir-chip ${isDir ? 'is-dir' : 'is-file'}`}
+                                      title={t('workbench:workbench.removePathFilterTitle', {
+                                        path: displayLabel,
+                                      })}
+                                      onClick={() => toggleRepoDirFilter(sel.repoId, itemPath)}
                                     >
+                                      {isDir ? <Folder size={11} /> : <FileCode2 size={11} />}
+                                      <span className="scope-chip-name">{displayLabel}</span>
                                       <X size={10} />
+                                    </button>
+                                  );
+                                })}
+                              </ScrollArea>
+                            )}
+                            <Collapsible open={isExpanded}>
+                              <div className="dir-filter-panel">
+                                <div className="dir-filter-bar">
+                                  <div className="filter-box dir-filter-search">
+                                    <Search size={11} />
+                                    <input
+                                      value={dirQueries[sel.repoId] ?? ''}
+                                      placeholder={t('workbench:workbench.filterDirPlaceholder')}
+                                      aria-label={t('workbench:workbench.searchDirAria', {
+                                        name: sel.repoName,
+                                      })}
+                                      onChange={(e) =>
+                                        setDirQueries((prev) => ({
+                                          ...prev,
+                                          [sel.repoId]: e.target.value,
+                                        }))
+                                      }
+                                    />
+                                    {dirQueries[sel.repoId] && (
+                                      <button
+                                        type="button"
+                                        className="icon-btn xs"
+                                        aria-label={t('workbench:workbench.clearDirSearchAria')}
+                                        onClick={() =>
+                                          setDirQueries((prev) => ({ ...prev, [sel.repoId]: '' }))
+                                        }
+                                      >
+                                        <X size={10} />
+                                      </button>
+                                    )}
+                                  </div>
+                                  {sel.paths.length > 0 && (
+                                    <button
+                                      type="button"
+                                      className="text-button"
+                                      onClick={() => clearRepoDirFilter(sel.repoId)}
+                                    >
+                                      {t('workbench:workbench.allFiles')}
                                     </button>
                                   )}
                                 </div>
-                                {sel.paths.length > 0 && (
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    onClick={() => clearRepoDirFilter(sel.repoId)}
-                                  >
-                                    {t('workbench:workbench.allFiles')}
-                                  </button>
+                                {tree?.truncated && (
+                                  <div className="dir-filter-truncated">
+                                    {t('workbench:workbench.scopeTreeTruncatedTitle')}
+                                  </div>
                                 )}
-                              </div>
-                              {tree?.truncated && (
-                                <div className="dir-filter-truncated">
-                                  {t('workbench:workbench.scopeTreeTruncatedTitle')}
-                                </div>
-                              )}
-                              {treeLoading && !tree ? (
-                                <div className="dir-filter-empty">
-                                  <span className="spinner sm" />
-                                  {t('workbench:workbench.loadingDirs')}
-                                </div>
-                              ) : filteredDirs.length === 0 ? (
-                                <div className="dir-filter-empty">
-                                  {tree && tree.directories.length === 0
-                                    ? tree.totalFiles === 0
-                                      ? effectiveSource === 'head'
-                                        ? t('workbench:workbench.headNoFiles')
-                                        : isWorkspaceTarget
+                                {treeLoading && !tree ? (
+                                  <div className="dir-filter-empty">
+                                    <span className="spinner sm" />
+                                    {t('workbench:workbench.loadingDirs')}
+                                  </div>
+                                ) : filteredDirs.length === 0 ? (
+                                  <div className="dir-filter-empty">
+                                    {tree && tree.directories.length === 0
+                                      ? tree.totalFiles === 0
+                                        ? isWorkspaceTarget
                                           ? t('workbench:workbench.noReviewableFilesWorkspace')
                                           : t('workbench:workbench.noReviewableFiles')
-                                      : isWorkspaceTarget
-                                        ? t('workbench:workbench.noSubdirsWorkspace')
-                                        : t('workbench:workbench.noSubdirs')
-                                    : t('workbench:workbench.noMatchingDirs')}
-                                </div>
-                              ) : (
-                                <ScrollArea
-                                  viewportClassName="dir-filter-list"
-                                  viewportProps={{
-                                    role: 'group',
-                                    'aria-label': t('workbench:workbench.selectDirsAria'),
-                                  }}
-                                >
-                                  {filteredDirs.map((entry) => {
-                                    const depth = entry.path.split('/').length - 1;
-                                    const cov = directoryCoverage(sel.paths, entry.path, platform);
-                                    const checked = cov !== 'none';
-                                    return (
-                                      <button
-                                        type="button"
-                                        key={entry.path}
-                                        className={`dir-filter-row ${checked ? 'selected' : ''} ${cov === 'ancestor' ? 'covered' : ''}`}
-                                        style={{ paddingLeft: 8 + Math.min(depth, 5) * 14 }}
-                                        disabled={cov === 'ancestor'}
-                                        title={
-                                          cov === 'ancestor'
-                                            ? t('workbench:workbench.dirCoveredByParent')
-                                            : t('workbench:workbench.dirFilesTitle', {
-                                                path: entry.path,
-                                                count: entry.fileCount,
-                                              })
-                                        }
-                                        onClick={() => toggleRepoDirFilter(sel.repoId, entry.path)}
-                                      >
-                                        <span className={`dir-check ${checked ? 'on' : ''}`}>
-                                          {checked && <Check size={10} />}
-                                        </span>
-                                        <span className="dir-path mono">{entry.path}/</span>
-                                        <span className="dir-count tabular">{entry.fileCount}</span>
-                                      </button>
-                                    );
-                                  })}
-                                </ScrollArea>
-                              )}
-                            </div>
-                          </Collapsible>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <p className="ready-hint">
-                    {hasGitRepos
-                      ? t('workbench:workbench.repoReadyHint')
-                      : t('workbench:workbench.workspaceReadyHint')}
-                  </p>
-                </>
-              )}
-            </div>
+                                        : isWorkspaceTarget
+                                          ? t('workbench:workbench.noSubdirsWorkspace')
+                                          : t('workbench:workbench.noSubdirs')
+                                      : t('workbench:workbench.noMatchingDirs')}
+                                  </div>
+                                ) : (
+                                  <ScrollArea
+                                    viewportClassName="dir-filter-list"
+                                    viewportProps={{
+                                      role: 'group',
+                                      'aria-label': t('workbench:workbench.selectDirsAria'),
+                                    }}
+                                  >
+                                    {filteredDirs.map((entry) => {
+                                      const depth = entry.path.split('/').length - 1;
+                                      const cov = directoryCoverage(sel.paths, entry.path, platform);
+                                      const checked = cov !== 'none';
+                                      return (
+                                        <button
+                                          type="button"
+                                          key={entry.path}
+                                          className={`dir-filter-row ${checked ? 'selected' : ''} ${cov === 'ancestor' ? 'covered' : ''}`}
+                                          style={{ paddingLeft: 8 + Math.min(depth, 5) * 14 }}
+                                          disabled={cov === 'ancestor'}
+                                          title={
+                                            cov === 'ancestor'
+                                              ? t('workbench:workbench.dirCoveredByParent')
+                                              : t('workbench:workbench.dirFilesTitle', {
+                                                  path: entry.path,
+                                                  count: entry.fileCount,
+                                                })
+                                          }
+                                          onClick={() => toggleRepoDirFilter(sel.repoId, entry.path)}
+                                        >
+                                          <span className={`dir-check ${checked ? 'on' : ''}`}>
+                                            {checked && <Check size={10} />}
+                                          </span>
+                                          <span className="dir-path mono">{entry.path}/</span>
+                                          <span className="dir-count tabular">{entry.fileCount}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </ScrollArea>
+                                )}
+                              </div>
+                            </Collapsible>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
 
             {renderMultiModelQueueSection()}
 
@@ -5235,11 +5244,6 @@ export default function App() {
                 <span>{readyEngineSummary}</span>
               </div>
               <div className="row">
-                {hasGitRepos && (
-                  <button className="btn ghost" onClick={clearReviewRepos}>
-                    {t('workbench:workbench.returnToStaged')}
-                  </button>
-                )}
                 {!hasReviewTargetConfigured ? (
                   <button className="btn primary" onClick={() => setSettingsTab('providers')}>
                     {t('workbench:workbench.configureProvider')}
@@ -5248,22 +5252,43 @@ export default function App() {
                   <button
                     className="btn primary"
                     disabled={
-                      !reviewRepos.length ||
-                      (!anyRepoTreeLoading && totalSelectedRepoFiles === 0) ||
-                      busyReviewStart ||
-                      closing
+                      isCodebase
+                        ? !reviewRepos.length ||
+                          (!anyRepoTreeLoading && totalSelectedRepoFiles === 0) ||
+                          busyReviewStart ||
+                          closing
+                        : !fileCount || busyReviewStart || closing
                     }
                     onClick={() => void startReview()}
                   >
                     {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
-                    {busyReviewStart ? t('workbench:workbench.preparingReview') : startButtonLabel}
+                    {busyReviewStart
+                      ? t('workbench:workbench.preparingReview')
+                      : t('workbench:workbench.startReview')}
                   </button>
                 )}
               </div>
             </div>
           </div>
 
-          {!hasGitRepos && (
+          {!isCodebase ? (
+            <div className="workflow-steps" aria-label={t('workbench:workbench.workflowAria')}>
+              <span className={`workflow-step ${fileCount > 0 ? 'done' : 'now'}`}>
+                <span className="step-num">{fileCount > 0 ? <Check size={10} /> : '1'}</span>
+                {t('workbench:workbench.stepStage')}
+              </span>
+              <span className="workflow-line" />
+              <span className={`workflow-step ${fileCount > 0 ? 'now' : ''}`}>
+                <span className="step-num">2</span>
+                {t('workbench:workbench.stepReview')}
+              </span>
+              <span className="workflow-line" />
+              <span className="workflow-step">
+                <span className="step-num">3</span>
+                {t('workbench:workbench.stepCommit')}
+              </span>
+            </div>
+          ) : (
             <div className="workflow-steps" aria-label={t('workbench:workbench.workflowCodebaseAria')}>
               <span className={`workflow-step ${reviewRepos.length > 0 ? 'done' : 'now'}`}>
                 <span className="step-num">{reviewRepos.length > 0 ? <Check size={10} /> : '1'}</span>
@@ -5285,6 +5310,167 @@ export default function App() {
       </div>
     );
   };
+
+  const renderCommitReadyView = () => (
+    <div className="report-empty is-ready-view commit-ready-view">
+      <div className="ready-wrap">
+        <div className="ready-hero">
+          <span className="ready-mark">
+            <History size={20} />
+          </span>
+          <h1>{t('workbench:workbench.commitReadyTitle')}</h1>
+          <span className="spacer" />
+          <button
+            type="button"
+            className="btn small ghost"
+            title={t('workbench:workbench.exitCommitsTitle')}
+            onClick={clearReviewCommits}
+          >
+            <X size={12} />
+            {t('workbench:workbench.returnToStaged')}
+          </button>
+        </div>
+
+        <div className="ready-card">
+          <div className="ready-card-sec">
+            <div className="ready-sec-label">
+              <span>{t('workbench:workbench.selectedCommits')}</span>
+              <span className="tabular">
+                {t('common:counts.repos', { count: reviewCommits.length })}
+                {reviewCommits.length > 0 &&
+                  reviewCommits.every((sel) => Boolean(commitFilesMap[`${sel.repoId}:${sel.commitOid}`])) && (
+                    <>
+                      {' '}
+                      ·{' '}
+                      {t('common:counts.files', {
+                        count: reviewCommits.reduce(
+                          (sum, sel) => sum + (commitFilesMap[`${sel.repoId}:${sel.commitOid}`]?.length ?? 0),
+                          0,
+                        ),
+                      })}
+                    </>
+                  )}
+              </span>
+            </div>
+            <div className="commit-target-list">
+              {reviewCommits.map((sel) => {
+                const key = `${sel.repoId}:${sel.commitOid}`;
+                const files = commitFilesMap[key];
+                return (
+                  <div className="commit-target-card" key={key}>
+                    <div className="commit-target-head">
+                      <span className="pill accent mono">
+                        {sel.repoName}@{sel.commitOid.slice(0, 8)}
+                      </span>
+                      <span className="commit-target-subject" title={sel.subject}>
+                        {sel.subject}
+                      </span>
+                      <button
+                        className="icon-btn xs"
+                        title={t('workbench:workbench.removeRepoCommitTitle')}
+                        aria-label={t('workbench:workbench.removeRepoCommitAria', {
+                          name: sel.repoName,
+                        })}
+                        onClick={() => removeReviewCommit(sel.repoId)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                    <div className="commit-target-sub">
+                      <span>{sel.author}</span>
+                      <span>·</span>
+                      <span className="mono">{dateTime(sel.time)}</span>
+                      {files && (
+                        <>
+                          <span>·</span>
+                          <span className="tabular">
+                            {t('workbench:report.changedFilesCount', { count: files.length })}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {files &&
+                      files.length > 0 &&
+                      (() => {
+                        const visibleFiles = files.slice(0, 12);
+                        const labels = formatScopeChipLabels(
+                          visibleFiles.map((file) => ({ path: file.displayPath })),
+                        );
+                        return (
+                          <ScrollArea viewportClassName="scope-chips">
+                            {visibleFiles.map((file, idx) => (
+                              <button
+                                key={file.pathKey}
+                                className="scope-chip"
+                                data-preview-trigger
+                                title={file.displayPath}
+                                onClick={() =>
+                                  openPreview({
+                                    kind: 'commit',
+                                    repoId: sel.repoId,
+                                    commitOid: sel.commitOid,
+                                    pathKey: file.pathKey,
+                                    title: `${file.displayPath} · ${sel.commitOid.slice(0, 8)}`,
+                                    position: 'drawer',
+                                    origin: 'left',
+                                  })
+                                }
+                              >
+                                <span className={`file-status ${file.change}`}>
+                                  {file.change[0].toUpperCase()}
+                                </span>
+                                <span className="scope-chip-name">{labels[idx].name}</span>
+                                {labels[idx].hint && (
+                                  <span className="scope-chip-hint">{labels[idx].hint}</span>
+                                )}
+                              </button>
+                            ))}
+                            {files.length > 12 && (
+                              <span className="pill">
+                                {t('common:counts.moreFiles', { count: files.length - 12 })}
+                              </span>
+                            )}
+                          </ScrollArea>
+                        );
+                      })()}
+                    {files && files.length === 0 && (
+                      <p className="muted">{t('workbench:workbench.emptyCommitDiff')}</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {renderMultiModelQueueSection()}
+
+          <div className="ready-foot">
+            <div className="ready-engine-info">
+              <span>{readyEngineSummary}</span>
+            </div>
+            <div className="row">
+              {!hasReviewTargetConfigured ? (
+                <button className="btn primary" onClick={() => setSettingsTab('providers')}>
+                  {t('workbench:workbench.configureProvider')}
+                </button>
+              ) : (
+                <button
+                  className="btn primary"
+                  disabled={!reviewCommits.length || busyReviewStart || closing}
+                  onClick={() => void startReview()}
+                >
+                  {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
+                  {busyReviewStart
+                    ? t('workbench:workbench.preparingReview')
+                    : t('workbench:workbench.startReview')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 
   const renderRunningTaskBody = (
     targetTask: Task,
@@ -6454,156 +6640,9 @@ export default function App() {
                 ) : running && !report ? (
                   renderRunningTaskBody(task, liveUsage, activeReviewStartedAt)
                 ) : commitMode && showCommitReady ? (
-                  <div className="report-empty commit-ready-view">
-                    <div className="ready-wrap">
-                      <div className="ready-hero">
-                        <span className="ready-mark">
-                          <History size={20} />
-                        </span>
-                        <h1>{t('workbench:workbench.commitReadyTitle')}</h1>
-                        <span className="spacer" />
-                        <button
-                          type="button"
-                          className="btn small ghost"
-                          title={t('workbench:workbench.exitCommitsTitle')}
-                          onClick={clearReviewCommits}
-                        >
-                          <X size={12} />
-                          {t('workbench:workbench.returnToStaged')}
-                        </button>
-                      </div>
-
-                      <div className="ready-card">
-                        <div className="ready-card-sec">
-                          <div className="ready-sec-label">
-                            <span>{t('workbench:workbench.selectedCommits')}</span>
-                            <span className="tabular">
-                              {t('common:counts.repos', { count: reviewCommits.length })}
-                            </span>
-                          </div>
-                          <div className="commit-target-list">
-                            {reviewCommits.map((sel) => {
-                              const key = `${sel.repoId}:${sel.commitOid}`;
-                              const files = commitFilesMap[key];
-                              return (
-                                <div className="commit-target-card" key={key}>
-                                  <div className="commit-target-head">
-                                    <span className="pill accent mono">
-                                      {sel.repoName}@{sel.commitOid.slice(0, 8)}
-                                    </span>
-                                    <span className="commit-target-subject" title={sel.subject}>
-                                      {sel.subject}
-                                    </span>
-                                    <button
-                                      className="icon-btn xs"
-                                      title={t('workbench:workbench.removeRepoCommitTitle')}
-                                      aria-label={t('workbench:workbench.removeRepoCommitAria', {
-                                        name: sel.repoName,
-                                      })}
-                                      onClick={() => removeReviewCommit(sel.repoId)}
-                                    >
-                                      <X size={12} />
-                                    </button>
-                                  </div>
-                                  <div className="commit-target-sub">
-                                    <span>{sel.author}</span>
-                                    <span>·</span>
-                                    <span className="mono">{dateTime(sel.time)}</span>
-                                    {files && (
-                                      <>
-                                        <span>·</span>
-                                        <span className="tabular">
-                                          {t('workbench:report.changedFilesCount', { count: files.length })}
-                                        </span>
-                                      </>
-                                    )}
-                                  </div>
-                                  {files &&
-                                    files.length > 0 &&
-                                    (() => {
-                                      const visibleFiles = files.slice(0, 12);
-                                      const labels = formatScopeChipLabels(
-                                        visibleFiles.map((file) => ({ path: file.displayPath })),
-                                      );
-                                      return (
-                                        <ScrollArea viewportClassName="scope-chips">
-                                          {visibleFiles.map((file, idx) => (
-                                            <button
-                                              key={file.pathKey}
-                                              className="scope-chip"
-                                              data-preview-trigger
-                                              title={file.displayPath}
-                                              onClick={() =>
-                                                openPreview({
-                                                  kind: 'commit',
-                                                  repoId: sel.repoId,
-                                                  commitOid: sel.commitOid,
-                                                  pathKey: file.pathKey,
-                                                  title: `${file.displayPath} · ${sel.commitOid.slice(0, 8)}`,
-                                                  position: 'drawer',
-                                                  origin: 'left',
-                                                })
-                                              }
-                                            >
-                                              <span className={`file-status ${file.change}`}>
-                                                {file.change[0].toUpperCase()}
-                                              </span>
-                                              <span className="scope-chip-name">{labels[idx].name}</span>
-                                              {labels[idx].hint && (
-                                                <span className="scope-chip-hint">{labels[idx].hint}</span>
-                                              )}
-                                            </button>
-                                          ))}
-                                          {files.length > 12 && (
-                                            <span className="pill">
-                                              {t('common:counts.moreFiles', { count: files.length - 12 })}
-                                            </span>
-                                          )}
-                                        </ScrollArea>
-                                      );
-                                    })()}
-                                  {files && files.length === 0 && (
-                                    <p className="muted">{t('workbench:workbench.emptyCommitDiff')}</p>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </div>
-                          {repositories.length > reviewCommits.length && (
-                            <p className="ready-hint">{t('workbench:workbench.commitReadyHint')}</p>
-                          )}
-                        </div>
-
-                        {renderMultiModelQueueSection()}
-
-                        <div className="ready-foot">
-                          <div className="ready-engine-info">
-                            <span>{readyEngineSummary}</span>
-                          </div>
-                          <div className="row">
-                            {!hasReviewTargetConfigured ? (
-                              <button className="btn primary" onClick={() => setSettingsTab('providers')}>
-                                {t('workbench:workbench.configureProvider')}
-                              </button>
-                            ) : (
-                              <button
-                                className="btn primary"
-                                disabled={!reviewCommits.length || busyReviewStart || closing}
-                                onClick={() => void startReview()}
-                              >
-                                {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
-                                {busyReviewStart
-                                  ? t('workbench:workbench.preparingReview')
-                                  : t('workbench:workbench.startCommitReview')}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                  renderCommitReadyView()
                 ) : repoMode && showRepoReady ? (
-                  renderCodebaseReadyView()
+                  renderScopeReadyView('codebase')
                 ) : report ? (
                   <>
                     {running && !isViewingSameBatchResume && (
@@ -6666,144 +6705,12 @@ export default function App() {
                   <div className="report-empty">
                     {renderInterruptedTaskCard(failure, { singleModel: true })}
                   </div>
-                ) : !knownHasGitRepos ? (
-                  renderCodebaseReadyView()
+                ) : commitMode ? (
+                  renderCommitReadyView()
+                ) : repoMode ? (
+                  renderScopeReadyView('codebase')
                 ) : (
-                  <div className="report-empty">
-                    <div className="ready-wrap">
-                      <div className="ready-hero">
-                        <span className="ready-mark">
-                          <ShieldCheck size={20} />
-                        </span>
-                        <h1>
-                          {fileCount > 0
-                            ? t('workbench:workbench.stagedReadyTitle')
-                            : t('workbench:workbench.stagedEmptyTitle')}
-                        </h1>
-                        <span className="spacer" />
-                        {hasGitRepos && (
-                          <Segmented
-                            className="ready-mode-seg"
-                            role="tablist"
-                            aria-label={t('workbench:workbench.reviewScopeModeAria')}
-                          >
-                            <button type="button" role="tab" aria-selected={true} className="active">
-                              {t('workbench:workbench.modeStaged')}
-                            </button>
-                            <button type="button" role="tab" aria-selected={false} onClick={enterRepoReady}>
-                              {t('workbench:workbench.modeCodebase')}
-                            </button>
-                          </Segmented>
-                        )}
-                      </div>
-
-                      <div className="ready-card">
-                        <div className="ready-card-sec">
-                          <div className="ready-sec-label">
-                            <span>{t('workbench:workbench.stagedScope')}</span>
-                            <span className="tabular">
-                              {t('workbench:workbench.stagedScopeStats', {
-                                repos: t('common:counts.repos', { count: repos.length }),
-                                files: t('common:counts.files', { count: fileCount }),
-                              })}
-                            </span>
-                          </div>
-                          {stagedItems.length > 0 ? (
-                            (() => {
-                              const visibleStaged = stagedItems.slice(0, 16);
-                              const labels = formatScopeChipLabels(
-                                visibleStaged.map(({ repo, entry }) => ({
-                                  path: entry.displayPath,
-                                  repoName: repos.length > 1 ? repo.displayName : undefined,
-                                })),
-                              );
-                              return (
-                                <ScrollArea viewportClassName="scope-chips">
-                                  {visibleStaged.map(({ repo, entry }, idx) => {
-                                    const glyph = glyphOf(entry, true);
-                                    return (
-                                      <button
-                                        key={`${repo.id}:${entry.pathKey}`}
-                                        className="scope-chip"
-                                        data-preview-trigger
-                                        title={`${repo.displayName}/${entry.displayPath}`}
-                                        onClick={() =>
-                                          openPreview({
-                                            kind: 'change',
-                                            repoId: repo.id,
-                                            pathKey: entry.pathKey,
-                                            oldPathKey: entry.oldPathKey ?? undefined,
-                                            group: 'index',
-                                            title: entry.displayPath,
-                                            position: 'drawer',
-                                            origin: 'left',
-                                          })
-                                        }
-                                      >
-                                        <span className={`file-status ${glyph.kind}`}>{glyph.letter}</span>
-                                        <span className="scope-chip-name">{labels[idx].name}</span>
-                                        {labels[idx].hint && (
-                                          <span className="scope-chip-hint">{labels[idx].hint}</span>
-                                        )}
-                                      </button>
-                                    );
-                                  })}
-                                  {stagedItems.length > 16 && (
-                                    <span className="pill">
-                                      {t('common:counts.moreFiles', { count: stagedItems.length - 16 })}
-                                    </span>
-                                  )}
-                                </ScrollArea>
-                              );
-                            })()
-                          ) : (
-                            <p className="muted">{t('workbench:workbench.stagedEmptyHint')}</p>
-                          )}
-                        </div>
-
-                        {renderMultiModelQueueSection()}
-
-                        <div className="ready-foot">
-                          <div className="ready-engine-info">
-                            <span>{readyEngineSummary}</span>
-                          </div>
-                          {!hasReviewTargetConfigured ? (
-                            <button className="btn primary" onClick={() => setSettingsTab('providers')}>
-                              {t('workbench:workbench.configureProvider')}
-                            </button>
-                          ) : (
-                            <button
-                              className="btn primary"
-                              disabled={!fileCount || busyReviewStart || closing}
-                              onClick={() => void startReview()}
-                            >
-                              {busyReviewStart ? <span className="spinner sm" /> : <Sparkles size={14} />}
-                              {busyReviewStart
-                                ? t('workbench:workbench.preparingReview')
-                                : t('workbench:workbench.startReview')}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="workflow-steps" aria-label={t('workbench:workbench.workflowAria')}>
-                        <span className={`workflow-step ${fileCount > 0 ? 'done' : 'now'}`}>
-                          <span className="step-num">{fileCount > 0 ? <Check size={10} /> : '1'}</span>
-                          {t('workbench:workbench.stepStage')}
-                        </span>
-                        <span className="workflow-line" />
-                        <span className={`workflow-step ${fileCount > 0 ? 'now' : ''}`}>
-                          <span className="step-num">2</span>
-                          {t('workbench:workbench.stepReview')}
-                        </span>
-                        <span className="workflow-line" />
-                        <span className="workflow-step">
-                          <span className="step-num">3</span>
-                          {t('workbench:workbench.stepCommit')}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
+                  renderScopeReadyView('staged')
                 )}
               </ScrollArea>
             </>
