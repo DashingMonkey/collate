@@ -31,8 +31,8 @@
   },
   "accent": {
     "copper": {
-      "name": "Warm Copper",
-      "description": "Default · Crafted workbench"
+      "name": "Sunset Amber",
+      "description": "Warm and inviting"
     },
     "cyan": {
       "name": "Glacier Cyan",
@@ -40,7 +40,11 @@
     },
     "cobalt": {
       "name": "Optical Cobalt",
-      "description": "Deep and steady"
+      "description": "Calm and deep"
+    },
+    "macaron": {
+      "name": "Macaron Pink",
+      "description": "Sweet and airy"
     }
   },
   "locale": {

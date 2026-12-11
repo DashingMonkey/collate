@@ -515,6 +515,97 @@ function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
+function getMermaidThemeVariables(theme: 'dark' | 'light', accent: string) {
+  if (accent === 'macaron') {
+    return theme === 'dark'
+      ? {
+          darkMode: true,
+          background: '#211a26',
+          primaryColor: '#271f2d',
+          primaryBorderColor: '#4a3a54',
+          primaryTextColor: '#f6ecf4',
+          secondaryColor: '#312739',
+          secondaryBorderColor: '#4a3a54',
+          secondaryTextColor: '#f6ecf4',
+          tertiaryColor: '#211a26',
+          tertiaryBorderColor: '#3f3148',
+          tertiaryTextColor: '#c9b7c8',
+          lineColor: '#f69ec0',
+          textColor: '#f6ecf4',
+          mainBkg: '#271f2d',
+          nodeBorder: '#4a3a54',
+          clusterBkg: '#17121b',
+          clusterBorder: '#3f3148',
+          edgeLabelBackground: '#211a26',
+          fontSize: '12px',
+        }
+      : {
+          darkMode: false,
+          background: '#f8f2f9',
+          primaryColor: '#ffffff',
+          primaryBorderColor: '#e0cbd9',
+          primaryTextColor: '#2d2230',
+          secondaryColor: '#fbf1f5',
+          secondaryBorderColor: '#e0cbd9',
+          secondaryTextColor: '#2d2230',
+          tertiaryColor: '#f8f2f9',
+          tertiaryBorderColor: '#eadbe5',
+          tertiaryTextColor: '#5c4b61',
+          lineColor: '#c44d7a',
+          textColor: '#2d2230',
+          mainBkg: '#ffffff',
+          nodeBorder: '#e0cbd9',
+          clusterBkg: '#f5eef8',
+          clusterBorder: '#e0cbd9',
+          edgeLabelBackground: '#f8f2f9',
+          fontSize: '12px',
+        };
+  }
+  return theme === 'dark'
+    ? {
+        darkMode: true,
+        background: '#14171d',
+        primaryColor: '#191d24',
+        primaryBorderColor: '#363d4b',
+        primaryTextColor: '#eef0f4',
+        secondaryColor: '#20252f',
+        secondaryBorderColor: '#363d4b',
+        secondaryTextColor: '#eef0f4',
+        tertiaryColor: '#14171d',
+        tertiaryBorderColor: '#303745',
+        tertiaryTextColor: '#a4acb8',
+        lineColor: accent === 'cobalt' ? '#7aa4f8' : accent === 'copper' ? '#f0945a' : '#5cd3fa',
+        textColor: '#eef0f4',
+        mainBkg: '#191d24',
+        nodeBorder: '#363d4b',
+        clusterBkg: '#111318',
+        clusterBorder: '#303745',
+        edgeLabelBackground: '#14171d',
+        fontSize: '12px',
+      }
+    : {
+        darkMode: false,
+        background: '#f8f9fb',
+        primaryColor: '#ffffff',
+        primaryBorderColor: '#cbd5e1',
+        primaryTextColor: '#111622',
+        secondaryColor: '#f4f5f7',
+        secondaryBorderColor: '#cbd5e1',
+        secondaryTextColor: '#111622',
+        tertiaryColor: '#f8f9fb',
+        tertiaryBorderColor: '#dbe2ec',
+        tertiaryTextColor: '#4a5365',
+        lineColor: accent === 'cobalt' ? '#2563eb' : accent === 'copper' ? '#c2511a' : '#0284c7',
+        textColor: '#111622',
+        mainBkg: '#ffffff',
+        nodeBorder: '#cbd5e1',
+        clusterBkg: '#eef1f6',
+        clusterBorder: '#cbd5e1',
+        edgeLabelBackground: '#f8f9fb',
+        fontSize: '12px',
+      };
+}
+
 async function renderMermaidToSafeSvg(
   safeSource: string,
   theme: 'dark' | 'light',
@@ -525,50 +616,7 @@ async function renderMermaidToSafeSvg(
     if (isActive && !isActive()) return null;
     const { default: mermaid } = await import('mermaid');
     if (isActive && !isActive()) return null;
-    const themeVariables =
-      theme === 'dark'
-        ? {
-            darkMode: true,
-            background: '#14171d',
-            primaryColor: '#191d24',
-            primaryBorderColor: '#363d4b',
-            primaryTextColor: '#eef0f4',
-            secondaryColor: '#20252f',
-            secondaryBorderColor: '#363d4b',
-            secondaryTextColor: '#eef0f4',
-            tertiaryColor: '#14171d',
-            tertiaryBorderColor: '#303745',
-            tertiaryTextColor: '#a4acb8',
-            lineColor: accent === 'cobalt' ? '#7aa4f8' : accent === 'copper' ? '#f0945a' : '#5cd3fa',
-            textColor: '#eef0f4',
-            mainBkg: '#191d24',
-            nodeBorder: '#363d4b',
-            clusterBkg: '#111318',
-            clusterBorder: '#303745',
-            edgeLabelBackground: '#14171d',
-            fontSize: '12px',
-          }
-        : {
-            darkMode: false,
-            background: '#f8f9fb',
-            primaryColor: '#ffffff',
-            primaryBorderColor: '#cbd5e1',
-            primaryTextColor: '#111622',
-            secondaryColor: '#f4f5f7',
-            secondaryBorderColor: '#cbd5e1',
-            secondaryTextColor: '#111622',
-            tertiaryColor: '#f8f9fb',
-            tertiaryBorderColor: '#dbe2ec',
-            tertiaryTextColor: '#4a5365',
-            lineColor: accent === 'cobalt' ? '#2563eb' : accent === 'copper' ? '#c2511a' : '#0284c7',
-            textColor: '#111622',
-            mainBkg: '#ffffff',
-            nodeBorder: '#cbd5e1',
-            clusterBkg: '#eef1f6',
-            clusterBorder: '#cbd5e1',
-            edgeLabelBackground: '#f8f9fb',
-            fontSize: '12px',
-          };
+    const themeVariables = getMermaidThemeVariables(theme, accent);
     mermaid.initialize({
       startOnLoad: false,
       securityLevel: 'strict',

@@ -4312,10 +4312,10 @@
   width: min(352px, calc(100vw - 36px));
   padding: 11px 12px 11px 13px;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.92);
+  background: color-mix(in srgb, var(--pop) 92%, transparent);
   backdrop-filter: blur(16px) saturate(140%);
   -webkit-backdrop-filter: blur(16px) saturate(140%);
-  border: 1px solid rgba(15, 23, 42, 0.09);
+  border: 1px solid var(--border-float);
   box-shadow:
     0 12px 28px -6px rgba(15, 23, 42, 0.14),
     0 2px 6px rgba(15, 23, 42, 0.06),
@@ -4330,8 +4330,8 @@
   will-change: transform, opacity;
 }
 :root[data-theme='dark'] .toast {
-  background: rgba(24, 28, 35, 0.88);
-  border-color: rgba(255, 255, 255, 0.11);
+  background: color-mix(in srgb, var(--pop) 90%, transparent);
+  border-color: var(--border-float);
   box-shadow:
     0 14px 32px -6px rgba(0, 0, 0, 0.56),
     0 2px 6px rgba(0, 0, 0, 0.3),

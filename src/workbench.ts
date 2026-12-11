@@ -27,31 +27,28 @@ export type { AccentTheme, ColorTheme };
 
 export const ACCENT_THEMES: readonly {
   id: AccentTheme;
-  name: string;
-  description: string;
   swatches: readonly [string, string];
   lightSwatches: readonly [string, string];
 }[] = [
   {
     id: 'copper',
-    name: '暖铜橙',
-    description: '默认 · 案台工匠感',
     swatches: ['#f0945a', '#df6f32'],
     lightSwatches: ['#df6f32', '#c2511a'],
   },
   {
     id: 'cyan',
-    name: '冰川青蓝',
-    description: '清冽通透',
     swatches: ['#67e8f9', '#0ea5e9'],
     lightSwatches: ['#38bdf8', '#0284c7'],
   },
   {
     id: 'cobalt',
-    name: '光学钴蓝',
-    description: '深海沉稳',
     swatches: ['#7aa4f8', '#3b76f6'],
     lightSwatches: ['#60a5fa', '#2563eb'],
+  },
+  {
+    id: 'macaron',
+    swatches: ['#f69ec0', '#d96492'],
+    lightSwatches: ['#f69ec0', '#d45b88'],
   },
 ];
 
@@ -61,7 +58,7 @@ export function resolveTheme(value: unknown): ColorTheme {
 }
 
 export function resolveAccent(value: unknown): AccentTheme {
-  if (value === 'cyan' || value === 'cobalt') return value;
+  if (value === 'cyan' || value === 'cobalt' || value === 'macaron') return value;
   return 'copper';
 }
 

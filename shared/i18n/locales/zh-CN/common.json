@@ -31,8 +31,8 @@
   },
   "accent": {
     "copper": {
-      "name": "暖铜橙",
-      "description": "默认 · 案台工匠感"
+      "name": "落日暖橙",
+      "description": "温润亲和"
     },
     "cyan": {
       "name": "冰川青蓝",
@@ -40,7 +40,11 @@
     },
     "cobalt": {
       "name": "光学钴蓝",
-      "description": "深海沉稳"
+      "description": "沉静深邃"
+    },
+    "macaron": {
+      "name": "马卡龙粉",
+      "description": "甜美轻盈"
     }
   },
   "locale": {

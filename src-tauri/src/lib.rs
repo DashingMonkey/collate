@@ -1048,9 +1048,14 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-fn sync_window_border_color(win: &WebviewWindow, dark: bool) {
+fn sync_window_border_color(win: &WebviewWindow, dark: bool, accent: &str) {
     const DWMWA_BORDER_COLOR: u32 = 34;
-    let color: u32 = if dark { 0x003d312b } else { 0x00d5d9e0 };
+    let color: u32 = match (dark, accent) {
+        (true, "macaron") => 0x00543a4a,
+        (false, "macaron") => 0x00d9cbe0,
+        (true, _) => 0x003d312b,
+        (false, _) => 0x00d5d9e0,
+    };
     let Ok(hwnd) = win.hwnd() else { return };
     unsafe {
         DwmSetWindowAttribute(
@@ -1063,7 +1068,7 @@ fn sync_window_border_color(win: &WebviewWindow, dark: bool) {
 }
 
 #[cfg(not(windows))]
-fn sync_window_border_color(_win: &WebviewWindow, _dark: bool) {}
+fn sync_window_border_color(_win: &WebviewWindow, _dark: bool, _accent: &str) {}
 
 fn resolve_shell_dark(shell: Option<&Value>) -> bool {
     shell.and_then(|v| v.get("theme")).and_then(Value::as_str) == Some("dark")
@@ -1073,15 +1078,17 @@ fn resolve_shell_accent(shell: Option<&Value>) -> &'static str {
     match shell.and_then(|v| v.get("accent")).and_then(Value::as_str) {
         Some("cyan") => "cyan",
         Some("cobalt") => "cobalt",
+        Some("macaron") => "macaron",
         _ => "copper",
     }
 }
 
-fn window_background_color(dark: bool) -> Color {
-    if dark {
-        Color(13, 15, 18, 255)
-    } else {
-        Color(255, 255, 255, 255)
+fn window_background_color(dark: bool, accent: &str) -> Color {
+    match (dark, accent) {
+        (true, "macaron") => Color(28, 22, 32, 255),
+        (false, "macaron") => Color(255, 251, 253, 255),
+        (true, _) => Color(13, 15, 18, 255),
+        (false, _) => Color(255, 255, 255, 255),
     }
 }
 
@@ -1089,13 +1096,13 @@ fn native_window_theme(dark: bool) -> Theme {
     if dark { Theme::Dark } else { Theme::Light }
 }
 
-fn sync_native_window_appearance(win: &WebviewWindow, dark: bool) {
+fn sync_native_window_appearance(win: &WebviewWindow, dark: bool, accent: &str) {
     let theme = native_window_theme(dark);
     if win.theme().ok() != Some(theme) {
         let _ = win.set_theme(Some(theme));
     }
-    let _ = win.set_background_color(Some(window_background_color(dark)));
-    sync_window_border_color(win, dark);
+    let _ = win.set_background_color(Some(window_background_color(dark, accent)));
+    sync_window_border_color(win, dark, accent);
 }
 
 fn focus_window(win: &WebviewWindow) {
@@ -1160,7 +1167,7 @@ fn create_workbench_window(
         .shell_appearance
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let bg = window_background_color(dark);
+    let bg = window_background_color(dark, accent);
 
     let (mode_str, initial_workspace_id) = match mode {
         WindowLaunchMode::Restore(ws) => ("restore", ws),
@@ -1271,7 +1278,7 @@ fn create_workbench_window(
     };
 
     configure_macos_titlebar(&win);
-    sync_native_window_appearance(&win, dark);
+    sync_native_window_appearance(&win, dark, accent);
     state
         .events
         .emit_workspaces_opened(state.windows.opened_workspaces());
@@ -2020,7 +2027,7 @@ async fn dispatch_rpc(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = (dark, accent);
                 for win in app.webview_windows().values() {
-                    sync_native_window_appearance(win, dark);
+                    sync_native_window_appearance(win, dark, accent);
                 }
                 state
                     .sound
@@ -2641,12 +2648,30 @@ mod tests {
             "cobalt"
         );
         assert_eq!(
+            resolve_shell_accent(Some(&json!({ "accent": "macaron" }))),
+            "macaron"
+        );
+        assert_eq!(
             resolve_shell_accent(Some(&json!({ "accent": "other" }))),
             "copper"
         );
 
-        assert_eq!(window_background_color(false), Color(255, 255, 255, 255));
-        assert_eq!(window_background_color(true), Color(13, 15, 18, 255));
+        assert_eq!(
+            window_background_color(false, "copper"),
+            Color(255, 255, 255, 255)
+        );
+        assert_eq!(
+            window_background_color(true, "copper"),
+            Color(13, 15, 18, 255)
+        );
+        assert_eq!(
+            window_background_color(false, "macaron"),
+            Color(255, 251, 253, 255)
+        );
+        assert_eq!(
+            window_background_color(true, "macaron"),
+            Color(28, 22, 32, 255)
+        );
         assert_eq!(native_window_theme(false), Theme::Light);
         assert_eq!(native_window_theme(true), Theme::Dark);
     }

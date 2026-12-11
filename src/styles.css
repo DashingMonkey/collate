@@ -223,6 +223,120 @@
   --info-soft: rgba(110, 164, 255, 0.13);
 }
 
+:root[data-accent='macaron'] {
+  --bg: #fffbfd;
+  --chrome: #fbf1f5;
+  --sidebar: #f8f2f9;
+  --surface: #ffffff;
+  --surface-hover: #fdf1f6;
+  --pop: #ffffff;
+  --input-bg: #ffffff;
+  --code-bg: #f5eef8;
+  --soft: rgba(90, 56, 88, 0.075);
+  --hover: rgba(196, 77, 122, 0.055);
+  --line: rgba(90, 56, 88, 0.085);
+  --line-mid: rgba(90, 56, 88, 0.14);
+  --line-strong: rgba(90, 56, 88, 0.24);
+  --border-float: rgba(90, 56, 88, 0.15);
+  --ink: #2d2230;
+  --sub: #5c4b61;
+  --muted: #78657e;
+  --faint: #95829b;
+  --accent: #c44d7a;
+  --primary: #d45b88;
+  --primary-hover: #be4874;
+  --onprimary: #ffffff;
+  --accentbg: rgba(212, 91, 136, 0.11);
+  --accent-border: rgba(212, 91, 136, 0.3);
+  --ok: #268767;
+  --ok-soft: rgba(132, 214, 181, 0.24);
+  --ok-border: rgba(38, 135, 103, 0.28);
+  --warn: #b57312;
+  --warn-soft: rgba(255, 223, 148, 0.34);
+  --warn-border: rgba(181, 115, 18, 0.28);
+  --bad: #d6455d;
+  --bad-soft: rgba(255, 184, 198, 0.3);
+  --bad-border: rgba(214, 69, 93, 0.28);
+  --info: #785ec4;
+  --info-soft: rgba(195, 177, 225, 0.28);
+  --shadow: rgba(74, 42, 72, 0.14);
+  --shadow-btn: 0 1px 2px rgba(74, 42, 72, 0.05);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 2px rgba(190, 72, 116, 0.24);
+  --shadow-seg: 0 1px 2px rgba(74, 42, 72, 0.08), 0 0 0 1px rgba(74, 42, 72, 0.04);
+  --shadow-composer: 0 -6px 20px rgba(74, 42, 72, 0.06);
+  --shadow-pop: 0 8px 24px rgba(74, 42, 72, 0.11), 0 1px 3px rgba(74, 42, 72, 0.06);
+  --shadow-drawer: 0 18px 48px rgba(74, 42, 72, 0.14), 0 2px 8px rgba(74, 42, 72, 0.06);
+  --shadow-modal: 0 24px 64px rgba(74, 42, 72, 0.18), 0 0 0 1px rgba(74, 42, 72, 0.06);
+  --backdrop: rgba(74, 42, 72, 0.2);
+  --scrollbar-thumb: rgba(90, 56, 88, 0.16);
+  --scrollbar-thumb-hover: rgba(90, 56, 88, 0.28);
+  --scrollbar-thumb-active: rgba(90, 56, 88, 0.42);
+  --scrollbar-shadow: rgba(74, 42, 72, 0.08);
+  --graph-0: #d45b88;
+  --graph-1: #3ca682;
+  --graph-2: #e09638;
+  --graph-3: #8e74d6;
+  --graph-4: #4e9ad6;
+  --graph-5: #e37383;
+}
+
+:root[data-theme='dark'][data-accent='macaron'] {
+  --bg: #1c1620;
+  --chrome: #17121b;
+  --sidebar: #211a26;
+  --surface: #271f2d;
+  --surface-hover: #312739;
+  --pop: #2e2536;
+  --input-bg: #18131d;
+  --code-bg: #221b28;
+  --soft: rgba(255, 232, 244, 0.085);
+  --hover: rgba(244, 143, 177, 0.08);
+  --line: rgba(255, 224, 240, 0.08);
+  --line-mid: rgba(255, 224, 240, 0.135);
+  --line-strong: rgba(255, 224, 240, 0.22);
+  --border-float: rgba(255, 224, 240, 0.17);
+  --ink: #f6ecf4;
+  --sub: #c9b7c8;
+  --muted: #9e8aa0;
+  --faint: #8c7a90;
+  --accent: #f69ec0;
+  --primary: #d96492;
+  --primary-hover: #cb5786;
+  --onprimary: #ffffff;
+  --accentbg: rgba(246, 158, 192, 0.15);
+  --accent-border: rgba(246, 158, 192, 0.36);
+  --ok: #84e1be;
+  --ok-soft: rgba(132, 225, 190, 0.14);
+  --ok-border: rgba(132, 225, 190, 0.32);
+  --warn: #f8d886;
+  --warn-soft: rgba(248, 216, 134, 0.15);
+  --warn-border: rgba(248, 216, 134, 0.32);
+  --bad: #f78ba0;
+  --bad-soft: rgba(247, 139, 160, 0.16);
+  --bad-border: rgba(247, 139, 160, 0.34);
+  --info: #c7b0f7;
+  --info-soft: rgba(199, 176, 247, 0.15);
+  --shadow: rgba(10, 6, 14, 0.55);
+  --shadow-btn: inset 0 1px 0 rgba(255, 224, 240, 0.05);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 2px rgba(10, 6, 14, 0.32);
+  --shadow-seg: 0 1px 2px rgba(10, 6, 14, 0.32), inset 0 1px 0 rgba(255, 224, 240, 0.07);
+  --shadow-composer: 0 -6px 20px rgba(10, 6, 14, 0.32);
+  --shadow-pop: 0 8px 24px rgba(10, 6, 14, 0.5), 0 1px 2px rgba(10, 6, 14, 0.35);
+  --shadow-drawer: 0 20px 56px rgba(10, 6, 14, 0.62), 0 2px 6px rgba(10, 6, 14, 0.38);
+  --shadow-modal: 0 28px 80px rgba(10, 6, 14, 0.7), 0 0 0 1px rgba(255, 224, 240, 0.07);
+  --backdrop: rgba(10, 6, 14, 0.5);
+  --scrollbar-thumb: rgba(255, 224, 240, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 224, 240, 0.26);
+  --scrollbar-thumb-active: rgba(255, 224, 240, 0.38);
+  --scrollbar-shadow: rgba(10, 6, 14, 0.4);
+  --graph-0: #f69ec0;
+  --graph-1: #84e1be;
+  --graph-2: #f8d886;
+  --graph-3: #c7b0f7;
+  --graph-4: #8ecae6;
+  --graph-5: #f78ba0;
+}
+
 *,
 *::before,
 *::after {
@@ -2302,7 +2416,7 @@ svg {
 }
 .accent-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin-top: 2px;
 }
