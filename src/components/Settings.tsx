@@ -1795,7 +1795,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                       : ''}
                 </code>
               )}
-              <p className="setting-subhint">{t('settings:git.optionalDesc')}</p>
+              {!capabilities?.git && <p className="setting-subhint">{t('settings:git.optionalDesc')}</p>}
               <div className="form-actions">
                 {(
                   [
@@ -1829,7 +1829,10 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
             </section>
 
             <section className="setting-card">
-              <h3>{t('settings:git.workspaceReposTitle')}</h3>
+              <div className="setting-card-title">
+                <h3>{t('settings:git.workspaceReposTitle')}</h3>
+                <InfoTip text={t('settings:git.scanScopeHint')} />
+              </div>
               {!activeWorkspace ? (
                 <p>{t('settings:git.noWorkspaceOpen')}</p>
               ) : (
@@ -1854,7 +1857,6 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                       ))}
                     </ul>
                   )}
-                  <p className="setting-subhint">{t('settings:git.scanScopeHint')}</p>
                   <div className="form-actions">
                     <button
                       type="button"
@@ -1887,8 +1889,10 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
             </section>
 
             <section className="setting-card">
-              <h3>{t('settings:git.commitRuleTitle')}</h3>
-              <p>{t('settings:git.commitRuleDesc')}</p>
+              <div className="setting-card-title">
+                <h3>{t('settings:git.commitRuleTitle')}</h3>
+                <InfoTip text={t('settings:git.commitRuleDesc')} />
+              </div>
               <textarea
                 rows={5}
                 value={globalMsgPrompt}
@@ -1964,7 +1968,10 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                 </Segmented>
               </div>
               <div className="appearance-row">
-                <span className="appearance-label">{t('settings:application.aiLanguageLabel')}</span>
+                <span className="appearance-label">
+                  {t('settings:application.aiLanguageLabel')}
+                  <InfoTip text={t('settings:application.aiLanguageHint')} />
+                </span>
                 <Segmented role="group" aria-label={t('settings:application.aiLanguageAria')}>
                   {(['ui', 'zh-CN', 'en'] as const satisfies readonly AiLanguagePreference[]).map((opt) => (
                     <button
@@ -1980,7 +1987,6 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                   ))}
                 </Segmented>
               </div>
-              <p>{t('settings:application.aiLanguageHint')}</p>
             </section>
             <section className="setting-card">
               <h3>{t('settings:application.appearanceTitle')}</h3>
@@ -2036,7 +2042,10 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
             <section className="setting-card">
               <h3>{t('settings:application.soundTitle')}</h3>
               <div className="appearance-row">
-                <span className="appearance-label">{t('settings:application.soundToggleLabel')}</span>
+                <span className="appearance-label">
+                  {t('settings:application.soundToggleLabel')}
+                  <InfoTip text={t('settings:application.soundHint')} />
+                </span>
                 <Segmented role="group" aria-label={t('settings:application.soundToggleAria')}>
                   <button
                     type="button"
@@ -2058,7 +2067,6 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                   </button>
                 </Segmented>
               </div>
-              <p>{t('settings:application.soundHint')}</p>
               <div className="form-actions">
                 <button
                   type="button"
@@ -2087,8 +2095,10 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
               </div>
             </section>
             <section className="setting-card">
-              <h3>{t('settings:application.privacyTitle')}</h3>
-              <p>{t('settings:application.privacyDesc')}</p>
+              <div className="setting-card-title">
+                <h3>{t('settings:application.privacyTitle')}</h3>
+                <InfoTip text={t('settings:application.privacyDesc')} />
+              </div>
               <textarea
                 rows={4}
                 value={exclusionText}
@@ -2125,8 +2135,10 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
               </div>
             </section>
             <section className="setting-card">
-              <h3>{t('settings:application.storageTitle')}</h3>
-              <p>{t('settings:application.storageHint')}</p>
+              <div className="setting-card-title">
+                <h3>{t('settings:application.storageTitle')}</h3>
+                <InfoTip text={t('settings:application.storageHint')} />
+              </div>
               <div className="form-actions">
                 <button
                   className="btn"

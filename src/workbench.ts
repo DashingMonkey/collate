@@ -62,11 +62,55 @@ export function resolveAccent(value: unknown): AccentTheme {
   return 'copper';
 }
 
-/** 同步根节点上的主题与品牌色属性，保证首帧及切换时 CSS 变量即时生效。 */
+let themeSwitchTimer: ReturnType<typeof setTimeout> | undefined;
+let themeSwitchRafOuter: number | undefined;
+let themeSwitchRafInner: number | undefined;
+
+function cancelPendingThemeSwitch(): void {
+  if (themeSwitchTimer !== undefined) {
+    clearTimeout(themeSwitchTimer);
+    themeSwitchTimer = undefined;
+  }
+  if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    if (themeSwitchRafOuter !== undefined) window.cancelAnimationFrame(themeSwitchRafOuter);
+    if (themeSwitchRafInner !== undefined) window.cancelAnimationFrame(themeSwitchRafInner);
+  }
+  themeSwitchRafOuter = undefined;
+  themeSwitchRafInner = undefined;
+}
+
+/** 同步根节点上的主题与品牌色属性，保证首帧及切换时 CSS 变量即时生效；切换时临时禁用过渡，避免按钮等控件滞后变色。 */
 export function syncDocumentAppearance(theme: ColorTheme, accent: AccentTheme): void {
   if (typeof document === 'undefined') return;
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.dataset.accent = accent;
+  const root = document.documentElement;
+  const hadAppearance = 'theme' in root.dataset || 'accent' in root.dataset;
+  const changed = root.dataset.theme !== theme || root.dataset.accent !== accent;
+  if (!changed) return;
+
+  if (hadAppearance) {
+    cancelPendingThemeSwitch();
+    root.dataset.themeSwitching = '';
+  }
+  root.dataset.theme = theme;
+  root.dataset.accent = accent;
+
+  if (hadAppearance) {
+    void root.offsetHeight;
+    const finish = () => {
+      themeSwitchTimer = undefined;
+      themeSwitchRafOuter = undefined;
+      themeSwitchRafInner = undefined;
+      delete root.dataset.themeSwitching;
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      themeSwitchRafOuter = window.requestAnimationFrame(() => {
+        themeSwitchRafOuter = undefined;
+        themeSwitchRafInner = window.requestAnimationFrame(finish);
+      });
+    } else {
+      themeSwitchTimer = setTimeout(finish, 1);
+    }
+  }
 }
 
 /** 计算右键菜单位置与展开锚点，靠边或靠底时自动反向翻折并贴合鼠标方向展开。 */

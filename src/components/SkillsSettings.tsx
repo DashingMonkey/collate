@@ -5,7 +5,6 @@ import {
   Archive,
   ArrowLeft,
   Box,
-  CheckCircle2,
   Edit3,
   ExternalLink,
   FolderOpen,
@@ -94,12 +93,7 @@ function DependencySummary({ deps, pureRules }: { deps?: SkillDependencyCheck; p
       deps.manifestFiles.length === 0 &&
       deps.detectedTools.length === 0)
   ) {
-    return (
-      <div className="skill-dep ok">
-        <CheckCircle2 size={12} />
-        <span>{t('skills.depPureRules')}</span>
-      </div>
-    );
+    return null;
   }
   const sep = resolvedLocale === 'en' ? ', ' : '、';
   return (
@@ -168,7 +162,6 @@ function BuiltinDefaultCard({ template, onEdit }: { template: string; onEdit: ()
       </div>
       <div className="skill-desc">{t('skills.builtinDesc')}</div>
       {template && <div className="skill-prompt-preview">{template}</div>}
-      <DependencySummary pureRules />
       <div className="skill-acts">
         <button className="btn small" data-skill-edit-btn onClick={onEdit}>
           <Edit3 size={12} />
@@ -260,11 +253,6 @@ function SkillCard({
       )}
       <CapChips caps={skill.caps} />
       <DependencySummary deps={skill.dependencies} pureRules={isCustom} />
-      <div className="engine">
-        <ShieldCheck size={12} /> {t('settings:skills.enginePrefix')}
-        <b>{t('settings:skills.engineNative')}</b>
-        {t('settings:skills.engineNativeSuffix')}
-      </div>
       {warn && (
         <div className="skill-warn">
           <AlertTriangle size={12} />
@@ -716,7 +704,6 @@ export function SkillsSettings() {
             <span className="set-title">{t('settings:skills.editBuiltinTitle')}</span>
           </div>
           <div className="skill-editor-body">
-            <div className="set-desc">{t('settings:skills.editBuiltinDesc')}</div>
             <label>
               {t('settings:skills.promptBodyLabel')}
               <textarea
@@ -774,7 +761,6 @@ export function SkillsSettings() {
             <span className="set-title">{t('settings:skills.createTitle')}</span>
           </div>
           <div className="skill-editor-body">
-            <div className="set-desc">{t('settings:skills.createDesc')}</div>
             <div className="field-pair">
               <label>
                 {t('settings:skills.skillNameLabel')}
