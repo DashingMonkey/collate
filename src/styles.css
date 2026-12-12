@@ -1173,8 +1173,6 @@ svg {
 .brand-icon {
   width: 20px;
   height: 20px;
-  border-radius: 5px;
-  overflow: hidden;
   display: grid;
   place-items: center;
   flex: none;

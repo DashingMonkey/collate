@@ -191,8 +191,23 @@ function repoTreeKey(repoId: string, source: 'working' | 'head', targetKind?: Co
 
 const EMPTY_TASKS: never[] = [];
 
-function CollateLogo({ size = 20 }: { size?: number }) {
-  const compact = size <= 22;
+function CollateLogo({ size = 20, variant = 'app' }: { size?: number; variant?: 'app' | 'mark' }) {
+  if (variant === 'mark') {
+    return (
+      <svg width={size} height={size} viewBox="118 118 780 780" fill="none" aria-hidden="true">
+        <circle cx="424" cy="424" r="180" stroke="var(--ink)" strokeWidth="116" />
+        <line
+          x1="656"
+          y1="656"
+          x2="772"
+          y2="772"
+          stroke="var(--accent)"
+          strokeWidth="116"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
   return (
     <svg width={size} height={size} viewBox="0 0 1024 1024" fill="none" aria-hidden="true">
       <rect width="1024" height="1024" rx="236" fill="#000000" />
@@ -206,36 +221,18 @@ function CollateLogo({ size = 20 }: { size?: number }) {
         strokeOpacity="0.16"
         strokeWidth="14"
       />
-      {compact ? (
-        <>
-          <circle cx="424" cy="424" r="244" fill="#ffffff" />
-          <circle cx="424" cy="424" r="108" fill="#000000" />
-          <line
-            x1="668"
-            y1="668"
-            x2="774"
-            y2="774"
-            stroke="#e87a3d"
-            strokeWidth="136"
-            strokeLinecap="round"
-          />
-        </>
-      ) : (
-        <>
-          <circle cx="434" cy="434" r="224" fill="#ffffff" />
-          <circle cx="434" cy="434" r="118" fill="#000000" />
-          <path d="M 370 434 A 64 64 0 0 1 434 370" stroke="#e87a3d" strokeWidth="34" strokeLinecap="round" />
-          <line
-            x1="658"
-            y1="658"
-            x2="768"
-            y2="768"
-            stroke="#e87a3d"
-            strokeWidth="108"
-            strokeLinecap="round"
-          />
-        </>
-      )}
+      <circle cx="434" cy="434" r="224" fill="#ffffff" />
+      <circle cx="434" cy="434" r="118" fill="#000000" />
+      <path d="M 370 434 A 64 64 0 0 1 434 370" stroke="#e87a3d" strokeWidth="34" strokeLinecap="round" />
+      <line
+        x1="658"
+        y1="658"
+        x2="768"
+        y2="768"
+        stroke="#e87a3d"
+        strokeWidth="108"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
@@ -5555,7 +5552,7 @@ export default function App() {
           <>
             <div className="brand" data-tauri-drag-region>
               <span className="brand-icon" data-tauri-drag-region>
-                <CollateLogo size={20} />
+                <CollateLogo size={20} variant="mark" />
               </span>
               <span data-tauri-drag-region>Collate</span>
             </div>
