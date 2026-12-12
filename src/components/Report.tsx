@@ -542,16 +542,16 @@ function getMermaidThemeVariables(theme: 'dark' | 'light', accent: string) {
   return theme === 'dark'
     ? {
         darkMode: true,
-        background: '#14171d',
-        primaryColor: '#191d24',
-        primaryBorderColor: '#363d4b',
-        primaryTextColor: '#eef0f4',
-        secondaryColor: '#20252f',
-        secondaryBorderColor: '#363d4b',
-        secondaryTextColor: '#eef0f4',
-        tertiaryColor: '#14171d',
-        tertiaryBorderColor: '#303745',
-        tertiaryTextColor: '#a4acb8',
+        background: '#252526',
+        primaryColor: '#2d2d30',
+        primaryBorderColor: '#4a4a52',
+        primaryTextColor: '#dcdcdc',
+        secondaryColor: '#323236',
+        secondaryBorderColor: '#4a4a52',
+        secondaryTextColor: '#dcdcdc',
+        tertiaryColor: '#252526',
+        tertiaryBorderColor: '#3b3b40',
+        tertiaryTextColor: '#b2b2b6',
         lineColor:
           accent === 'macaron'
             ? '#f69ec0'
@@ -560,12 +560,12 @@ function getMermaidThemeVariables(theme: 'dark' | 'light', accent: string) {
               : accent === 'copper'
                 ? '#f0945a'
                 : '#5cd3fa',
-        textColor: '#eef0f4',
-        mainBkg: '#191d24',
-        nodeBorder: '#363d4b',
-        clusterBkg: '#111318',
-        clusterBorder: '#303745',
-        edgeLabelBackground: '#14171d',
+        textColor: '#dcdcdc',
+        mainBkg: '#2d2d30',
+        nodeBorder: '#4a4a52',
+        clusterBkg: '#1e1e1e',
+        clusterBorder: '#3b3b40',
+        edgeLabelBackground: '#252526',
         fontSize: '12px',
       }
     : {
