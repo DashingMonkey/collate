@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "collate-app"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "collate-core"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "base64 0.22.1",
  "cap-std",
