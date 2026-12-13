@@ -888,7 +888,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
         viewportRef={tabBodyRef}
         viewportClassName="settings-body"
       >
-        {tab === 'skills' && <SkillsSettings />}
+        {tab === 'skills' && <SkillsSettings onOpenGitSettings={() => setTab('git')} />}
         {tab === 'providers' && (
           <div className="provider-layout">
             <aside className="provider-list">

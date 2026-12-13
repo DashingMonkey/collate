@@ -116,21 +116,7 @@ pub fn release_feed() -> Option<String> {
 }
 
 pub fn newer(candidate: &str, current: &str) -> bool {
-    let parse = |s: &str| -> [u64; 3] {
-        let mut out = [0u64; 3];
-        for (idx, part) in s.split('.').take(3).enumerate() {
-            out[idx] = part.parse().unwrap_or(0);
-        }
-        out
-    };
-    let a = parse(candidate);
-    let b = parse(current);
-    for i in 0..3 {
-        if a[i] != b[i] {
-            return a[i] > b[i];
-        }
-    }
-    false
+    collate_engine::skill_marketplace::semver_newer(candidate, current)
 }
 
 pub async fn check_updates(
@@ -343,6 +329,8 @@ mod tests {
         assert!(newer("1.0.0", "0.9.9"));
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.0.9", "0.1.0"));
+        assert!(newer("1.4.1", "1.4.1-rc.1"));
+        assert!(!newer("1.4.1-rc.1", "1.4.1"));
     }
 
     #[tokio::test]

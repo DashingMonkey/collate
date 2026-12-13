@@ -1,6 +1,6 @@
-use crate::i18n::collate_error;
+use crate::i18n::{collate_error, error_t};
 use chrono::Utc;
-use collate_core::{error::AppError, git::GIT_STRIPPED_ENV_VARS};
+use collate_core::{error::AppError, git::GIT_STRIPPED_ENV_VARS, lease::NamedFileLock};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +18,12 @@ use uuid::Uuid;
 
 pub const MAX_ZIP_ENTRIES: usize = 5000;
 pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 200 * 1024 * 1024;
+pub const MAX_SKILL_MD_BYTES: u64 = 65_536;
+pub const MAX_COPY_FILES: usize = 2_000;
+pub const MAX_COPY_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_COPY_DEPTH: usize = 32;
+const REGISTRY_LOCK_NAME: &str = "skills-registry";
+const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 const KNOWN_CLI_TOOLS: &[&str] = &[
     "python3", "python", "node", "npm", "npx", "uv", "semgrep", "gitleaks", "trivy", "rg", "jq",
@@ -93,12 +99,40 @@ pub struct Skill {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_name: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_description: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependencies: Option<SkillDependencyCheck>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitImportOptions<'a> {
+    pub git_url: &'a str,
+    pub git_ref: Option<&'a str>,
+    pub subpath: Option<&'a str>,
+    pub expected_commit_sha: Option<&'a str>,
+    pub strict_subpath: bool,
+    pub https_only_protocol: bool,
+    pub origin: Option<&'a str>,
+    pub catalog_id: Option<&'a str>,
+    pub catalog_tier: Option<&'a str>,
+    pub catalog_version: Option<&'a str>,
+    pub fallback_name: Option<&'a str>,
+    pub fallback_description: Option<&'a str>,
+    pub dedup_by_catalog: bool,
+    pub git_bin: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -740,6 +774,93 @@ fn canonicalize_soft(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+pub fn is_full_commit_sha(raw: &str) -> bool {
+    raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 词法校验相对子路径：禁止空字节、反斜杠、绝对路径、Windows 盘符前缀以及 `.` / `..`。
+pub fn validate_subpath_lexical(subpath: &str) -> Result<Vec<String>, AppError> {
+    let raw = subpath.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_win_drive =
+        raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':';
+    if raw.contains('\0') || raw.contains('\\') || Path::new(raw).is_absolute() || has_win_drive {
+        return Err(collate_error(
+            "INVALID_ARGUMENT",
+            "skills.invalidSubpath",
+            &[],
+        ));
+    }
+    let segments: Vec<String> = raw
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if segments.iter().any(|p| p == ".." || p == ".") {
+        return Err(collate_error(
+            "INVALID_ARGUMENT",
+            "skills.relativeSubpath",
+            &[],
+        ));
+    }
+    Ok(segments)
+}
+
+fn normalize_subpath_segments(subpath: Option<&str>) -> Option<String> {
+    let joined = subpath?
+        .trim()
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+/// 将 HTTPS Git 仓库地址与子目录归一化为稳定身份键，与前端 `shared/marketplace.ts` 保持同构。
+pub fn normalize_git_identity(
+    git_url: &str,
+    subpath: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let trimmed = git_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = match parsed.port() {
+        None | Some(443) => String::new(),
+        Some(p) => format!(":{p}"),
+    };
+    let mut clean_path = parsed.path().trim_end_matches('/').to_string();
+    if clean_path.len() >= 4 && clean_path[clean_path.len() - 4..].eq_ignore_ascii_case(".git") {
+        clean_path.truncate(clean_path.len() - 4);
+        clean_path = clean_path.trim_end_matches('/').to_string();
+    }
+    if clean_path.is_empty() || clean_path == "/" {
+        return None;
+    }
+    let normalized_url = format!("https://{host}{port}{clean_path}");
+    let normalized_subpath = normalize_subpath_segments(subpath);
+    Some((normalized_url, normalized_subpath))
+}
+
 /// 校验子路径严格落在仓库根目录内，阻止 `..`、绝对路径、反斜杠或符号链接逃逸。
 pub fn resolve_skill_subpath(root: &Path, subpath: Option<&str>) -> Result<PathBuf, AppError> {
     let real_root = fs::canonicalize(root)
@@ -747,20 +868,9 @@ pub fn resolve_skill_subpath(root: &Path, subpath: Option<&str>) -> Result<PathB
     let Some(raw) = subpath.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(real_root);
     };
-    if raw.contains('\0') || raw.contains('\\') || Path::new(raw).is_absolute() {
-        return Err(collate_error(
-            "INVALID_ARGUMENT",
-            "skills.invalidSubpath",
-            &[],
-        ));
-    }
-    let segments: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.iter().any(|p| *p == ".." || *p == ".") {
-        return Err(collate_error(
-            "INVALID_ARGUMENT",
-            "skills.relativeSubpath",
-            &[],
-        ));
+    let segments = validate_subpath_lexical(raw)?;
+    if segments.is_empty() {
+        return Ok(real_root);
     }
     let mut candidate = real_root.clone();
     for seg in &segments {
@@ -785,21 +895,84 @@ pub fn resolve_skill_subpath(root: &Path, subpath: Option<&str>) -> Result<PathB
     Ok(real_candidate)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
+fn read_skill_md_safe(skill_md: &Path, missing_key: &'static str) -> Result<String, AppError> {
+    let meta = fs::symlink_metadata(skill_md)
+        .map_err(|_| collate_error("INVALID_ARGUMENT", missing_key, &[]))?;
+    if !meta.is_file() {
+        return Err(collate_error("INVALID_ARGUMENT", missing_key, &[]));
+    }
+    if meta.len() > MAX_SKILL_MD_BYTES {
+        return Err(collate_error(
+            "CONTENT_LIMIT",
+            "skills.skillMdTooLarge",
+            &[],
+        ));
+    }
+    let md = fs::read_to_string(skill_md)
+        .map_err(|e| AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string()))?;
+    if md.len() as u64 > MAX_SKILL_MD_BYTES {
+        return Err(collate_error(
+            "CONTENT_LIMIT",
+            "skills.skillMdTooLarge",
+            &[],
+        ));
+    }
+    Ok(md)
+}
+
+#[derive(Default)]
+struct CopyBudget {
+    files: usize,
+    bytes: u64,
+}
+
+fn copy_dir_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> Result<(), AppError> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(collate_error("CONTENT_LIMIT", "skills.dirCopyTooDeep", &[]));
+    }
+    fs::create_dir_all(dst).map_err(storage_error)?;
+    for entry in fs::read_dir(src).map_err(storage_error)? {
+        let entry = entry.map_err(storage_error)?;
         let name = entry.file_name();
         if name == ".git" {
             continue;
         }
-        let ft = entry.file_type()?;
+        let ft = entry.file_type().map_err(storage_error)?;
         let from = entry.path();
         let to = dst.join(name);
         if ft.is_dir() {
-            copy_dir_recursive(&from, &to)?;
+            copy_dir_recursive_inner(&from, &to, depth + 1, budget)?;
         } else if ft.is_file() {
-            fs::copy(&from, &to)?;
+            budget.files += 1;
+            if budget.files > MAX_COPY_FILES {
+                return Err(collate_error(
+                    "CONTENT_LIMIT",
+                    "skills.dirCopyTooManyFiles",
+                    &[],
+                ));
+            }
+            let declared_len = fs::symlink_metadata(&from).map_err(storage_error)?.len();
+            if budget.bytes.saturating_add(declared_len) > MAX_COPY_BYTES {
+                return Err(collate_error(
+                    "CONTENT_LIMIT",
+                    "skills.dirCopyTooLarge",
+                    &[],
+                ));
+            }
+            let copied = fs::copy(&from, &to).map_err(storage_error)?;
+            budget.bytes = budget.bytes.saturating_add(copied);
+            if budget.bytes > MAX_COPY_BYTES {
+                return Err(collate_error(
+                    "CONTENT_LIMIT",
+                    "skills.dirCopyTooLarge",
+                    &[],
+                ));
+            }
             // 技能目录仅承载只读提示与参考文本，复制到应用数据目录后统一去除可执行位。
             #[cfg(unix)]
             {
@@ -812,6 +985,63 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn copy_dir_recursive_limited(src: &Path, dst: &Path) -> Result<(), AppError> {
+    let mut budget = CopyBudget::default();
+    copy_dir_recursive_inner(src, dst, 0, &mut budget)
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn create_dir_all_async(path: PathBuf) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || fs::create_dir_all(&path))
+        .await
+        .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+        .map_err(|e| AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string()))
+}
+
+async fn remove_dir_all_async(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = fs::remove_dir_all(&path);
+    })
+    .await;
+}
+
+/// 异步路径专用的暂存目录守卫：正常/错误返回前通过 `cleanup().await` 在阻塞线程池中确定性删除；
+/// 若任务中途被取消或 panic，则由 `Drop` 将清理卸载到 Tokio 阻塞线程池兜底，不阻塞 worker 线程。
+struct AsyncTempDirGuard(Option<PathBuf>);
+
+impl AsyncTempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(path) = self.0.take() {
+            remove_dir_all_async(path).await;
+        }
+    }
+}
+
+impl Drop for AsyncTempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = fs::remove_dir_all(&path);
+                });
+            } else {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
 }
 
 /// 与目标目录同级的临时名，保证 rename 不跨卷。
@@ -1001,51 +1231,45 @@ fn apply_hardened_git_env(cmd: &mut Command) {
         .env("LC_ALL", "C");
 }
 
-async fn git_clone(
-    git_bin: Option<&Path>,
-    url: &str,
-    target: &Path,
-    git_ref: Option<&str>,
-) -> Result<(), AppError> {
-    validate_git_clone_url(url)?;
-    if let Some(r) = git_ref
-        && (r.starts_with('-') || r.chars().any(char::is_whitespace))
-    {
-        return Err(collate_error(
-            "INVALID_ARGUMENT",
-            "skills.gitCloneInvalidRef",
-            &[],
-        ));
-    }
+#[derive(Debug, Clone, Copy, Default)]
+struct GitClonePolicy {
+    https_only_protocol: bool,
+    #[cfg(test)]
+    allow_local_url: bool,
+}
+
+fn new_git_command(git_bin: Option<&Path>) -> Command {
     let mut cmd = match git_bin {
         Some(bin) => Command::new(bin),
         None => Command::new("git"),
     };
     apply_hardened_git_env(&mut cmd);
-    // 禁用 fsmonitor 与 symlinks：防止不可信远端技能仓库通过钩子 RCE 或符号链接逃逸读取宿主文件。
-    cmd.args([
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.symlinks=false",
-        "clone",
-        "--depth",
-        "1",
-    ]);
-    if let Some(r) = git_ref {
-        cmd.args(["--branch", r]);
-    }
-    cmd.arg("--").arg(url).arg(target);
-    cmd.stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(0x08000000);
     }
+    cmd
+}
+
+async fn run_git_step_with_deadline(
+    cmd: &mut Command,
+    deadline: tokio::time::Instant,
+) -> Result<(), AppError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(collate_error(
+            "NETWORK_ERROR",
+            "skills.gitCloneTimeout",
+            &[],
+        ));
+    }
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     let mut child = cmd
         .spawn()
         .map_err(|_| collate_error("INTERNAL_ERROR", "skills.gitCloneSpawnFailed", &[]))?;
-    match tokio::time::timeout(Duration::from_secs(120), child.wait()).await {
+    match tokio::time::timeout(remaining, child.wait()).await {
         Ok(Ok(status)) if status.success() => Ok(()),
         Ok(Ok(status)) => {
             let code_s = status.code().unwrap_or(-1).to_string();
@@ -1062,6 +1286,7 @@ async fn git_clone(
         )),
         Err(_) => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             Err(collate_error(
                 "NETWORK_ERROR",
                 "skills.gitCloneTimeout",
@@ -1071,26 +1296,197 @@ async fn git_clone(
     }
 }
 
+async fn git_clone_with_policy(
+    git_bin: Option<&Path>,
+    url: &str,
+    target: &Path,
+    git_ref: Option<&str>,
+    policy: GitClonePolicy,
+) -> Result<(), AppError> {
+    #[cfg(test)]
+    let skip_url_validation = policy.allow_local_url;
+    #[cfg(not(test))]
+    let skip_url_validation = false;
+
+    if !skip_url_validation {
+        validate_git_clone_url(url)?;
+        if policy.https_only_protocol && !url.starts_with("https://") {
+            return Err(collate_error(
+                "INVALID_ARGUMENT",
+                "skills.gitCloneProtocol",
+                &[],
+            ));
+        }
+    }
+    if let Some(r) = git_ref
+        && (r.is_empty()
+            || r.starts_with('-')
+            || r.contains("..")
+            || r.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err(collate_error(
+            "INVALID_ARGUMENT",
+            "skills.gitCloneInvalidRef",
+            &[],
+        ));
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    if let Some(sha) = git_ref.filter(|r| is_full_commit_sha(r)) {
+        // 40 位完整 commit SHA 路径：init → shallow fetch → detached checkout，共享 120s 总预算。
+        let mut init_cmd = new_git_command(git_bin);
+        init_cmd
+            .args([
+                "-c",
+                "init.templateDir=",
+                "-c",
+                "core.fsmonitor=false",
+                "init",
+                "--quiet",
+            ])
+            .arg(target);
+        run_git_step_with_deadline(&mut init_cmd, deadline).await?;
+
+        let mut fetch_cmd = new_git_command(git_bin);
+        fetch_cmd.arg("-C").arg(target).args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.symlinks=false",
+        ]);
+        if policy.https_only_protocol {
+            fetch_cmd.args([
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.https.allow=always",
+            ]);
+        }
+        fetch_cmd
+            .args(["fetch", "--depth", "1", "--no-tags", "--"])
+            .arg(url)
+            .arg(sha);
+        run_git_step_with_deadline(&mut fetch_cmd, deadline).await?;
+
+        let mut checkout_cmd = new_git_command(git_bin);
+        checkout_cmd.arg("-C").arg(target).args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.symlinks=false",
+            "checkout",
+            "--quiet",
+            "--detach",
+            "FETCH_HEAD",
+        ]);
+        run_git_step_with_deadline(&mut checkout_cmd, deadline).await
+    } else {
+        let mut cmd = new_git_command(git_bin);
+        // 禁用模板目录、fsmonitor、symlinks 与子模块递归；市场安装额外限制仅允许 https 协议。
+        cmd.args([
+            "-c",
+            "init.templateDir=",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.symlinks=false",
+        ]);
+        if policy.https_only_protocol {
+            cmd.args([
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.https.allow=always",
+            ]);
+        }
+        cmd.args(["clone", "--depth", "1", "--no-recurse-submodules"]);
+        if let Some(r) = git_ref {
+            cmd.args(["--branch", r]);
+        }
+        cmd.arg("--").arg(url).arg(target);
+        run_git_step_with_deadline(&mut cmd, deadline).await
+    }
+}
+
+async fn git_head_full(git_bin: Option<&Path>, repo_dir: &Path) -> Option<String> {
+    let mut cmd = new_git_command(git_bin);
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "HEAD"]);
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    is_full_commit_sha(&text).then_some(text)
+}
+
 async fn git_head_short(git_bin: Option<&Path>, repo_dir: &Path) -> Option<String> {
-    let mut cmd = match git_bin {
-        Some(bin) => Command::new(bin),
-        None => Command::new("git"),
-    };
-    apply_hardened_git_env(&mut cmd);
+    let mut cmd = new_git_command(git_bin);
     cmd.args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(repo_dir)
         .args(["rev-parse", "--short", "HEAD"]);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().await.ok()?;
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!text.is_empty()).then_some(text)
+}
+
+fn verify_expected_commit_sha(
+    actual_full: Option<&str>,
+    expected: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(expected_raw) = expected else {
+        return Ok(());
+    };
+    let expected_lower = expected_raw.trim().to_ascii_lowercase();
+    if !is_full_commit_sha(&expected_lower) {
+        return Err(collate_error(
+            "INVALID_ARGUMENT",
+            "skills.marketplaceCommitMismatch",
+            &[],
+        ));
+    }
+    match actual_full {
+        Some(actual) if actual.eq_ignore_ascii_case(&expected_lower) => Ok(()),
+        _ => Err(collate_error(
+            "INVALID_ARGUMENT",
+            "skills.marketplaceCommitMismatch",
+            &[],
+        )),
+    }
+}
+
+fn matches_existing_catalog_or_git(
+    existing: &Skill,
+    catalog_id: Option<&str>,
+    target_identity: Option<&(String, Option<String>)>,
+) -> bool {
+    if let Some(cid) = catalog_id
+        && existing.catalog_id.as_deref() == Some(cid)
+    {
+        return true;
+    }
+    if let Some(target_id) = target_identity
+        && let Some(existing_url) = existing.git_url.as_deref()
+        && let Some(existing_id) = normalize_git_identity(existing_url, existing.subpath.as_deref())
+        && &existing_id == target_id
+    {
+        return true;
+    }
+    false
 }
 
 fn build_native_skill_markdown(name: &str, description: &str, body: &str) -> String {
@@ -1115,8 +1511,6 @@ pub struct SkillStore {
     skills_root: PathBuf,
     registry_file: PathBuf,
     registry_lock: Arc<Mutex<()>>,
-    /// 上次读取时无法反序列化的原始记录；写回时原样保留，避免静默丢失。
-    invalid_records: Arc<Mutex<Vec<Value>>>,
 }
 
 impl SkillStore {
@@ -1128,14 +1522,21 @@ impl SkillStore {
             skills_root,
             registry_file,
             registry_lock: Arc::new(Mutex::new(())),
-            invalid_records: Arc::new(Mutex::new(Vec::new())),
         };
         store.recover_temp_dirs();
         store
     }
 
     /// 清理上次替换中断留下的暂存目录；若原目录缺失则先恢复备份。
+    /// 通过非阻塞跨进程文件锁避免在另一进程（桌面端 / CLI）正处于原子替换临界区时误删暂存目录。
     fn recover_temp_dirs(&self) {
+        if !self.skills_root.exists() {
+            return;
+        }
+        let Ok(Some(_file_lock)) = NamedFileLock::try_lock(&self.data_root, REGISTRY_LOCK_NAME)
+        else {
+            return;
+        };
         let Ok(entries) = fs::read_dir(&self.skills_root) else {
             return;
         };
@@ -1161,6 +1562,32 @@ impl SkillStore {
         }
     }
 
+    fn with_registry_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let _mem_guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_guard = NamedFileLock::lock_with_timeout_i18n(
+            &self.data_root,
+            REGISTRY_LOCK_NAME,
+            REGISTRY_LOCK_TIMEOUT,
+            "skills.registryLockBusy",
+            error_t("skills.registryLockBusy", &[]),
+        )?;
+        f()
+    }
+
+    async fn with_registry_lock_async<T, F>(&self, f: F) -> Result<T, AppError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&SkillStore) -> Result<T, AppError> + Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.with_registry_lock(|| f(&store)))
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+    }
+
     /// 注册表里的目录必须严格位于 skills_root 内：拒绝 `..`、符号链接逃逸与根目录本身，防止被篡改的注册表读写/删除任意路径。
     fn validated_dir(&self, rec: &SkillRecord) -> Result<PathBuf, AppError> {
         let dir = PathBuf::from(&rec.dir);
@@ -1180,14 +1607,13 @@ impl SkillStore {
         Ok(resolved_dir)
     }
 
-    fn read_registry(&self) -> Result<Vec<SkillRecord>, AppError> {
-        *self
-            .invalid_records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Vec::new();
+    fn read_registry_inner(
+        &self,
+        persist_invalid_dump: bool,
+    ) -> Result<(Vec<SkillRecord>, Vec<Value>), AppError> {
         let raw = match fs::read_to_string(&self.registry_file) {
             Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
             Err(_) => {
                 return Err(collate_error(
                     "STORAGE_ERROR",
@@ -1206,16 +1632,12 @@ impl SkillStore {
                 Err(_) => invalid.push(value),
             }
         }
-        if !invalid.is_empty() {
+        if persist_invalid_dump && !invalid.is_empty() {
             // 便于排查的副本；原始记录仍会在下次写回时保留在 skills.json 中。
             if let Ok(text) = serde_json::to_string_pretty(&invalid) {
                 let _ = fs::write(self.data_root.join("skills.invalid.json"), text);
             }
         }
-        *self
-            .invalid_records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = invalid;
         for rec in &mut recs {
             rec.skill.engine = "native".to_string();
             let mut seen = HashSet::new();
@@ -1227,10 +1649,28 @@ impl SkillStore {
                 .filter(|c| seen.insert(c.clone()))
                 .collect();
         }
-        Ok(recs)
+        Ok((recs, invalid))
     }
 
-    fn write_registry(&self, recs: &[SkillRecord]) -> Result<(), AppError> {
+    fn read_registry(&self) -> Result<(Vec<SkillRecord>, Vec<Value>), AppError> {
+        self.read_registry_inner(true)
+    }
+
+    /// 只读路径读取注册表快照：
+    /// 写路径通过临时文件 + `fs::rename` 原子替换 `skills.json`，因此优先非阻塞 `try_lock` 对齐跨进程写边界；
+    /// 若锁正被他进程占用，立即降级无锁读取最新已提交的原子文件（且不产生 `skills.invalid.json` 写副作用），
+    /// 避免只读接口与评审启动因跨进程排他锁超时而失败或阻塞。
+    fn read_registry_snapshot(&self) -> Result<Vec<SkillRecord>, AppError> {
+        if !self.registry_file.exists() {
+            return Ok(Vec::new());
+        }
+        let file_guard = NamedFileLock::try_lock(&self.data_root, REGISTRY_LOCK_NAME)
+            .ok()
+            .flatten();
+        Ok(self.read_registry_inner(file_guard.is_some())?.0)
+    }
+
+    fn write_registry(&self, recs: &[SkillRecord], invalid: &[Value]) -> Result<(), AppError> {
         fs::create_dir_all(&self.data_root).map_err(|e| {
             AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
         })?;
@@ -1239,17 +1679,11 @@ impl SkillStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&self.data_root, fs::Permissions::from_mode(0o700));
         }
-        let mut values = Vec::with_capacity(recs.len());
+        let mut values = Vec::with_capacity(recs.len() + invalid.len());
         for rec in recs {
             values.push(serde_json::to_value(rec)?);
         }
-        values.extend(
-            self.invalid_records
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .cloned(),
-        );
+        values.extend(invalid.iter().cloned());
         let text = serde_json::to_string_pretty(&values).map_err(|e| {
             AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
         })?;
@@ -1289,16 +1723,35 @@ impl SkillStore {
     }
 
     pub fn list(&self) -> Result<Vec<Skill>, AppError> {
-        let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(self.read_registry()?.into_iter().map(|r| r.skill).collect())
+        Ok(self
+            .read_registry_snapshot()?
+            .into_iter()
+            .map(|r| r.skill)
+            .collect())
     }
 
-    #[allow(dead_code)]
-    pub fn get_native_prompt(&self, id: &str) -> Result<Option<(String, String)>, AppError> {
-        let found = {
-            let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.read_registry()?.into_iter().find(|r| r.skill.id == id)
-        };
+    pub async fn list_async(&self) -> Result<Vec<Skill>, AppError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.list())
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+    }
+
+    /// 按规范 `id` 优先、其次按稳定 `catalog_id`（如 `official/security-audit`）解析已启用的技能正文，
+    /// 返回 `(canonical_id, skill_name, prompt)`，供桌面端与无头 CLI / MCP / Hooks 统一复用。
+    pub fn resolve_native_prompt(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<(String, String, String)>, AppError> {
+        let recs = self.read_registry_snapshot()?;
+        let found = recs
+            .iter()
+            .find(|r| r.skill.id == identifier)
+            .or_else(|| {
+                recs.iter()
+                    .find(|r| r.skill.catalog_id.as_deref() == Some(identifier))
+            })
+            .cloned();
         let Some(rec) = found else {
             return Ok(None);
         };
@@ -1310,20 +1763,44 @@ impl SkillStore {
         })?;
         let body = strip_frontmatter(&md);
         let prompt = if body.is_empty() { md } else { body };
-        Ok(Some((rec.skill.name, prompt)))
+        Ok(Some((rec.skill.id, rec.skill.name, prompt)))
+    }
+
+    pub async fn resolve_native_prompt_async(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<(String, String, String)>, AppError> {
+        let store = self.clone();
+        let identifier = identifier.to_string();
+        tokio::task::spawn_blocking(move || store.resolve_native_prompt(&identifier))
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+    }
+
+    #[allow(dead_code)]
+    pub fn get_native_prompt(&self, id: &str) -> Result<Option<(String, String)>, AppError> {
+        Ok(self
+            .resolve_native_prompt(id)?
+            .map(|(_, name, prompt)| (name, prompt)))
     }
 
     pub fn read(&self, id: &str) -> Result<Value, AppError> {
-        let rec = {
-            let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.read_registry()?
-                .into_iter()
-                .find(|r| r.skill.id == id)
-                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?
-        };
+        let rec = self
+            .read_registry_snapshot()?
+            .into_iter()
+            .find(|r| r.skill.id == id)
+            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
         let content = fs::read_to_string(self.validated_dir(&rec)?.join("SKILL.md"))
             .map_err(|_| collate_error("STORAGE_ERROR", "skills.readFailed", &[]))?;
         Ok(serde_json::json!({ "skill": rec.skill, "content": content }))
+    }
+
+    pub async fn read_async(&self, id: &str) -> Result<Value, AppError> {
+        let store = self.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.read(&id))
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
     }
 
     pub fn create(&self, name: &str, description: &str, content: &str) -> Result<Skill, AppError> {
@@ -1333,7 +1810,7 @@ impl SkillStore {
             || trimmed_name.len() > 100
             || description.len() > 500
             || trimmed_content.is_empty()
-            || trimmed_content.len() > 65_536
+            || trimmed_content.len() > MAX_SKILL_MD_BYTES as usize
         {
             return Err(collate_error(
                 "INVALID_ARGUMENT",
@@ -1374,6 +1851,11 @@ impl SkillStore {
                 git_ref: None,
                 subpath: None,
                 commit_sha: None,
+                full_commit_sha: None,
+                pinned_commit_sha: None,
+                catalog_id: None,
+                catalog_tier: None,
+                catalog_version: None,
                 custom_name: Some(true),
                 custom_description: Some(true),
                 dependencies: Some(SkillDependencyCheck::default()),
@@ -1382,17 +1864,31 @@ impl SkillStore {
             dir: dir.to_string_lossy().to_string(),
         };
         let out = rec.skill.clone();
-        let persist_res: Result<(), AppError> = (|| {
-            let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut recs = self.read_registry()?;
+        let persist_res = self.with_registry_lock(|| {
+            let (mut recs, invalid) = self.read_registry()?;
             recs.push(rec);
-            self.write_registry(&recs)
-        })();
+            self.write_registry(&recs, &invalid)
+        });
         if let Err(err) = persist_res {
             let _ = fs::remove_dir_all(&dir);
             return Err(err);
         }
         Ok(out)
+    }
+
+    pub async fn create_async(
+        &self,
+        name: &str,
+        description: &str,
+        content: &str,
+    ) -> Result<Skill, AppError> {
+        let store = self.clone();
+        let name = name.to_string();
+        let description = description.to_string();
+        let content = content.to_string();
+        tokio::task::spawn_blocking(move || store.create(&name, &description, &content))
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
     }
 
     #[allow(dead_code)]
@@ -1421,161 +1917,377 @@ impl SkillStore {
                 &[],
             ));
         }
+        if source == "git" {
+            let raw_url = url
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.missingGitUrl", &[]))?;
+            let parsed = parse_git_skill_url(raw_url, subpath)?;
+            return self
+                .import_git_with_options(GitImportOptions {
+                    git_url: &parsed.git_url,
+                    git_ref: parsed.git_ref.as_deref(),
+                    subpath: parsed.subpath.as_deref(),
+                    expected_commit_sha: None,
+                    strict_subpath: false,
+                    https_only_protocol: false,
+                    origin: Some(&parsed.display_url),
+                    catalog_id: None,
+                    catalog_tier: None,
+                    catalog_version: None,
+                    fallback_name: None,
+                    fallback_description: None,
+                    dedup_by_catalog: false,
+                    git_bin,
+                })
+                .await;
+        }
+        let source_owned = source.to_string();
+        let path_owned = path.map(String::from);
+        let skills_root = self.skills_root.clone();
+        let (rec, dir) =
+            tokio::task::spawn_blocking(move || -> Result<(SkillRecord, PathBuf), AppError> {
+                let staging = skills_root.join(format!(".staging-{}", Uuid::new_v4()));
+                fs::create_dir_all(&staging).map_err(|e| {
+                    AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+                })?;
+                let _staging_guard = TempDirGuard(staging.clone());
+
+                let mut located: Option<PathBuf> = None;
+                let origin: Option<String>;
+
+                if source_owned == "folder" {
+                    let folder =
+                        path_owned
+                            .as_deref()
+                            .filter(|p| !p.is_empty())
+                            .ok_or_else(|| {
+                                collate_error("INVALID_ARGUMENT", "skills.missingFolderPath", &[])
+                            })?;
+                    origin = Some(folder.to_string());
+                    if let Some(found) = find_skill_dir(Path::new(folder)) {
+                        copy_dir_recursive_limited(&found, &staging)?;
+                        located = Some(staging.clone());
+                    }
+                } else if source_owned == "zip" {
+                    let zip_file =
+                        path_owned
+                            .as_deref()
+                            .filter(|p| !p.is_empty())
+                            .ok_or_else(|| {
+                                collate_error("INVALID_ARGUMENT", "skills.missingZipPath", &[])
+                            })?;
+                    origin = Some(zip_file.to_string());
+                    extract_zip_safe(
+                        Path::new(zip_file),
+                        &staging,
+                        MAX_ZIP_ENTRIES,
+                        MAX_ZIP_UNCOMPRESSED_BYTES,
+                    )?;
+                    located = find_skill_dir(&staging);
+                } else {
+                    return Err(collate_error(
+                        "INVALID_ARGUMENT",
+                        "generic.invalidArgument",
+                        &[],
+                    ));
+                }
+
+                let skill_src = located.ok_or_else(|| {
+                    collate_error("INVALID_ARGUMENT", "skills.skillMdNotFound", &[])
+                })?;
+                let md = read_skill_md_safe(&skill_src.join("SKILL.md"), "skills.skillMdNotFound")?;
+                let fm = parse_frontmatter(&md);
+                let fallback_path = if skill_src == staging {
+                    path_owned
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("skill"))
+                } else {
+                    skill_src.clone()
+                };
+                let fallback_name = fallback_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "skill".to_string());
+                let cleaned_fallback = fallback_name
+                    .strip_suffix(".zip")
+                    .or_else(|| fallback_name.strip_suffix(".tar"))
+                    .or_else(|| fallback_name.strip_suffix(".tgz"))
+                    .unwrap_or(&fallback_name);
+                let name = fm.name.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    if cleaned_fallback.is_empty() {
+                        "skill".to_string()
+                    } else {
+                        cleaned_fallback.to_string()
+                    }
+                });
+
+                let id = Uuid::new_v4().to_string();
+                let dir = skills_root.join(&id);
+                let _ = fs::remove_dir_all(&dir);
+                if let Err(err) = copy_dir_recursive_limited(&skill_src, &dir) {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(err);
+                }
+                let dependencies = inspect_skill_dependencies(&dir, &md);
+                let rec = SkillRecord {
+                    skill: Skill {
+                        id,
+                        name: name.clone(),
+                        slug: Some(safe_name(&name)),
+                        description: fm.description.unwrap_or_default(),
+                        source: source_owned,
+                        engine: "native".to_string(),
+                        enabled: true,
+                        caps: detect_caps(&md),
+                        origin,
+                        git_url: None,
+                        git_ref: None,
+                        subpath: None,
+                        commit_sha: None,
+                        full_commit_sha: None,
+                        pinned_commit_sha: None,
+                        catalog_id: None,
+                        catalog_tier: None,
+                        catalog_version: None,
+                        custom_name: None,
+                        custom_description: None,
+                        dependencies: Some(dependencies),
+                        updated_at: Utc::now().to_rfc3339(),
+                    },
+                    dir: dir.to_string_lossy().to_string(),
+                };
+                Ok((rec, dir))
+            })
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))??;
+
+        let out = rec.skill.clone();
+        let persist_res = self
+            .with_registry_lock_async(move |store| {
+                let (mut recs, invalid) = store.read_registry()?;
+                recs.push(rec);
+                store.write_registry(&recs, &invalid)
+            })
+            .await;
+        if let Err(err) = persist_res {
+            remove_dir_all_async(dir).await;
+            return Err(err);
+        }
+        Ok(out)
+    }
+
+    pub async fn import_git_with_options(
+        &self,
+        opts: GitImportOptions<'_>,
+    ) -> Result<Skill, AppError> {
+        let policy = GitClonePolicy {
+            https_only_protocol: opts.https_only_protocol,
+            #[cfg(test)]
+            allow_local_url: false,
+        };
+        self.import_git_with_options_and_policy(opts, policy).await
+    }
+
+    async fn import_git_with_options_and_policy(
+        &self,
+        opts: GitImportOptions<'_>,
+        policy: GitClonePolicy,
+    ) -> Result<Skill, AppError> {
+        if let Some(sub) = opts.subpath {
+            validate_subpath_lexical(sub)?;
+        }
+        let expected_sha = opts
+            .expected_commit_sha
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                opts.git_ref
+                    .filter(|r| is_full_commit_sha(r))
+                    .map(|r| r.to_ascii_lowercase())
+            });
+        if let Some(exp) = expected_sha.as_deref()
+            && !is_full_commit_sha(exp)
+        {
+            return Err(collate_error(
+                "INVALID_ARGUMENT",
+                "skills.marketplaceCommitMismatch",
+                &[],
+            ));
+        }
+
         let staging = self
             .skills_root
             .join(format!(".staging-{}", Uuid::new_v4()));
-        fs::create_dir_all(&staging).map_err(|e| {
-            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-        })?;
+        create_dir_all_async(staging.clone()).await?;
+        let staging_guard = AsyncTempDirGuard::new(staging.clone());
 
-        let work: Result<Skill, AppError> = async {
-            let mut located: Option<PathBuf> = None;
-            let origin: Option<String>;
-            let mut git_url = None;
-            let mut git_ref = None;
-            let mut git_subpath = None;
-            let mut commit_sha = None;
-
-            if source == "folder" {
-                let folder = path.filter(|p| !p.is_empty()).ok_or_else(|| {
-                    collate_error("INVALID_ARGUMENT", "skills.missingFolderPath", &[])
-                })?;
-                origin = Some(folder.to_string());
-                if let Some(found) = find_skill_dir(Path::new(folder)) {
-                    copy_dir_recursive(&found, &staging).map_err(|e| {
-                        AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-                    })?;
-                    located = Some(staging.clone());
-                }
-            } else if source == "zip" {
-                let zip_file = path.filter(|p| !p.is_empty()).ok_or_else(|| {
-                    collate_error("INVALID_ARGUMENT", "skills.missingZipPath", &[])
-                })?;
-                origin = Some(zip_file.to_string());
-                extract_zip_safe(
-                    Path::new(zip_file),
-                    &staging,
-                    MAX_ZIP_ENTRIES,
-                    MAX_ZIP_UNCOMPRESSED_BYTES,
-                )?;
-                located = find_skill_dir(&staging);
-            } else if source == "git" {
-                let raw_url = url.filter(|u| !u.trim().is_empty()).ok_or_else(|| {
-                    collate_error("INVALID_ARGUMENT", "skills.missingGitUrl", &[])
-                })?;
-                let parsed = parse_git_skill_url(raw_url, subpath)?;
-                origin = Some(parsed.display_url.clone());
-                let clone_dir = staging.join("repo");
-                git_clone(
-                    git_bin,
-                    &parsed.git_url,
-                    &clone_dir,
-                    parsed.git_ref.as_deref(),
-                )
+        let result: Result<Skill, AppError> = async {
+            let clone_dir = staging.join("repo");
+            git_clone_with_policy(opts.git_bin, opts.git_url, &clone_dir, opts.git_ref, policy)
                 .await?;
-                commit_sha = git_head_short(git_bin, &clone_dir).await;
-                let base = resolve_skill_subpath(&clone_dir, parsed.subpath.as_deref())?;
-                if let Some(found) = find_skill_dir(&base) {
-                    let dest = staging.join("skill");
-                    copy_dir_recursive(&found, &dest).map_err(|e| {
-                        AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-                    })?;
-                    located = Some(dest);
-                }
-                git_url = Some(parsed.git_url);
-                git_ref = parsed.git_ref;
-                git_subpath = parsed.subpath;
-            } else {
-                return Err(collate_error(
-                    "INVALID_ARGUMENT",
-                    "generic.invalidArgument",
-                    &[],
-                ));
-            }
+            let full_commit_sha = git_head_full(opts.git_bin, &clone_dir).await;
+            verify_expected_commit_sha(full_commit_sha.as_deref(), expected_sha.as_deref())?;
+            let short_commit_sha = git_head_short(opts.git_bin, &clone_dir)
+                .await
+                .or_else(|| full_commit_sha.as_deref().map(|s| s[..7].to_string()));
 
-            let skill_src = located
-                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.skillMdNotFound", &[]))?;
-            let skill_md = skill_src.join("SKILL.md");
-            if !is_regular_file_no_symlink(&skill_md) {
-                return Err(collate_error(
-                    "INVALID_ARGUMENT",
-                    "skills.skillMdNotFound",
-                    &[],
-                ));
-            }
-            let md = fs::read_to_string(&skill_md).map_err(|e| {
-                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-            })?;
-            let fm = parse_frontmatter(&md);
-            let fallback_path = if skill_src == staging {
-                path.map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("skill"))
-            } else {
-                skill_src.clone()
+            let normalized_subpath = normalize_subpath_segments(opts.subpath);
+            let default_display_url = match (opts.git_ref, normalized_subpath.as_deref()) {
+                (Some(r), Some(sub)) => format!("{}/tree/{r}/{sub}", opts.git_url),
+                (Some(r), None) => format!("{}/tree/{r}", opts.git_url),
+                (None, Some(sub)) => format!("{}/tree/HEAD/{sub}", opts.git_url),
+                (None, None) => opts.git_url.to_string(),
             };
-            let fallback_name = fallback_path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "skill".to_string());
-            let cleaned_fallback = fallback_name
-                .strip_suffix(".zip")
-                .or_else(|| fallback_name.strip_suffix(".tar"))
-                .or_else(|| fallback_name.strip_suffix(".tgz"))
-                .unwrap_or(&fallback_name);
-            let name = fm.name.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                if cleaned_fallback.is_empty() {
-                    "skill".to_string()
-                } else {
-                    cleaned_fallback.to_string()
-                }
-            });
+            let origin = opts
+                .origin
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or(default_display_url);
 
-            let id = Uuid::new_v4().to_string();
-            let dir = self.skills_root.join(&id);
-            let _ = fs::remove_dir_all(&dir);
-            copy_dir_recursive(&skill_src, &dir).map_err(|e| {
-                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-            })?;
-            let dependencies = inspect_skill_dependencies(&dir, &md);
-            let rec = SkillRecord {
-                skill: Skill {
-                    id,
-                    name: name.clone(),
-                    slug: Some(safe_name(&name)),
-                    description: fm.description.unwrap_or_default(),
-                    source: source.to_string(),
-                    engine: "native".to_string(),
-                    enabled: true,
-                    caps: detect_caps(&md),
-                    origin,
-                    git_url,
-                    git_ref,
-                    subpath: git_subpath,
-                    commit_sha,
-                    custom_name: None,
-                    custom_description: None,
-                    dependencies: Some(dependencies),
-                    updated_at: Utc::now().to_rfc3339(),
-                },
-                dir: dir.to_string_lossy().to_string(),
-            };
+            let skills_root = self.skills_root.clone();
+            let clone_dir_for_copy = clone_dir.clone();
+            let subpath_for_copy = opts.subpath.map(String::from);
+            let strict_subpath = opts.strict_subpath;
+            let fallback_name_opt = opts.fallback_name.map(String::from);
+            let fallback_desc_opt = opts.fallback_description.map(String::from);
+            let git_url_owned = opts.git_url.to_string();
+            let git_ref_owned = opts.git_ref.map(String::from);
+            let normalized_subpath_for_rec = normalized_subpath.clone();
+            let catalog_id_for_rec = opts.catalog_id.map(String::from);
+            let catalog_tier_for_rec = opts.catalog_tier.map(String::from);
+            let catalog_version_for_rec = opts.catalog_version.map(String::from);
+
+            let (rec, dir) =
+                tokio::task::spawn_blocking(move || -> Result<(SkillRecord, PathBuf), AppError> {
+                    let base =
+                        resolve_skill_subpath(&clone_dir_for_copy, subpath_for_copy.as_deref())?;
+                    let located = if strict_subpath {
+                        if is_regular_file_no_symlink(&base.join("SKILL.md")) {
+                            base
+                        } else {
+                            return Err(collate_error(
+                                "INVALID_ARGUMENT",
+                                "skills.skillMdNotFound",
+                                &[],
+                            ));
+                        }
+                    } else {
+                        find_skill_dir(&base).ok_or_else(|| {
+                            collate_error("INVALID_ARGUMENT", "skills.skillMdNotFound", &[])
+                        })?
+                    };
+                    let md =
+                        read_skill_md_safe(&located.join("SKILL.md"), "skills.skillMdNotFound")?;
+                    let fm = parse_frontmatter(&md);
+
+                    let fallback_dir_name = located
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "skill".to_string());
+                    let name = fm
+                        .name
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            fallback_name_opt
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        })
+                        .unwrap_or(fallback_dir_name);
+                    let description = fm
+                        .description
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            fallback_desc_opt
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        })
+                        .unwrap_or_default();
+
+                    let id = Uuid::new_v4().to_string();
+                    let dir = skills_root.join(&id);
+                    let _ = fs::remove_dir_all(&dir);
+                    if let Err(err) = copy_dir_recursive_limited(&located, &dir) {
+                        let _ = fs::remove_dir_all(&dir);
+                        return Err(err);
+                    }
+                    let dependencies = inspect_skill_dependencies(&dir, &md);
+
+                    let rec = SkillRecord {
+                        skill: Skill {
+                            id,
+                            name: name.clone(),
+                            slug: Some(safe_name(&name)),
+                            description,
+                            source: "git".to_string(),
+                            engine: "native".to_string(),
+                            enabled: true,
+                            caps: detect_caps(&md),
+                            origin: Some(origin),
+                            git_url: Some(git_url_owned),
+                            git_ref: git_ref_owned,
+                            subpath: normalized_subpath_for_rec,
+                            commit_sha: short_commit_sha,
+                            full_commit_sha,
+                            pinned_commit_sha: expected_sha,
+                            catalog_id: catalog_id_for_rec,
+                            catalog_tier: catalog_tier_for_rec,
+                            catalog_version: catalog_version_for_rec,
+                            custom_name: None,
+                            custom_description: None,
+                            dependencies: Some(dependencies),
+                            updated_at: Utc::now().to_rfc3339(),
+                        },
+                        dir: dir.to_string_lossy().to_string(),
+                    };
+                    Ok((rec, dir))
+                })
+                .await
+                .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))??;
+
             let out = rec.skill.clone();
-            let persist_res: Result<(), AppError> = (|| {
-                let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let mut recs = self.read_registry()?;
-                recs.push(rec);
-                self.write_registry(&recs)
-            })();
+            let dedup_by_catalog = opts.dedup_by_catalog;
+            let catalog_id_owned = opts.catalog_id.map(String::from);
+            let target_identity =
+                normalize_git_identity(opts.git_url, normalized_subpath.as_deref());
+
+            let persist_res = self
+                .with_registry_lock_async(move |store| {
+                    let (mut recs, invalid) = store.read_registry()?;
+                    if dedup_by_catalog
+                        && recs.iter().any(|existing| {
+                            matches_existing_catalog_or_git(
+                                &existing.skill,
+                                catalog_id_owned.as_deref(),
+                                target_identity.as_ref(),
+                            )
+                        })
+                    {
+                        return Err(collate_error(
+                            "INVALID_ARGUMENT",
+                            "skills.marketplaceAlreadyInstalled",
+                            &[],
+                        ));
+                    }
+                    recs.push(rec);
+                    store.write_registry(&recs, &invalid)
+                })
+                .await;
             if let Err(err) = persist_res {
-                let _ = fs::remove_dir_all(&dir);
+                remove_dir_all_async(dir).await;
                 return Err(err);
             }
             Ok(out)
         }
         .await;
-
-        let _ = fs::remove_dir_all(&staging);
-        work
+        staging_guard.cleanup().await;
+        result
     }
 
     pub fn update(
@@ -1586,80 +2298,107 @@ impl SkillStore {
         content: Option<&str>,
         reset_meta: bool,
     ) -> Result<Skill, AppError> {
-        let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut recs = self.read_registry()?;
-        let rec = recs
-            .iter_mut()
-            .find(|r| r.skill.id == skill_id)
-            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
-        let dir = self.validated_dir(rec)?;
-        let mut md = fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
-        if let Some(new_content) = content {
-            if new_content.len() > 65_536 {
-                return Err(collate_error(
-                    "INVALID_ARGUMENT",
-                    "generic.invalidArgument",
-                    &[],
-                ));
+        self.with_registry_lock(|| {
+            let (mut recs, invalid) = self.read_registry()?;
+            let rec = recs
+                .iter_mut()
+                .find(|r| r.skill.id == skill_id)
+                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
+            let dir = self.validated_dir(rec)?;
+            let mut md = fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
+            if let Some(new_content) = content {
+                if new_content.len() > MAX_SKILL_MD_BYTES as usize {
+                    return Err(collate_error(
+                        "INVALID_ARGUMENT",
+                        "generic.invalidArgument",
+                        &[],
+                    ));
+                }
+                md = new_content.to_string();
+                fs::create_dir_all(&dir).map_err(|e| {
+                    AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+                })?;
+                fs::write(dir.join("SKILL.md"), &md).map_err(|e| {
+                    AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+                })?;
+                rec.skill.caps = if rec.skill.source == "custom" {
+                    vec!["readonly".to_string()]
+                } else {
+                    detect_caps(&md)
+                };
+                rec.skill.dependencies = Some(inspect_skill_dependencies(&dir, &md));
             }
-            md = new_content.to_string();
-            fs::create_dir_all(&dir).map_err(|e| {
-                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-            })?;
-            fs::write(dir.join("SKILL.md"), &md).map_err(|e| {
-                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-            })?;
-            rec.skill.caps = if rec.skill.source == "custom" {
-                vec!["readonly".to_string()]
+            if reset_meta {
+                let fm = parse_frontmatter(&md);
+                if let Some(n) = fm.name
+                    && !n.is_empty()
+                {
+                    rec.skill.name = n;
+                }
+                rec.skill.description = fm.description.unwrap_or_default();
+                rec.skill.custom_name = Some(false);
+                rec.skill.custom_description = Some(false);
             } else {
-                detect_caps(&md)
-            };
-            rec.skill.dependencies = Some(inspect_skill_dependencies(&dir, &md));
-        }
-        if reset_meta {
-            let fm = parse_frontmatter(&md);
-            if let Some(n) = fm.name
-                && !n.is_empty()
-            {
-                rec.skill.name = n;
-            }
-            rec.skill.description = fm.description.unwrap_or_default();
-            rec.skill.custom_name = Some(false);
-            rec.skill.custom_description = Some(false);
-        } else {
-            if let Some(n) = name {
-                let t = n.trim();
-                if t.is_empty() || t.len() > 100 {
-                    return Err(collate_error(
-                        "INVALID_ARGUMENT",
-                        "generic.invalidArgument",
-                        &[],
-                    ));
+                if let Some(n) = name {
+                    let t = n.trim();
+                    if t.is_empty() || t.len() > 100 {
+                        return Err(collate_error(
+                            "INVALID_ARGUMENT",
+                            "generic.invalidArgument",
+                            &[],
+                        ));
+                    }
+                    if t != rec.skill.name {
+                        rec.skill.name = t.to_string();
+                        rec.skill.custom_name = Some(true);
+                    }
                 }
-                if t != rec.skill.name {
-                    rec.skill.name = t.to_string();
-                    rec.skill.custom_name = Some(true);
-                }
-            }
-            if let Some(d) = description {
-                if d.len() > 500 {
-                    return Err(collate_error(
-                        "INVALID_ARGUMENT",
-                        "generic.invalidArgument",
-                        &[],
-                    ));
-                }
-                let t = d.trim();
-                if t != rec.skill.description {
-                    rec.skill.description = t.to_string();
-                    rec.skill.custom_description = Some(true);
+                if let Some(d) = description {
+                    if d.len() > 500 {
+                        return Err(collate_error(
+                            "INVALID_ARGUMENT",
+                            "generic.invalidArgument",
+                            &[],
+                        ));
+                    }
+                    let t = d.trim();
+                    if t != rec.skill.description {
+                        rec.skill.description = t.to_string();
+                        rec.skill.custom_description = Some(true);
+                    }
                 }
             }
-        }
-        rec.skill.updated_at = Utc::now().to_rfc3339();
-        let out = rec.skill.clone();
-        self.write_registry(&recs)?;
-        Ok(out)
+            rec.skill.updated_at = Utc::now().to_rfc3339();
+            let out = rec.skill.clone();
+            self.write_registry(&recs, &invalid)?;
+            Ok(out)
+        })
+    }
+
+    pub async fn update_async(
+        &self,
+        skill_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        content: Option<&str>,
+        reset_meta: bool,
+    ) -> Result<Skill, AppError> {
+        let store = self.clone();
+        let skill_id = skill_id.to_string();
+        let name = name.map(String::from);
+        let description = description.map(String::from);
+        let content = content.map(String::from);
+        tokio::task::spawn_blocking(move || {
+            store.update(
+                &skill_id,
+                name.as_deref(),
+                description.as_deref(),
+                content.as_deref(),
+                reset_meta,
+            )
+        })
+        .await
+        .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
     }
 
     #[allow(dead_code)]
@@ -1672,140 +2411,223 @@ impl SkillStore {
         skill_id: &str,
         git_bin: Option<&Path>,
     ) -> Result<Skill, AppError> {
-        let resolved = {
-            let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let recs = self.read_registry()?;
-            let rec = recs
-                .iter()
-                .find(|r| r.skill.id == skill_id)
-                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
-            if rec.skill.source != "git" {
-                return Err(collate_error("INVALID_ARGUMENT", "skills.pullGitOnly", &[]));
-            }
-            if let Some(git_url) = rec.skill.git_url.clone() {
-                validate_git_clone_url(&git_url)?;
-                ParsedGitSkillUrl {
-                    display_url: rec.skill.origin.clone().unwrap_or_else(|| git_url.clone()),
-                    git_url,
-                    git_ref: rec.skill.git_ref.clone(),
-                    subpath: rec.skill.subpath.clone(),
+        self.pull_with_git_and_policy(
+            skill_id,
+            git_bin,
+            #[cfg(test)]
+            false,
+        )
+        .await
+    }
+
+    async fn pull_with_git_and_policy(
+        &self,
+        skill_id: &str,
+        git_bin: Option<&Path>,
+        #[cfg(test)] allow_local_url: bool,
+    ) -> Result<Skill, AppError> {
+        let skill_id_owned = skill_id.to_string();
+        let (resolved, strict_subpath, https_only_protocol, expected_sha) = self
+            .with_registry_lock_async(move |store| {
+                let (recs, _) = store.read_registry()?;
+                let rec = recs
+                    .iter()
+                    .find(|r| r.skill.id == skill_id_owned)
+                    .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
+                if rec.skill.source != "git" {
+                    return Err(collate_error("INVALID_ARGUMENT", "skills.pullGitOnly", &[]));
                 }
-            } else {
-                parse_git_skill_url(
-                    rec.skill.origin.as_deref().unwrap_or(""),
-                    rec.skill.subpath.as_deref(),
-                )?
-            }
-        };
+                let resolved = if let Some(git_url) = rec.skill.git_url.clone() {
+                    #[cfg(test)]
+                    let skip_validate = allow_local_url;
+                    #[cfg(not(test))]
+                    let skip_validate = false;
+                    if !skip_validate {
+                        validate_git_clone_url(&git_url)?;
+                    }
+                    ParsedGitSkillUrl {
+                        display_url: rec.skill.origin.clone().unwrap_or_else(|| git_url.clone()),
+                        git_url,
+                        git_ref: rec.skill.git_ref.clone(),
+                        subpath: rec.skill.subpath.clone(),
+                    }
+                } else {
+                    parse_git_skill_url(
+                        rec.skill.origin.as_deref().unwrap_or(""),
+                        rec.skill.subpath.as_deref(),
+                    )?
+                };
+                let strict_subpath = rec.skill.catalog_id.is_some();
+                let https_only_protocol = rec.skill.catalog_id.is_some();
+                let expected_sha = rec.skill.pinned_commit_sha.clone().or_else(|| {
+                    resolved
+                        .git_ref
+                        .as_deref()
+                        .filter(|r| is_full_commit_sha(r))
+                        .map(|r| r.to_ascii_lowercase())
+                });
+                Ok((resolved, strict_subpath, https_only_protocol, expected_sha))
+            })
+            .await?;
+
         let staging = self
             .skills_root
             .join(format!(".staging-{}", Uuid::new_v4()));
-        fs::create_dir_all(&staging).map_err(|e| {
-            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-        })?;
+        create_dir_all_async(staging.clone()).await?;
+        let staging_guard = AsyncTempDirGuard::new(staging.clone());
 
-        let work: Result<Skill, AppError> = async {
+        let result: Result<Skill, AppError> = async {
             let clone_dir = staging.join("repo");
-            git_clone(
+            let policy = GitClonePolicy {
+                #[cfg(test)]
+                https_only_protocol: https_only_protocol && !allow_local_url,
+                #[cfg(not(test))]
+                https_only_protocol,
+                #[cfg(test)]
+                allow_local_url,
+            };
+            git_clone_with_policy(
                 git_bin,
                 &resolved.git_url,
                 &clone_dir,
                 resolved.git_ref.as_deref(),
+                policy,
             )
             .await?;
-            let commit_sha = git_head_short(git_bin, &clone_dir).await;
-            let base = resolve_skill_subpath(&clone_dir, resolved.subpath.as_deref())?;
-            let located = find_skill_dir(&base).ok_or_else(|| {
-                collate_error("INVALID_ARGUMENT", "skills.upstreamSkillMdNotFound", &[])
-            })?;
-            let skill_md = located.join("SKILL.md");
-            if !is_regular_file_no_symlink(&skill_md) {
-                return Err(collate_error(
-                    "INVALID_ARGUMENT",
-                    "skills.upstreamSkillMdNotFound",
-                    &[],
-                ));
-            }
-            let md = fs::read_to_string(&skill_md).map_err(|e| {
-                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-            })?;
-            let fm = parse_frontmatter(&md);
+            let full_commit_sha = git_head_full(git_bin, &clone_dir).await;
+            verify_expected_commit_sha(full_commit_sha.as_deref(), expected_sha.as_deref())?;
+            let commit_sha = git_head_short(git_bin, &clone_dir)
+                .await
+                .or_else(|| full_commit_sha.as_deref().map(|s| s[..7].to_string()));
 
-            // 网络克隆完成后重新加锁读取最新注册表，避免覆盖并发变更或复活已删除技能。
-            let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut recs = self.read_registry()?;
-            let rec = recs
-                .iter_mut()
-                .find(|r| r.skill.id == skill_id)
-                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
-            let dir = self.validated_dir(rec)?;
-            // 先拷到同级临时目录，再整体换名；拷贝失败不会破坏现有技能目录。
-            let staged = sibling_path(&dir, "staging");
-            copy_dir_recursive(&located, &staged).map_err(|e| {
-                let _ = fs::remove_dir_all(&staged);
-                storage_error(e)
-            })?;
-            replace_dir(&staged, &dir)?;
-            if rec.skill.custom_name != Some(true)
-                && let Some(n) = fm.name
-                && !n.is_empty()
-            {
-                rec.skill.name = n;
-            }
-            if rec.skill.custom_description != Some(true)
-                && let Some(d) = fm.description
-            {
-                rec.skill.description = d;
-            }
-            rec.skill.git_url = Some(resolved.git_url);
-            rec.skill.git_ref = resolved.git_ref;
-            rec.skill.subpath = resolved.subpath;
-            rec.skill.commit_sha = commit_sha;
-            rec.skill.origin = Some(resolved.display_url);
-            rec.skill.caps = detect_caps(&md);
-            rec.skill.dependencies = Some(inspect_skill_dependencies(&dir, &md));
-            rec.skill.updated_at = Utc::now().to_rfc3339();
-            let out = rec.skill.clone();
-            self.write_registry(&recs)?;
-            Ok(out)
+            let clone_dir_for_read = clone_dir.clone();
+            let subpath_for_read = resolved.subpath.clone();
+            let (located, md, fm) = tokio::task::spawn_blocking(
+                move || -> Result<(PathBuf, String, Frontmatter), AppError> {
+                    let base =
+                        resolve_skill_subpath(&clone_dir_for_read, subpath_for_read.as_deref())?;
+                    let located = if strict_subpath {
+                        if is_regular_file_no_symlink(&base.join("SKILL.md")) {
+                            base
+                        } else {
+                            return Err(collate_error(
+                                "INVALID_ARGUMENT",
+                                "skills.upstreamSkillMdNotFound",
+                                &[],
+                            ));
+                        }
+                    } else {
+                        find_skill_dir(&base).ok_or_else(|| {
+                            collate_error("INVALID_ARGUMENT", "skills.upstreamSkillMdNotFound", &[])
+                        })?
+                    };
+                    let md = read_skill_md_safe(
+                        &located.join("SKILL.md"),
+                        "skills.upstreamSkillMdNotFound",
+                    )?;
+                    let fm = parse_frontmatter(&md);
+                    Ok((located, md, fm))
+                },
+            )
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))??;
+
+            // 网络克隆完成后重新获取双层锁读取最新注册表，避免覆盖并发变更或复活已删除技能。
+            let skill_id_owned = skill_id.to_string();
+            self.with_registry_lock_async(move |store| {
+                let (mut recs, invalid) = store.read_registry()?;
+                let rec = recs
+                    .iter_mut()
+                    .find(|r| r.skill.id == skill_id_owned)
+                    .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
+                let dir = store.validated_dir(rec)?;
+                // 先拷到同级临时目录（带安全配额校验），再整体换名；拷贝失败不会破坏现有技能目录。
+                let staged = sibling_path(&dir, "staging");
+                if let Err(err) = copy_dir_recursive_limited(&located, &staged) {
+                    let _ = fs::remove_dir_all(&staged);
+                    return Err(err);
+                }
+                replace_dir(&staged, &dir)?;
+                if rec.skill.custom_name != Some(true)
+                    && let Some(n) = fm.name
+                    && !n.is_empty()
+                {
+                    rec.skill.name = n;
+                }
+                if rec.skill.custom_description != Some(true)
+                    && let Some(d) = fm.description
+                {
+                    rec.skill.description = d;
+                }
+                rec.skill.git_url = Some(resolved.git_url);
+                rec.skill.git_ref = resolved.git_ref;
+                rec.skill.subpath = resolved.subpath;
+                rec.skill.commit_sha = commit_sha;
+                rec.skill.full_commit_sha = full_commit_sha;
+                rec.skill.origin = Some(resolved.display_url);
+                rec.skill.caps = detect_caps(&md);
+                rec.skill.dependencies = Some(inspect_skill_dependencies(&dir, &md));
+                rec.skill.updated_at = Utc::now().to_rfc3339();
+                let out = rec.skill.clone();
+                store.write_registry(&recs, &invalid)?;
+                Ok(out)
+            })
+            .await
         }
         .await;
-
-        let _ = fs::remove_dir_all(&staging);
-        work
+        staging_guard.cleanup().await;
+        result
     }
 
     pub fn remove(&self, skill_id: &str) -> Result<(), AppError> {
-        let removed_dir = {
-            let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let recs = self.read_registry()?;
+        let removed_dir = self.with_registry_lock(|| {
+            let (recs, invalid) = self.read_registry()?;
             let Some(rec) = recs.iter().find(|r| r.skill.id == skill_id) else {
-                return Ok(());
+                return Ok(None);
             };
             let dir = self.validated_dir(rec)?;
             let remaining: Vec<SkillRecord> = recs
                 .into_iter()
                 .filter(|r| r.skill.id != skill_id)
                 .collect();
-            self.write_registry(&remaining)?;
-            dir
-        };
-        let _ = fs::remove_dir_all(removed_dir);
+            self.write_registry(&remaining, &invalid)?;
+            Ok(Some(dir))
+        })?;
+        if let Some(dir) = removed_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
+    pub async fn remove_async(&self, skill_id: &str) -> Result<(), AppError> {
+        let store = self.clone();
+        let skill_id = skill_id.to_string();
+        tokio::task::spawn_blocking(move || store.remove(&skill_id))
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+    }
+
     pub fn toggle(&self, skill_id: &str, enabled: bool) -> Result<Skill, AppError> {
-        let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut recs = self.read_registry()?;
-        let rec = recs
-            .iter_mut()
-            .find(|r| r.skill.id == skill_id)
-            .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
-        rec.skill.enabled = enabled;
-        rec.skill.updated_at = Utc::now().to_rfc3339();
-        let out = rec.skill.clone();
-        self.write_registry(&recs)?;
-        Ok(out)
+        self.with_registry_lock(|| {
+            let (mut recs, invalid) = self.read_registry()?;
+            let rec = recs
+                .iter_mut()
+                .find(|r| r.skill.id == skill_id)
+                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "skills.notFound", &[]))?;
+            rec.skill.enabled = enabled;
+            rec.skill.updated_at = Utc::now().to_rfc3339();
+            let out = rec.skill.clone();
+            self.write_registry(&recs, &invalid)?;
+            Ok(out)
+        })
+    }
+
+    pub async fn toggle_async(&self, skill_id: &str, enabled: bool) -> Result<Skill, AppError> {
+        let store = self.clone();
+        let skill_id = skill_id.to_string();
+        tokio::task::spawn_blocking(move || store.toggle(&skill_id, enabled))
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
     }
 }
 
@@ -1943,6 +2765,11 @@ mod tests {
                 git_ref: None,
                 subpath: None,
                 commit_sha: None,
+                full_commit_sha: None,
+                pinned_commit_sha: None,
+                catalog_id: None,
+                catalog_tier: None,
+                catalog_version: None,
                 custom_name: None,
                 custom_description: None,
                 dependencies: None,
@@ -1950,7 +2777,7 @@ mod tests {
             },
             dir: skill_dir.to_string_lossy().to_string(),
         };
-        store.write_registry(&[rec]).unwrap();
+        store.write_registry(&[rec], &[]).unwrap();
 
         let err = store.pull("legacy-bad").await.unwrap_err();
         assert_eq!(err.code, "INVALID_ARGUMENT");
@@ -2120,5 +2947,358 @@ mod tests {
             fs::read_to_string(target_new.join("SKILL.md")).unwrap(),
             "fresh"
         );
+    }
+
+    fn run_git_sync(cwd: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Collate Test")
+            .env("GIT_AUTHOR_EMAIL", "test@collate.invalid")
+            .env("GIT_COMMITTER_NAME", "Collate Test")
+            .env("GIT_COMMITTER_EMAIL", "test@collate.invalid")
+            .output()
+            .expect("git command should execute");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_test_skill_repo(repo_dir: &Path) -> (String, String) {
+        fs::create_dir_all(repo_dir.join("skills/sec")).unwrap();
+        fs::create_dir_all(repo_dir.join("skills/empty-sub/nested")).unwrap();
+        fs::write(
+            repo_dir.join("skills/sec/SKILL.md"),
+            "---\nname: \"Security Audit\"\ndescription: \"Check auth\"\n---\n\nInspect auth paths.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join("skills/empty-sub/nested/SKILL.md"),
+            "---\nname: \"Wrong Child\"\ndescription: \"Should not be picked under strict_subpath\"\n---\n\nChild body.\n",
+        )
+        .unwrap();
+
+        run_git_sync(repo_dir, &["init", "-b", "main"]);
+        run_git_sync(
+            repo_dir,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        run_git_sync(repo_dir, &["add", "."]);
+        run_git_sync(repo_dir, &["commit", "-m", "v1"]);
+        let sha1 = run_git_sync(repo_dir, &["rev-parse", "HEAD"]);
+        run_git_sync(repo_dir, &["tag", "v1.0.0"]);
+
+        fs::write(
+            repo_dir.join("skills/sec/SKILL.md"),
+            "---\nname: \"Security Audit v2\"\ndescription: \"Check auth v2\"\n---\n\nInspect auth v2.\n",
+        )
+        .unwrap();
+        run_git_sync(repo_dir, &["add", "."]);
+        run_git_sync(repo_dir, &["commit", "-m", "v2"]);
+        let sha2 = run_git_sync(repo_dir, &["rev-parse", "HEAD"]);
+        (sha1, sha2)
+    }
+
+    #[test]
+    fn normalizes_git_identity_and_validates_subpath_lexically() {
+        assert_eq!(
+            normalize_git_identity(
+                "https://GitHub.com:443/Owner/Repo.GIT/",
+                Some("/skills//a/")
+            ),
+            Some((
+                "https://github.com/Owner/Repo".to_string(),
+                Some("skills/a".to_string())
+            ))
+        );
+        assert_eq!(
+            normalize_git_identity("https://github.com/Owner/Repo", Some("   ")),
+            Some(("https://github.com/Owner/Repo".to_string(), None))
+        );
+        assert_eq!(
+            normalize_git_identity("http://github.com/Owner/Repo", None),
+            None
+        );
+        assert_eq!(
+            normalize_git_identity("https://tok@github.com/Owner/Repo", None),
+            None
+        );
+
+        assert_eq!(
+            validate_subpath_lexical("skills/security-audit/").unwrap(),
+            vec!["skills", "security-audit"]
+        );
+        assert!(validate_subpath_lexical("../escape").is_err());
+        assert!(validate_subpath_lexical("skills\\win").is_err());
+        assert!(validate_subpath_lexical("/abs/path").is_err());
+        assert!(validate_subpath_lexical("C:drive").is_err());
+    }
+
+    #[tokio::test]
+    async fn git_import_supports_branch_tag_sha_strict_subpath_size_limit_and_pinned_pull() {
+        let dir = tempdir().unwrap();
+        let repo_dir = dir.path().join("upstream-repo");
+        let (sha1, sha2) = init_test_skill_repo(&repo_dir);
+        let repo_url = format!("file://{}", repo_dir.display());
+        let data_root = dir.path().join("data");
+        let store = SkillStore::new(data_root.clone());
+        let local_policy = GitClonePolicy {
+            https_only_protocol: false,
+            allow_local_url: true,
+        };
+
+        // 1) strict_subpath 缺失目标目录直接 SKILL.md 时绝不误装子目录
+        let strict_err = store
+            .import_git_with_options_and_policy(
+                GitImportOptions {
+                    git_url: &repo_url,
+                    git_ref: Some("main"),
+                    subpath: Some("skills/empty-sub"),
+                    expected_commit_sha: None,
+                    strict_subpath: true,
+                    https_only_protocol: false,
+                    origin: None,
+                    catalog_id: Some("official/empty-sub"),
+                    catalog_tier: Some("official"),
+                    catalog_version: Some("1.0.0"),
+                    fallback_name: None,
+                    fallback_description: None,
+                    dedup_by_catalog: true,
+                    git_bin: None,
+                },
+                local_policy,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            strict_err.i18n_key.as_deref(),
+            Some("skills.skillMdNotFound")
+        );
+
+        // 2) expected_commit_sha 不匹配时中止安装
+        let mismatch_err = store
+            .import_git_with_options_and_policy(
+                GitImportOptions {
+                    git_url: &repo_url,
+                    git_ref: Some("v1.0.0"),
+                    subpath: Some("skills/sec"),
+                    expected_commit_sha: Some(&sha2),
+                    strict_subpath: true,
+                    https_only_protocol: false,
+                    origin: None,
+                    catalog_id: Some("community/sec-mismatch"),
+                    catalog_tier: Some("community"),
+                    catalog_version: Some("1.0.0"),
+                    fallback_name: None,
+                    fallback_description: None,
+                    dedup_by_catalog: true,
+                    git_bin: None,
+                },
+                local_policy,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            mismatch_err.i18n_key.as_deref(),
+            Some("skills.marketplaceCommitMismatch")
+        );
+
+        // 3) 按 tag + expected_commit_sha 安装成功，并验证 resolve_native_prompt 支持 catalog_id
+        let installed = store
+            .import_git_with_options_and_policy(
+                GitImportOptions {
+                    git_url: &repo_url,
+                    git_ref: Some("v1.0.0"),
+                    subpath: Some("skills/sec"),
+                    expected_commit_sha: Some(&sha1),
+                    strict_subpath: true,
+                    https_only_protocol: false,
+                    origin: Some(
+                        "https://github.com/DashingMonkey/collate-skills/tree/v1.0.0/skills/sec",
+                    ),
+                    catalog_id: Some("community/sec-pinned"),
+                    catalog_tier: Some("community"),
+                    catalog_version: Some("1.0.0"),
+                    fallback_name: Some("Fallback Name"),
+                    fallback_description: Some("Fallback Desc"),
+                    dedup_by_catalog: true,
+                    git_bin: None,
+                },
+                local_policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.full_commit_sha.as_deref(), Some(sha1.as_str()));
+        assert_eq!(installed.pinned_commit_sha.as_deref(), Some(sha1.as_str()));
+        assert_eq!(
+            installed.catalog_id.as_deref(),
+            Some("community/sec-pinned")
+        );
+
+        let (canonical_id, resolved_name, prompt) = store
+            .resolve_native_prompt("community/sec-pinned")
+            .unwrap()
+            .expect("should resolve by catalog_id");
+        assert_eq!(canonical_id, installed.id);
+        assert_eq!(resolved_name, "Security Audit");
+        assert!(prompt.contains("Inspect auth paths."));
+
+        // 4) 同 catalog_id 重复安装被原子防重拦截
+        let dup_err = store
+            .import_git_with_options_and_policy(
+                GitImportOptions {
+                    git_url: &repo_url,
+                    git_ref: Some("v1.0.0"),
+                    subpath: Some("skills/sec"),
+                    expected_commit_sha: Some(&sha1),
+                    strict_subpath: true,
+                    https_only_protocol: false,
+                    origin: None,
+                    catalog_id: Some("community/sec-pinned"),
+                    catalog_tier: Some("community"),
+                    catalog_version: Some("1.0.0"),
+                    fallback_name: None,
+                    fallback_description: None,
+                    dedup_by_catalog: true,
+                    git_bin: None,
+                },
+                local_policy,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            dup_err.i18n_key.as_deref(),
+            Some("skills.marketplaceAlreadyInstalled")
+        );
+
+        // 5) 上游恶意重打 tag v1.0.0 指向 sha2：pull_with_git 必须校验 pinned_commit_sha 并拦截！
+        run_git_sync(&repo_dir, &["tag", "-f", "v1.0.0", &sha2]);
+        let pull_err = store
+            .pull_with_git_and_policy(&installed.id, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pull_err.i18n_key.as_deref(),
+            Some("skills.marketplaceCommitMismatch")
+        );
+
+        // 6) 直接按 40 位完整 commit SHA 克隆安装成功
+        let by_sha = store
+            .import_git_with_options_and_policy(
+                GitImportOptions {
+                    git_url: &repo_url,
+                    git_ref: Some(&sha2),
+                    subpath: Some("skills/sec"),
+                    expected_commit_sha: None,
+                    strict_subpath: true,
+                    https_only_protocol: false,
+                    origin: None,
+                    catalog_id: Some("official/sec-sha"),
+                    catalog_tier: Some("official"),
+                    catalog_version: Some("2.0.0"),
+                    fallback_name: None,
+                    fallback_description: None,
+                    dedup_by_catalog: true,
+                    git_bin: None,
+                },
+                local_policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_sha.full_commit_sha.as_deref(), Some(sha2.as_str()));
+        assert_eq!(by_sha.pinned_commit_sha.as_deref(), Some(sha2.as_str()));
+        assert_eq!(by_sha.name, "Security Audit v2");
+
+        // 7) 超过 64 KiB 的 SKILL.md 在读取前即被拒绝
+        fs::create_dir_all(repo_dir.join("skills/huge")).unwrap();
+        fs::write(
+            repo_dir.join("skills/huge/SKILL.md"),
+            "a".repeat((MAX_SKILL_MD_BYTES as usize) + 64),
+        )
+        .unwrap();
+        run_git_sync(&repo_dir, &["add", "."]);
+        run_git_sync(&repo_dir, &["commit", "-m", "huge"]);
+        let huge_err = store
+            .import_git_with_options_and_policy(
+                GitImportOptions {
+                    git_url: &repo_url,
+                    git_ref: Some("main"),
+                    subpath: Some("skills/huge"),
+                    expected_commit_sha: None,
+                    strict_subpath: true,
+                    https_only_protocol: false,
+                    origin: None,
+                    catalog_id: Some("official/huge"),
+                    catalog_tier: Some("official"),
+                    catalog_version: Some("1.0.0"),
+                    fallback_name: None,
+                    fallback_description: None,
+                    dedup_by_catalog: true,
+                    git_bin: None,
+                },
+                local_policy,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(huge_err.i18n_key.as_deref(), Some("skills.skillMdTooLarge"));
+    }
+
+    #[test]
+    fn registry_cross_process_lock_blocks_and_recovers_safely() {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let store = SkillStore::new(data_root.clone());
+        let created = store.create("Locked", "desc", "body").unwrap();
+
+        // 模拟另一进程持有 skills-registry 锁时，NamedFileLock 写锁超时应返回 skills.registryLockBusy
+        let _held = NamedFileLock::lock_blocking(&data_root, REGISTRY_LOCK_NAME).unwrap();
+        let err = NamedFileLock::lock_with_timeout_i18n(
+            &data_root,
+            REGISTRY_LOCK_NAME,
+            Duration::from_millis(60),
+            "skills.registryLockBusy",
+            error_t("skills.registryLockBusy", &[]),
+        )
+        .err()
+        .expect("should time out while lock held");
+        assert_eq!(err.code, "LOCK_BUSY");
+        assert_eq!(err.i18n_key.as_deref(), Some("skills.registryLockBusy"));
+
+        // 只读路径（list / read / resolve_native_prompt）持锁期间必须立即降级无锁读原子文件，不阻塞也不报 LOCK_BUSY
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+        let detail = store.read(&created.id).unwrap();
+        assert_eq!(detail["skill"]["id"], created.id);
+        let resolved = store.resolve_native_prompt(&created.id).unwrap().unwrap();
+        assert_eq!(resolved.0, created.id);
+        assert_eq!(resolved.2, "body");
+
+        // 持锁期间新构造的 SkillStore（如并行 CLI）不得误删 .staging- 目录
+        let active_staging = data_root.join("skills").join(".in-use.staging-live");
+        fs::create_dir_all(&active_staging).unwrap();
+        let _concurrent = SkillStore::new(data_root.clone());
+        assert!(active_staging.exists());
+    }
+
+    #[test]
+    fn copy_dir_rejects_excessive_depth_with_dedicated_error_key() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let mut cursor = src.clone();
+        for i in 0..=(MAX_COPY_DEPTH + 1) {
+            cursor.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&cursor).unwrap();
+        fs::write(cursor.join("leaf.txt"), "deep").unwrap();
+
+        let err = copy_dir_recursive_limited(&src, &dst).unwrap_err();
+        assert_eq!(err.code, "CONTENT_LIMIT");
+        assert_eq!(err.i18n_key.as_deref(), Some("skills.dirCopyTooDeep"));
     }
 }

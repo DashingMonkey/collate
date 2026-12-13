@@ -2499,11 +2499,14 @@ impl Executor {
             .filter(|id| !id.is_empty() && *id != "builtin:multi-agent");
         let custom_skill = match custom_skill_id {
             Some(sid) => {
-                let (skill_name, skill_prompt) =
-                    self.skills.get_native_prompt(sid)?.ok_or_else(|| {
+                let (canonical_id, skill_name, skill_prompt) = self
+                    .skills
+                    .resolve_native_prompt_async(sid)
+                    .await?
+                    .ok_or_else(|| {
                         collate_error("INVALID_ARGUMENT", "executor.nativeSkillUnavailable", &[])
                     })?;
-                Some((sid.to_string(), skill_name, skill_prompt))
+                Some((canonical_id, skill_name, skill_prompt))
             }
             None => None,
         };
@@ -2994,11 +2997,14 @@ impl Executor {
             .filter(|id| !id.is_empty() && *id != "builtin:multi-agent");
         let custom_skill = match custom_skill_id {
             Some(sid) => {
-                let (skill_name, skill_prompt) =
-                    self.skills.get_native_prompt(sid)?.ok_or_else(|| {
+                let (canonical_id, skill_name, skill_prompt) = self
+                    .skills
+                    .resolve_native_prompt_async(sid)
+                    .await?
+                    .ok_or_else(|| {
                         collate_error("INVALID_ARGUMENT", "executor.nativeSkillUnavailable", &[])
                     })?;
-                Some((sid.to_string(), skill_name, skill_prompt))
+                Some((canonical_id, skill_name, skill_prompt))
             }
             None => None,
         };

@@ -20,6 +20,7 @@ use collate_engine::{
         Locale, collate_error, current_locale, desktop_t, parse_ai_language_preference,
         resolve_locale_preference, resolve_system_locale, set_desktop_locale,
     },
+    skill_marketplace::{MarketplaceListMode, SkillMarketplace},
     skills::SkillStore,
 };
 use serde_json::{Value, json};
@@ -127,6 +128,8 @@ const ALLOWED_METHODS: &[&str] = &[
     "settings.get",
     "settings.set",
     "skills.list",
+    "skills.marketplaceList",
+    "skills.marketplaceInstall",
     "skills.import",
     "skills.create",
     "skills.read",
@@ -164,6 +167,7 @@ const WRITE_METHODS: &[&str] = &[
     "reports.delete",
     "reports.deleteBatch",
     "storage.gc",
+    "skills.marketplaceInstall",
     "skills.import",
     "skills.create",
     "skills.update",
@@ -227,6 +231,7 @@ const READ_OR_CONTROL_METHODS: &[&str] = &[
     "operations.inspect",
     "settings.get",
     "skills.list",
+    "skills.marketplaceList",
     "skills.read",
 ];
 
@@ -432,6 +437,7 @@ pub struct AppState {
     pub core: CoreHandle,
     pub credentials: Arc<ProfileCredentialService>,
     pub skills: Arc<SkillStore>,
+    pub marketplace: Arc<SkillMarketplace>,
     pub executor: Arc<Executor>,
     pub sound: Arc<SoundService>,
     pub windows: Arc<WindowRegistry>,
@@ -2261,8 +2267,27 @@ async fn dispatch_rpc(
             .await
         }
         "skills.list" => {
-            let list = state.skills.list()?;
+            let list = state.skills.list_async().await?;
             serde_json::to_value(list).map_err(|e| {
+                AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
+            })
+        }
+        "skills.marketplaceList" => {
+            let mode = MarketplaceListMode::parse_opt(params.get("mode").and_then(Value::as_str))?;
+            let catalog = state.marketplace.list(mode).await?;
+            serde_json::to_value(catalog).map_err(|e| {
+                AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
+            })
+        }
+        "skills.marketplaceInstall" => {
+            let item_id = require_str(&params, "itemId")?;
+            let git_bin = state.core.git_executable();
+            let skill = state
+                .marketplace
+                .install_item(item_id, &state.skills, git_bin.as_deref())
+                .await?;
+            state.events.emit_skills_changed();
+            serde_json::to_value(skill).map_err(|e| {
                 AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
             })
         }
@@ -2319,7 +2344,10 @@ async fn dispatch_rpc(
             let name = require_str(&params, "name")?;
             let description = require_str(&params, "description")?;
             let content = require_str(&params, "content")?;
-            let skill = state.skills.create(name, description, content)?;
+            let skill = state
+                .skills
+                .create_async(name, description, content)
+                .await?;
             state.events.emit_skills_changed();
             serde_json::to_value(skill).map_err(|e| {
                 AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
@@ -2327,7 +2355,7 @@ async fn dispatch_rpc(
         }
         "skills.read" => {
             let id = require_str(&params, "skillId")?;
-            state.skills.read(id)
+            state.skills.read_async(id).await
         }
         "skills.update" => {
             let id = require_str(&params, "skillId")?;
@@ -2340,7 +2368,8 @@ async fn dispatch_rpc(
                 .unwrap_or(false);
             let skill = state
                 .skills
-                .update(id, name, description, content, reset_meta)?;
+                .update_async(id, name, description, content, reset_meta)
+                .await?;
             state.events.emit_skills_changed();
             serde_json::to_value(skill).map_err(|e| {
                 AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
@@ -2357,7 +2386,7 @@ async fn dispatch_rpc(
         }
         "skills.remove" => {
             let id = require_str(&params, "skillId")?;
-            state.skills.remove(id)?;
+            state.skills.remove_async(id).await?;
             state.events.emit_skills_changed();
             Ok(Value::Null)
         }
@@ -2367,7 +2396,7 @@ async fn dispatch_rpc(
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
-            let skill = state.skills.toggle(id, enabled)?;
+            let skill = state.skills.toggle_async(id, enabled).await?;
             state.events.emit_skills_changed();
             serde_json::to_value(skill).map_err(|e| {
                 AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
@@ -2525,7 +2554,8 @@ pub fn run() {
 
             let vault = CredentialVault::new(data_root.join("secrets"));
             let credentials = Arc::new(ProfileCredentialService::new(core.clone(), vault));
-            let skills = Arc::new(SkillStore::new(data_root));
+            let skills = Arc::new(SkillStore::new(data_root.clone()));
+            let marketplace = Arc::new(SkillMarketplace::new(data_root, env!("CARGO_PKG_VERSION")));
             let windows = Arc::new(WindowRegistry::new());
             let events = Arc::new(EventBus {
                 app: handle.clone(),
@@ -2560,6 +2590,7 @@ pub fn run() {
                 core,
                 credentials,
                 skills,
+                marketplace,
                 executor,
                 sound,
                 windows,

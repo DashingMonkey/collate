@@ -14,6 +14,8 @@ import type {
   FileNode,
   GitOperation,
   HistoryPage,
+  MarketplaceCatalogResponse,
+  MarketplaceListMode,
   MessageDraft,
   Profile,
   ProfileAuthMode,
@@ -212,6 +214,8 @@ export interface ParamsMap {
   'settings.get': { key: SettingKey };
   'settings.set': { key: SettingKey; value: unknown };
   'skills.list': EmptyParams;
+  'skills.marketplaceList': { mode?: MarketplaceListMode };
+  'skills.marketplaceInstall': { itemId: string };
   'skills.import': {
     source: 'folder' | 'zip' | 'git';
     url?: string;
@@ -337,6 +341,8 @@ export interface Outputs {
   'settings.get': unknown;
   'settings.set': null;
   'skills.list': Skill[];
+  'skills.marketplaceList': MarketplaceCatalogResponse;
+  'skills.marketplaceInstall': Skill;
   'skills.import': Skill;
   'skills.create': Skill;
   'skills.read': { skill: Skill; content: string };

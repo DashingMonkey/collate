@@ -81,6 +81,8 @@ export const IPC_METHODS = [
   'settings.get',
   'settings.set',
   'skills.list',
+  'skills.marketplaceList',
+  'skills.marketplaceInstall',
   'skills.import',
   'skills.create',
   'skills.read',

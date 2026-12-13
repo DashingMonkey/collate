@@ -363,7 +363,17 @@
     "pullGitOnly": "One-click update is only supported for GitHub / Git skills",
     "upstreamSkillMdNotFound": "SKILL.md not found in upstream repository; existing skill unchanged",
     "registryReadFailed": "Unable to read local skills registry; check user data directory permissions or disk state",
-    "registryCorrupt": "Local skills registry is corrupted; writes are blocked to prevent overwriting existing skills — inspect or repair skills.json"
+    "registryCorrupt": "Local skills registry is corrupted; writes are blocked to prevent overwriting existing skills — inspect or repair skills.json",
+    "registryLockBusy": "Local skills registry is currently in use by another Collate process; please retry shortly",
+    "skillMdTooLarge": "SKILL.md exceeds the 64 KiB safety limit; import rejected",
+    "dirCopyTooManyFiles": "Skill directory exceeds the maximum file count (2,000 files); import rejected",
+    "dirCopyTooDeep": "Skill directory exceeds the maximum nesting depth (32 levels); import rejected",
+    "dirCopyTooLarge": "Skill directory exceeds the 20 MiB total size limit; import rejected",
+    "marketplaceAlreadyInstalling": "This marketplace skill is already being installed",
+    "marketplaceItemNotFound": "Skill not found in the verified marketplace catalog; refresh and try again",
+    "marketplaceRequiresNewerApp": "This skill requires Collate v{{version}} or newer; please update Collate first",
+    "marketplaceAlreadyInstalled": "This skill is already installed locally",
+    "marketplaceCommitMismatch": "Cloned commit SHA does not match the pinned version in the marketplace catalog; installation aborted"
   },
   "updates": {
     "httpsRequired": "Update feed must be a controlled HTTPS URL",

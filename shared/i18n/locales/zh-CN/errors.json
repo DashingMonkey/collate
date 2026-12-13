@@ -363,7 +363,17 @@
     "pullGitOnly": "仅 GitHub / Git 来源的技能支持一键拉取更新",
     "upstreamSkillMdNotFound": "上游仓库中未找到 SKILL.md，原技能未改动",
     "registryReadFailed": "无法读取本地技能注册表，请检查用户数据目录权限或磁盘状态",
-    "registryCorrupt": "本地技能注册表已损坏，已停止写入以免覆盖现有技能，请检查或修复 skills.json"
+    "registryCorrupt": "本地技能注册表已损坏，已停止写入以免覆盖现有技能，请检查或修复 skills.json",
+    "registryLockBusy": "本地技能注册表正被其他 Collate 进程占用，请稍后重试",
+    "skillMdTooLarge": "SKILL.md 文件体积超过安全上限（64 KiB），已拒绝导入",
+    "dirCopyTooManyFiles": "技能目录文件数量超过安全上限（2000 个），已拒绝导入",
+    "dirCopyTooDeep": "技能目录嵌套层级超过安全上限（32 层），已拒绝导入",
+    "dirCopyTooLarge": "技能目录总大小超过安全上限（20 MiB），已拒绝导入",
+    "marketplaceAlreadyInstalling": "该精选技能正在安装中，请稍候",
+    "marketplaceItemNotFound": "未在已校验的精选目录中找到该技能，请刷新后重试",
+    "marketplaceRequiresNewerApp": "该精选技能需要 Collate v{{version}} 或更高版本，请先升级客户端",
+    "marketplaceAlreadyInstalled": "该技能已在本地安装，无需重复安装",
+    "marketplaceCommitMismatch": "拉取到的提交 SHA 与精选清单锁定的版本不一致，已中止安装"
   },
   "updates": {
     "httpsRequired": "发布源必须是受控 HTTPS 地址",

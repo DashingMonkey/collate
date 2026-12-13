@@ -14,10 +14,11 @@
     "typecheck": "npm run gen && tsc --noEmit",
     "test": "vitest run && cargo test --workspace",
     "check": "npm run typecheck && npm test && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
-    "format": "prettier --write src shared/api.ts shared/methods.ts shared/types.ts shared/models.ts shared/rules.ts shared/i18n tests scripts vite.config.ts tsconfig.json package.json",
-    "format:check": "prettier --check src shared/api.ts shared/methods.ts shared/types.ts shared/models.ts shared/rules.ts shared/i18n tests scripts vite.config.ts tsconfig.json package.json",
+    "format": "prettier --write src shared/api.ts shared/methods.ts shared/types.ts shared/models.ts shared/rules.ts shared/marketplace.ts shared/i18n tests scripts vite.config.ts tsconfig.json package.json",
+    "format:check": "prettier --check src shared/api.ts shared/methods.ts shared/types.ts shared/models.ts shared/rules.ts shared/marketplace.ts shared/i18n tests scripts vite.config.ts tsconfig.json package.json",
     "gen": "cargo test -p collate-core export_bindings",
-    "sync:plugins": "node scripts/release-manifest.mjs --sync-plugins-only"
+    "sync:plugins": "node scripts/release-manifest.mjs --sync-plugins-only",
+    "sync:marketplace": "node scripts/sync-marketplace-snapshot.mjs"
   },
   "dependencies": {
     "@monaco-editor/react": "4.7.0",

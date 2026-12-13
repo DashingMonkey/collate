@@ -8,4 +8,5 @@ pub mod orchestrator;
 pub mod prompts;
 pub mod provider;
 pub mod rules;
+pub mod skill_marketplace;
 pub mod skills;

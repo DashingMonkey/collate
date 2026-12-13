@@ -14,6 +14,8 @@ const mockCollate = {
   },
   skills: {
     list: vi.fn(),
+    marketplaceList: vi.fn(),
+    marketplaceInstall: vi.fn(),
   },
   settings: {
     set: vi.fn(),
@@ -82,6 +84,8 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
     });
     mockCollate.profiles.list.mockReset().mockResolvedValue({ ok: true, result: [] });
     mockCollate.skills.list.mockReset().mockResolvedValue({ ok: true, result: [] });
+    mockCollate.skills.marketplaceList.mockReset();
+    mockCollate.skills.marketplaceInstall.mockReset();
     mockCollate.settings.get.mockReset().mockResolvedValue({ ok: true, result: null });
     mockCollate.settings.set.mockReset().mockResolvedValue({ ok: true, result: null });
     mockCollate.messages.save.mockReset();
@@ -620,5 +624,172 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
     await useApp.getState().setWorkspaceTrust('ws-1', true);
     expect(mockCollate.workspace.setTrust).toHaveBeenCalledWith({ workspaceId: 'ws-1', trusted: true });
     expect(useApp.getState().trustedRepoIds).toEqual(['c1']);
+  });
+
+  it('loadMarketplace follows SWR and blocks stale out-of-order responses from overwriting newer refresh', async () => {
+    useApp.setState({
+      marketplaceCatalog: null,
+      marketplaceLoading: false,
+      marketplaceRefreshing: false,
+      installingCatalogIds: {},
+      toasts: [],
+    });
+
+    const cachedDeferred = deferred<{ ok: true; result: unknown }>();
+    const refreshDeferred = deferred<{ ok: true; result: unknown }>();
+    mockCollate.skills.marketplaceList
+      .mockImplementationOnce(() => cachedDeferred.promise)
+      .mockImplementationOnce(() => refreshDeferred.promise);
+
+    const pCached = useApp.getState().loadMarketplace();
+    const pForce = useApp.getState().loadMarketplace({ forceRefresh: true });
+
+    const remoteCatalog = {
+      items: [],
+      source: 'remote',
+      updatedAt: '2026-12-14T00:00:00Z',
+      fetchedAt: '2026-12-14T00:00:00Z',
+      stale: false,
+    };
+    refreshDeferred.resolve({ ok: true, result: remoteCatalog });
+    await pForce;
+    expect(useApp.getState().marketplaceCatalog?.source).toBe('remote');
+    expect(useApp.getState().marketplaceRefreshing).toBe(false);
+
+    // 较慢返回的旧 cached 响应不得覆盖已落地的 remote 结果
+    cachedDeferred.resolve({
+      ok: true,
+      result: {
+        items: [],
+        source: 'snapshot',
+        updatedAt: '2026-12-13T00:00:00Z',
+        stale: true,
+      },
+    });
+    await pCached;
+    expect(useApp.getState().marketplaceCatalog?.source).toBe('remote');
+    expect(useApp.getState().marketplaceLoading).toBe(false);
+  });
+
+  it('resets marketplaceRefreshing when forceRefresh is preempted and uses mode: auto for SWR background refresh', async () => {
+    useApp.setState({
+      marketplaceCatalog: null,
+      marketplaceLoading: false,
+      marketplaceRefreshing: false,
+      installingCatalogIds: {},
+      toasts: [],
+    });
+
+    const cached1 = deferred<{ ok: true; result: unknown }>();
+    const forceRefresh = deferred<{ ok: true; result: unknown }>();
+    const cached2 = deferred<{ ok: true; result: unknown }>();
+    mockCollate.skills.marketplaceList
+      .mockImplementationOnce(() => cached1.promise)
+      .mockImplementationOnce(() => forceRefresh.promise)
+      .mockImplementationOnce(() => cached2.promise);
+
+    // 复现：首次进入 cached(1) -> 点击强制刷新(2) -> 切 Tab 再切回再次触发 cached(3)
+    const p1 = useApp.getState().loadMarketplace();
+    const p2 = useApp.getState().loadMarketplace({ forceRefresh: true });
+    expect(useApp.getState().marketplaceRefreshing).toBe(true);
+    const p3 = useApp.getState().loadMarketplace();
+
+    // 3 命中新鲜缓存，1、2 均被抢占过期
+    const freshCache = {
+      items: [],
+      source: 'cache',
+      updatedAt: '2026-12-13T00:00:00Z',
+      fetchedAt: new Date().toISOString(),
+      stale: false,
+    };
+    cached1.resolve({ ok: true, result: freshCache });
+    forceRefresh.resolve({
+      ok: true,
+      result: { ...freshCache, source: 'remote' },
+    });
+    cached2.resolve({ ok: true, result: freshCache });
+    await Promise.all([p1, p2, p3]);
+
+    expect(useApp.getState().marketplaceCatalog?.source).toBe('cache');
+    expect(useApp.getState().marketplaceLoading).toBe(false);
+    expect(useApp.getState().marketplaceRefreshing).toBe(false);
+
+    // stale 缓存触发的后台 SWR 刷新必须使用 mode: 'auto' 以复用后端 Singleflight
+    mockCollate.skills.marketplaceList.mockReset();
+    useApp.setState({
+      marketplaceCatalog: {
+        items: [],
+        source: 'cache',
+        updatedAt: '2026-12-13T00:00:00Z',
+        fetchedAt: '2020-01-01T00:00:00Z',
+        stale: true,
+      },
+      marketplaceRefreshing: false,
+    });
+    mockCollate.skills.marketplaceList.mockResolvedValueOnce({
+      ok: true,
+      result: { ...freshCache, source: 'remote' },
+    });
+    await useApp.getState().loadMarketplace();
+    expect(mockCollate.skills.marketplaceList).toHaveBeenCalledWith({ mode: 'auto' });
+    expect(useApp.getState().marketplaceCatalog?.source).toBe('remote');
+    expect(useApp.getState().marketplaceRefreshing).toBe(false);
+  });
+
+  it('installMarketplaceSkill deduplicates concurrent clicks, tracks per-card loading, and emits toast in store', async () => {
+    useApp.setState({
+      skills: [],
+      installingCatalogIds: {},
+      toasts: [],
+    });
+
+    const installDeferred = deferred<{ ok: true; result: unknown }>();
+    mockCollate.skills.marketplaceInstall.mockImplementationOnce(() => installDeferred.promise);
+    const installedSkill = {
+      id: 'skill-uuid-1',
+      name: 'Deep Security Audit',
+      description: 'desc',
+      source: 'git',
+      engine: 'native',
+      enabled: true,
+      caps: ['readonly'],
+      catalogId: 'official/security-audit',
+      catalogTier: 'official',
+      updatedAt: '2026-12-13T00:00:00Z',
+    };
+    mockCollate.skills.list.mockResolvedValueOnce({ ok: true, result: [installedSkill] });
+
+    const p1 = useApp.getState().installMarketplaceSkill('official/security-audit');
+    const p2 = useApp.getState().installMarketplaceSkill('official/security-audit');
+    expect(mockCollate.skills.marketplaceInstall).toHaveBeenCalledTimes(1);
+    expect(useApp.getState().installingCatalogIds['official/security-audit']).toBe(true);
+
+    installDeferred.resolve({ ok: true, result: installedSkill });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.id).toBe('skill-uuid-1');
+    expect(r2.id).toBe('skill-uuid-1');
+    expect(useApp.getState().installingCatalogIds['official/security-audit']).toBeUndefined();
+    expect(useApp.getState().skills).toHaveLength(1);
+    expect(useApp.getState().toasts.some((t) => t.kind === 'success')).toBe(true);
+
+    // 安装成功后若 loadSkills 刷新短暂失败，仍应保留安装成功提示并将技能乐观合入状态
+    useApp.setState({ skills: [], toasts: [] });
+    const installed2 = {
+      ...installedSkill,
+      id: 'skill-uuid-2',
+      catalogId: 'official/second-skill',
+      name: 'Second Skill',
+    };
+    mockCollate.skills.marketplaceInstall.mockResolvedValueOnce({ ok: true, result: installed2 });
+    mockCollate.skills.list.mockResolvedValueOnce({
+      ok: false,
+      error: { code: 'STORAGE_ERROR', message: 'transient list error' },
+    });
+
+    const r3 = await useApp.getState().installMarketplaceSkill('official/second-skill');
+    expect(r3.id).toBe('skill-uuid-2');
+    expect(useApp.getState().skills.map((s) => s.id)).toEqual(['skill-uuid-2']);
+    expect(useApp.getState().toasts.some((t) => t.kind === 'success')).toBe(true);
+    expect(useApp.getState().toasts.some((t) => t.kind === 'error')).toBe(false);
   });
 });

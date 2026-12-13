@@ -12,6 +12,7 @@ import { DEFAULT_EXCLUSIONS, profileModels } from '../shared/models';
 import {
   type Capabilities,
   type GitOperation,
+  type MarketplaceCatalogResponse,
   type MessageDraft,
   type MessageStreamEvent,
   type ModelSelection,
@@ -151,6 +152,10 @@ interface State {
   reports: Record<string, Report>;
   operations: Record<string, GitOperation>;
   skills: Skill[];
+  marketplaceCatalog: MarketplaceCatalogResponse | null;
+  marketplaceLoading: boolean;
+  marketplaceRefreshing: boolean;
+  installingCatalogIds: Record<string, boolean>;
   trustedRepoIds: string[];
   closing: boolean;
   busy: Record<string, boolean>;
@@ -210,6 +215,8 @@ interface State {
   removeModelSelection: (profileId: string, model: string) => ToggleModelSelectionStatus;
   saveExclusions: (patterns: string[]) => Promise<void>;
   loadSkills: () => Promise<void>;
+  loadMarketplace: (options?: { forceRefresh?: boolean }) => Promise<void>;
+  installMarketplaceSkill: (itemId: string, options?: { silent?: boolean }) => Promise<Skill>;
   importSkill: (params: {
     source: 'folder' | 'zip' | 'git';
     url?: string;
@@ -258,6 +265,18 @@ const isGitUnavailable = (code: string) => GIT_UNAVAILABLE_CODES.has(code);
 let refreshSeq = 0;
 const latestTaskRefreshSeq = new Map<string, number>();
 const latestRepoRefreshSeq = new Map<string, number>();
+let marketplaceSeq = 0;
+let marketplaceRefreshInFlight = 0;
+const inFlightMarketplaceInstalls = new Map<string, Promise<Skill>>();
+const MARKETPLACE_CLIENT_TTL_MS = 6 * 60 * 60 * 1000;
+
+function isMarketplaceCatalogStale(catalog: MarketplaceCatalogResponse): boolean {
+  if (catalog.stale || catalog.source === 'snapshot' || !catalog.fetchedAt) return true;
+  const fetchedMs = Date.parse(catalog.fetchedAt);
+  if (!Number.isFinite(fetchedMs)) return true;
+  const now = Date.now();
+  return fetchedMs > now || now - fetchedMs >= MARKETPLACE_CLIENT_TTL_MS;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -434,6 +453,10 @@ export const useApp = create<State>((set, get) => ({
   reports: {},
   operations: {},
   skills: [],
+  marketplaceCatalog: null,
+  marketplaceLoading: false,
+  marketplaceRefreshing: false,
+  installingCatalogIds: {},
   closing: false,
   busy: {},
   setError: (error) => {
@@ -714,6 +737,114 @@ export const useApp = create<State>((set, get) => ({
   },
   loadSkills: async () => {
     set({ skills: await call(window.collate.skills.list({})) });
+  },
+  loadMarketplace: async (options) => {
+    if (!window.collate.skills?.marketplaceList) return;
+    const beginRefresh = () => {
+      marketplaceRefreshInFlight += 1;
+      set({ marketplaceRefreshing: true });
+    };
+    const endRefresh = () => {
+      marketplaceRefreshInFlight = Math.max(0, marketplaceRefreshInFlight - 1);
+      set({ marketplaceRefreshing: marketplaceRefreshInFlight > 0 });
+    };
+
+    if (options?.forceRefresh) {
+      const seq = ++marketplaceSeq;
+      beginRefresh();
+      try {
+        const res = await call(window.collate.skills.marketplaceList({ mode: 'refresh' }));
+        if (seq === marketplaceSeq) {
+          set({ marketplaceCatalog: res, marketplaceLoading: false });
+        }
+      } catch (e) {
+        if (seq === marketplaceSeq) {
+          set({ marketplaceLoading: false });
+        }
+        throw e;
+      } finally {
+        endRefresh();
+      }
+      return;
+    }
+
+    const existing = get().marketplaceCatalog;
+    const runBackgroundRefresh = async () => {
+      const refreshSeqId = ++marketplaceSeq;
+      beginRefresh();
+      try {
+        // 后台 SWR 刷新使用 mode: 'auto'，复用后端 Singleflight 与多窗口刚刷新的新鲜缓存。
+        const refreshed = await call(window.collate.skills.marketplaceList({ mode: 'auto' }));
+        if (refreshSeqId === marketplaceSeq) {
+          set({ marketplaceCatalog: refreshed, marketplaceLoading: false });
+        }
+      } catch {
+        // 静默后台刷新失败不覆盖已展示的本地缓存/快照。
+      } finally {
+        endRefresh();
+      }
+    };
+
+    if (!existing) {
+      const cachedSeq = ++marketplaceSeq;
+      set({ marketplaceLoading: true });
+      let cached: MarketplaceCatalogResponse;
+      try {
+        cached = await call(window.collate.skills.marketplaceList({ mode: 'cached' }));
+      } catch (e) {
+        if (cachedSeq === marketplaceSeq) set({ marketplaceLoading: false });
+        throw e;
+      }
+      if (cachedSeq !== marketplaceSeq) return;
+      set({ marketplaceCatalog: cached, marketplaceLoading: false });
+      if (isMarketplaceCatalogStale(cached)) {
+        await runBackgroundRefresh();
+      }
+      return;
+    }
+
+    if (isMarketplaceCatalogStale(existing) && !get().marketplaceRefreshing) {
+      await runBackgroundRefresh();
+    }
+  },
+  installMarketplaceSkill: (itemId, options) => {
+    const existing = inFlightMarketplaceInstalls.get(itemId);
+    if (existing) return existing;
+    const task = (async () => {
+      set((s) => ({ installingCatalogIds: { ...s.installingCatalogIds, [itemId]: true } }));
+      try {
+        let skill: Skill;
+        try {
+          skill = await call(window.collate.skills.marketplaceInstall({ itemId }));
+        } catch (e) {
+          if (!options?.silent) {
+            get().notify('error', formatAppError(e, i18n.t));
+          }
+          throw e;
+        }
+        try {
+          await get().loadSkills();
+        } catch {
+          // 安装已落盘成功；若刷新技能列表短暂失败，先将返回的技能乐观合入状态，不误报安装失败。
+          set((s) => ({
+            skills: s.skills.some((existing) => existing.id === skill.id) ? s.skills : [...s.skills, skill],
+          }));
+        }
+        if (!options?.silent) {
+          get().notify('success', i18n.t('settings:skills.marketplace.installedToast', { name: skill.name }));
+        }
+        return skill;
+      } finally {
+        inFlightMarketplaceInstalls.delete(itemId);
+        set((s) => {
+          const next = { ...s.installingCatalogIds };
+          delete next[itemId];
+          return { installingCatalogIds: next };
+        });
+      }
+    })();
+    inFlightMarketplaceInstalls.set(itemId, task);
+    return task;
   },
   importSkill: async (params) => {
     const skill = await call(window.collate.skills.import(params));

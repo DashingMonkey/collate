@@ -282,10 +282,55 @@ export interface Skill {
   gitRef?: string;
   subpath?: string;
   commitSha?: string;
+  fullCommitSha?: string;
+  pinnedCommitSha?: string;
+  catalogId?: string;
+  catalogTier?: MarketplaceTier;
+  catalogVersion?: string;
   customName?: boolean;
   customDescription?: boolean;
   dependencies?: SkillDependencyCheck;
   updatedAt: string;
+}
+
+export type MarketplaceTier = 'official' | 'community';
+
+export type MarketplaceWarningCode = 'offline' | 'fetch_failed' | 'invalid_remote' | 'schema_unsupported';
+
+export type MarketplaceListMode = 'cached' | 'auto' | 'refresh';
+
+export interface LocalizedText {
+  'zh-CN'?: string;
+  en?: string;
+  [locale: string]: string | undefined;
+}
+
+export interface MarketplaceSkillItem {
+  id: string;
+  tier: MarketplaceTier;
+  version?: string;
+  name: LocalizedText;
+  description: LocalizedText;
+  author: string;
+  license: string;
+  tags: string[];
+  gitUrl: string;
+  gitRef: string;
+  commitSha?: string;
+  subpath?: string;
+  homepage?: string;
+  caps: string[];
+  requires: string[];
+  minAppVersion?: string;
+}
+
+export interface MarketplaceCatalogResponse {
+  items: MarketplaceSkillItem[];
+  source: 'remote' | 'cache' | 'snapshot';
+  updatedAt: string;
+  fetchedAt?: string;
+  stale: boolean;
+  warningCode?: MarketplaceWarningCode;
 }
 export type LaneStatus = 'idle' | 'running' | 'done' | 'failed';
 export interface AgentLane {

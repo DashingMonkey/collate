@@ -127,8 +127,14 @@ impl NamedFileLock {
         }
     }
 
-    /// 带超时的跨进程排他文件锁（用于 `repo-<repo_id>.lock`）。
-    pub fn lock_with_timeout(root: &Path, name: &str, timeout: Duration) -> Result<Self> {
+    /// 带超时的跨进程排他文件锁（支持自定义超时错误键与兜底文案）。
+    pub fn lock_with_timeout_i18n(
+        root: &Path,
+        name: &str,
+        timeout: Duration,
+        i18n_key: &'static str,
+        fallback_message: impl Into<String>,
+    ) -> Result<Self> {
         let dir = locks_dir(root)?;
         let path = dir.join(format!("{}.lock", sanitize_lock_token(name)));
         let file = open_lock_file(&path)?;
@@ -140,8 +146,8 @@ impl NamedFileLock {
                     if Instant::now() >= deadline {
                         return Err(AppError::i18n(
                             "LOCK_BUSY",
-                            "git.repoLockBusy",
-                            "仓库索引正被其他 Collate 进程占用，请稍后重试",
+                            i18n_key,
+                            fallback_message.into(),
                         ));
                     }
                     thread::sleep(REPO_LOCK_POLL_INTERVAL);
@@ -149,6 +155,17 @@ impl NamedFileLock {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
+    }
+
+    /// 带超时的跨进程排他文件锁（用于 `repo-<repo_id>.lock`）。
+    pub fn lock_with_timeout(root: &Path, name: &str, timeout: Duration) -> Result<Self> {
+        Self::lock_with_timeout_i18n(
+            root,
+            name,
+            timeout,
+            "git.repoLockBusy",
+            "仓库索引正被其他 Collate 进程占用，请稍后重试",
+        )
     }
 
     pub fn lock_repo_index(root: &Path, repo_id: &str) -> Result<Self> {
@@ -271,5 +288,18 @@ mod tests {
                 .err()
                 .expect("expected timeout error");
         assert_eq!(err.code, "LOCK_BUSY");
+        assert_eq!(err.i18n_key.as_deref(), Some("git.repoLockBusy"));
+
+        let custom = NamedFileLock::lock_with_timeout_i18n(
+            dir.path(),
+            "repo-abc",
+            Duration::from_millis(80),
+            "skills.registryLockBusy",
+            "registry busy",
+        )
+        .err()
+        .expect("expected custom timeout error");
+        assert_eq!(custom.code, "LOCK_BUSY");
+        assert_eq!(custom.i18n_key.as_deref(), Some("skills.registryLockBusy"));
     }
 }

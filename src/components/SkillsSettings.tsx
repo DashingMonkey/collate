@@ -1,29 +1,47 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
   Archive,
   ArrowLeft,
   Box,
+  Check,
+  Copy,
+  Download,
   Edit3,
   ExternalLink,
   FolderOpen,
   Github,
   HelpCircle,
+  Lock,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import { formatAppError, resolveAiLocale } from '../../shared/i18n';
+import {
+  extractMarketplaceTags,
+  filterMarketplaceItems,
+  findInstalledMarketplaceSkill,
+  formatCatalogVersion,
+  formatMarketplacePinnedRef,
+  isControlledMarketplaceTag,
+  isMinAppVersionSatisfied,
+  resolveLocalizedText,
+} from '../../shared/marketplace';
 import { defaultReviewTemplate, extractReviewTemplate } from '../../shared/rules';
 import {
   normalizeSkillCap,
+  type MarketplaceSkillItem,
+  type MarketplaceTier,
   type Rule,
   type Skill,
   type SkillCapId,
@@ -32,6 +50,8 @@ import {
 import { i18n } from '../i18n';
 import { Collapsible } from './Collapsible';
 import { confirmDialog } from './ConfirmDialog';
+import { InfoTip } from './InfoTip';
+import { Segmented } from './Segmented';
 import {
   MOTION_EASE,
   REDUCED_FADE_MS,
@@ -134,6 +154,22 @@ function openExternalUrl(url: string) {
   void call(window.collate.app.openExternal({ url })).catch(useApp.getState().setError);
 }
 
+function openMarketplaceExternalUrl(url: string) {
+  if (!/^https:\/\//i.test(url)) return;
+  void call(window.collate.app.openExternal({ url })).catch(useApp.getState().setError);
+}
+
+function formatPinnedRefLabel(skill: Skill): string {
+  if (skill.gitRef) {
+    return skill.gitRef.length === 40 && /^[0-9a-f]{40}$/i.test(skill.gitRef)
+      ? `#${skill.gitRef.slice(0, 7)}`
+      : skill.gitRef;
+  }
+  if (skill.commitSha) return `#${skill.commitSha}`;
+  if (skill.pinnedCommitSha) return `#${skill.pinnedCommitSha.slice(0, 7)}`;
+  return '';
+}
+
 function shortGitLabel(skill: Skill): string {
   const raw = skill.origin || skill.gitUrl || '';
   return raw.replace(/^https?:\/\/(www\.)?/i, '');
@@ -176,6 +212,7 @@ function SkillCard({
   skill,
   busy,
   pulling,
+  highlighted,
   onToggle,
   onRemove,
   onEdit,
@@ -184,6 +221,7 @@ function SkillCard({
   skill: Skill;
   busy: boolean;
   pulling: boolean;
+  highlighted?: boolean;
   onToggle: () => void;
   onRemove: () => void;
   onEdit: () => void;
@@ -192,6 +230,7 @@ function SkillCard({
   const { t } = useTranslation(['settings', 'common']);
   const isCustom = skill.source === 'custom';
   const isGit = skill.source === 'git';
+  const isPinned = Boolean(skill.pinnedCommitSha);
   const gitHref = skill.origin?.startsWith('http') ? skill.origin : skill.gitUrl;
   const normalizedCaps = skill.caps.map((c) => normalizeSkillCap(c));
   const warn =
@@ -202,14 +241,32 @@ function SkillCard({
       ? t('settings:skills.warnReadonlyBoundary')
       : '';
   const sourceLabel = t(`settings:skills.sources.${skill.source}`, { defaultValue: skill.source });
+  const tierBadge =
+    skill.catalogTier === 'official'
+      ? t('settings:skills.tierBadges.official')
+      : skill.catalogTier === 'community'
+        ? t('settings:skills.tierBadges.community')
+        : null;
+  const pinnedLabel = isPinned ? formatPinnedRefLabel(skill) : '';
+  const versionBadge = formatCatalogVersion(skill.catalogVersion);
   return (
-    <div className={`skill ${!skill.enabled ? 'is-disabled' : ''}`} data-skill-card={skill.id}>
+    <div
+      className={`skill ${!skill.enabled ? 'is-disabled' : ''} ${highlighted ? 'is-highlight' : ''}`.trim()}
+      data-skill-card={skill.id}
+    >
       <div className="skill-top">
         <span className="skill-ic">
-          <ShieldCheck size={15} />
+          {skill.catalogTier === 'official' ? <Sparkles size={15} /> : <ShieldCheck size={15} />}
         </span>
         <span className="skill-name">{skill.name}</span>
-        <span className="src">{sourceLabel}</span>
+        {tierBadge ? (
+          <span className={`src ${skill.catalogTier === 'official' ? 'is-official' : ''}`.trim()}>
+            {tierBadge}
+          </span>
+        ) : (
+          <span className="src">{sourceLabel}</span>
+        )}
+        {versionBadge && <span className="src mono">{versionBadge}</span>}
         {skill.commitSha && <span className="src mono">#{skill.commitSha}</span>}
         <span className="spacer" />
         <button
@@ -264,16 +321,152 @@ function SkillCard({
           <Edit3 size={12} />
           {t('common:actions.edit')}
         </button>
-        {onPull && (
-          <button className="btn small" disabled={busy} onClick={onPull}>
-            <RefreshCw size={12} className={pulling ? 'spin' : ''} />
-            {pulling ? t('settings:skills.pulling') : t('settings:skills.pullUpdate')}
-          </button>
+        {isPinned ? (
+          <span className="skill-pinned-pill mono">
+            <Lock size={11} />
+            {t('settings:skills.pinnedBadge', { ref: pinnedLabel })}
+          </span>
+        ) : (
+          onPull && (
+            <button className="btn small" disabled={busy} onClick={onPull}>
+              <RefreshCw size={12} className={pulling ? 'spin' : ''} />
+              {pulling ? t('settings:skills.pulling') : t('settings:skills.pullUpdate')}
+            </button>
+          )
         )}
         <span className="spacer" />
         <button className="btn small danger" disabled={busy} onClick={onRemove}>
           <Trash2 size={12} /> {t('common:actions.remove')}
         </button>
+      </div>
+    </div>
+  );
+}
+
+function MarketplaceSkillCard({
+  item,
+  installed,
+  installing,
+  hasGit,
+  appVersion,
+  onInstall,
+  onManage,
+  onSelectTag,
+}: {
+  item: MarketplaceSkillItem;
+  installed?: Skill;
+  installing: boolean;
+  hasGit: boolean;
+  appVersion?: string;
+  onInstall: (item: MarketplaceSkillItem) => void;
+  onManage: (skill: Skill) => void;
+  onSelectTag: (tag: string) => void;
+}) {
+  const { t } = useTranslation('settings');
+  const resolvedLocale = useApp((s) => s.resolvedLocale);
+  const name = resolveLocalizedText(item.name, resolvedLocale) || item.id;
+  const description = resolveLocalizedText(item.description, resolvedLocale);
+  const compatible = isMinAppVersionSatisfied(item.minAppVersion, appVersion);
+  const normalizedCaps = item.caps.map((c) => normalizeSkillCap(c));
+  const hasBoundaryCaps =
+    normalizedCaps.includes('bash') || normalizedCaps.includes('write') || normalizedCaps.includes('sandbox');
+  const sep = resolvedLocale === 'en' ? ', ' : '、';
+  const sourceHref = item.homepage || item.gitUrl;
+
+  const translateTag = (tag: string) =>
+    isControlledMarketplaceTag(tag) ? t(`skills.marketplace.tags.${tag}`) : tag;
+  const versionBadge = formatCatalogVersion(item.version);
+
+  return (
+    <div className="skill mp-card" data-marketplace-card={item.id}>
+      <div className="skill-top">
+        <span className="skill-ic">
+          {item.tier === 'official' ? <Sparkles size={15} /> : <ShieldCheck size={15} />}
+        </span>
+        <span className="skill-name">{name}</span>
+        <span className={`src ${item.tier === 'official' ? 'is-official' : ''}`.trim()}>
+          {item.tier === 'official'
+            ? t('skills.marketplace.tierOfficial')
+            : t('skills.marketplace.tierCommunity')}
+        </span>
+        {versionBadge && <span className="src mono">{versionBadge}</span>}
+        <span className="spacer" />
+        <span className="mp-meta">
+          <span>{item.author}</span>
+          <span className="mp-meta-sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="mono">{item.license}</span>
+        </span>
+      </div>
+      {description && <div className="skill-desc">{description}</div>}
+      <div className="mp-chip-row">
+        {item.tags.map((tag) => (
+          <button key={tag} type="button" className="mp-tag" onClick={() => onSelectTag(tag)}>
+            {translateTag(tag)}
+          </button>
+        ))}
+        <CapChips caps={item.caps} />
+      </div>
+      {item.requires.length > 0 ? (
+        <div className="skill-warn">
+          <AlertTriangle size={12} />
+          <span>
+            {t('skills.marketplace.readonlyNoticeWithRequires', {
+              tools: item.requires.join(sep),
+            })}
+          </span>
+        </div>
+      ) : (
+        hasBoundaryCaps && (
+          <div className="skill-warn">
+            <AlertTriangle size={12} />
+            <span>{t('skills.marketplace.readonlyNotice')}</span>
+          </div>
+        )
+      )}
+      <div className="skill-acts mp-acts">
+        <button
+          type="button"
+          className="btn small ghost"
+          onClick={() => openMarketplaceExternalUrl(sourceHref)}
+        >
+          <ExternalLink size={12} />
+          {t('skills.marketplace.viewSource')}
+        </button>
+        <span className="spacer" />
+        {installing ? (
+          <button type="button" className="btn small primary" disabled>
+            <span className="spinner sm" />
+            {t('skills.marketplace.installing')}
+          </button>
+        ) : installed ? (
+          <div className="mp-installed-group">
+            <span className={`mp-status ${installed.enabled ? 'ok' : 'muted'}`}>
+              {installed.enabled && <Check size={11} />}
+              {installed.enabled
+                ? t('skills.marketplace.installedBadge')
+                : t('skills.marketplace.disabledBadge')}
+            </span>
+            <button type="button" className="btn small" onClick={() => onManage(installed)}>
+              {t('skills.marketplace.manageBtn')}
+            </button>
+          </div>
+        ) : !compatible && item.minAppVersion ? (
+          <button type="button" className="btn small" disabled>
+            {t('skills.marketplace.requiresNewerApp', { version: item.minAppVersion })}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn small primary"
+            disabled={!hasGit}
+            onClick={() => onInstall(item)}
+          >
+            <Download size={12} />
+            {t('skills.marketplace.installBtn')}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -287,13 +480,25 @@ type EditorMode =
 
 type MorphPhase = 'list' | 'opening' | 'open' | 'closing';
 
-export function SkillsSettings() {
+type SkillsView = 'installed' | 'marketplace';
+
+export function SkillsSettings({ onOpenGitSettings }: { onOpenGitSettings?: () => void } = {}) {
   const { t } = useTranslation(['settings', 'common']);
   const skills = useApp((s) => s.skills);
+  const capabilities = useApp((s) => s.capabilities);
+  const marketplaceCatalog = useApp((s) => s.marketplaceCatalog);
+  const marketplaceLoading = useApp((s) => s.marketplaceLoading);
+  const marketplaceRefreshing = useApp((s) => s.marketplaceRefreshing);
+  const installingCatalogIds = useApp((s) => s.installingCatalogIds);
   const resolvedLocale = useApp((s) => s.resolvedLocale);
   const aiLanguage = useApp((s) => s.aiLanguage);
   const aiLocale = resolveAiLocale(aiLanguage, resolvedLocale);
 
+  const [view, setView] = useState<SkillsView>('installed');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [tierFilter, setTierFilter] = useState<'all' | MarketplaceTier>('all');
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [highlightSkillId, setHighlightSkillId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pullingId, setPullingId] = useState<string | null>(null);
   const [showGit, setShowGit] = useState(false);
@@ -333,6 +538,102 @@ export function SkillsSettings() {
         setReviewRule(rule);
       })
       .catch((e) => useApp.getState().setError(e));
+  }, []);
+
+  useEffect(() => {
+    if (view !== 'marketplace') return;
+    void useApp
+      .getState()
+      .loadMarketplace()
+      .catch((e) => useApp.getState().setError(e));
+  }, [view]);
+
+  useEffect(() => {
+    if (view !== 'installed' || !highlightSkillId) return;
+    let rafId = 0;
+    const timer = window.setTimeout(() => {
+      setHighlightSkillId(null);
+    }, 1800);
+    rafId = window.requestAnimationFrame(() => {
+      const cardEl = stageRef.current?.querySelector<HTMLElement>(
+        `[data-skill-card="${escapeAttr(highlightSkillId)}"]`,
+      );
+      cardEl?.scrollIntoView({
+        block: 'nearest',
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timer);
+    };
+  }, [view, highlightSkillId]);
+
+  const switchView = useCallback((nextView: SkillsView) => {
+    setView(nextView);
+    const scrollEl = stageRef.current?.closest<HTMLElement>('.settings-body') ?? null;
+    if (scrollEl) scrollEl.scrollTop = 0;
+  }, []);
+
+  const translateMarketplaceTag = useCallback(
+    (tag: string) => (isControlledMarketplaceTag(tag) ? t(`settings:skills.marketplace.tags.${tag}`) : tag),
+    [t],
+  );
+
+  const marketplaceItems = useMemo(() => marketplaceCatalog?.items ?? [], [marketplaceCatalog]);
+  const availableTags = useMemo(() => extractMarketplaceTags(marketplaceItems), [marketplaceItems]);
+
+  useEffect(() => {
+    if (tagFilter && !availableTags.includes(tagFilter)) {
+      setTagFilter(null);
+    }
+  }, [availableTags, tagFilter]);
+  const filteredMarketplaceItems = useMemo(
+    () =>
+      filterMarketplaceItems(marketplaceItems, {
+        query: searchQuery,
+        tier: tierFilter,
+        tag: tagFilter,
+        locale: resolvedLocale,
+        translateTag: translateMarketplaceTag,
+      }),
+    [marketplaceItems, searchQuery, tierFilter, tagFilter, resolvedLocale, translateMarketplaceTag],
+  );
+
+  const handleInstallMarketplaceItem = useCallback(
+    (item: MarketplaceSkillItem) => {
+      if (item.tier === 'community') {
+        const displayName = resolveLocalizedText(item.name, resolvedLocale) || item.id;
+        const pinnedRef = formatMarketplacePinnedRef(item);
+        void confirmDialog({
+          title: t('settings:skills.marketplace.communityConfirmTitle', { name: displayName }),
+          message: t('settings:skills.marketplace.communityConfirmMessage', {
+            repo: item.gitUrl,
+            ref: pinnedRef,
+            license: item.license,
+          }),
+          confirmLabel: t('settings:skills.marketplace.communityConfirmBtn'),
+          tone: 'warning',
+        }).then((ok) => {
+          if (!ok) return;
+          void useApp
+            .getState()
+            .installMarketplaceSkill(item.id)
+            .catch(() => {});
+        });
+        return;
+      }
+      void useApp
+        .getState()
+        .installMarketplaceSkill(item.id)
+        .catch(() => {});
+    },
+    [resolvedLocale, t],
+  );
+
+  const handleManageInstalled = useCallback((skill: Skill) => {
+    setHighlightSkillId(skill.id);
+    setView('installed');
   }, []);
 
   useEffect(() => {
@@ -818,8 +1119,17 @@ export function SkillsSettings() {
 
     const { skill } = mode;
     const isGit = skill.source === 'git';
+    const isPinned = Boolean(skill.pinnedCommitSha);
     const gitHref = skill.origin?.startsWith('http') ? skill.origin : skill.gitUrl;
     const sourceLabel = t(`settings:skills.sources.${skill.source}`, { defaultValue: skill.source });
+    const tierBadge =
+      skill.catalogTier === 'official'
+        ? t('settings:skills.tierBadges.official')
+        : skill.catalogTier === 'community'
+          ? t('settings:skills.tierBadges.community')
+          : null;
+    const pinnedLabel = isPinned ? formatPinnedRefLabel(skill) : '';
+    const versionBadge = formatCatalogVersion(skill.catalogVersion);
     return (
       <>
         <div className="skill-editor-head">
@@ -828,10 +1138,37 @@ export function SkillsSettings() {
             {t('settings:skills.backToList')}
           </button>
           <span className="set-title">{skill.name}</span>
-          <span className="src">{sourceLabel}</span>
+          {tierBadge ? (
+            <span className={`src ${skill.catalogTier === 'official' ? 'is-official' : ''}`.trim()}>
+              {tierBadge}
+            </span>
+          ) : (
+            <span className="src">{sourceLabel}</span>
+          )}
+          {versionBadge && <span className="src mono">{versionBadge}</span>}
           {skill.commitSha && <span className="src mono">#{skill.commitSha}</span>}
         </div>
         <div className="skill-editor-body">
+          {skill.catalogId && (
+            <div className="skill-catalog-id-row">
+              <span className="skill-catalog-id-label">{t('settings:skills.catalogIdLabel')}</span>
+              <code className="skill-catalog-id-code mono">{skill.catalogId}</code>
+              <button
+                type="button"
+                className="btn small ghost"
+                onClick={() => {
+                  void call(window.collate.app.copy({ text: skill.catalogId! }))
+                    .then(() => {
+                      useApp.getState().notify('success', t('settings:skills.catalogIdCopiedToast'));
+                    })
+                    .catch(useApp.getState().setError);
+                }}
+              >
+                <Copy size={11} />
+                {t('settings:skills.copyCatalogId')}
+              </button>
+            </div>
+          )}
           {isGit && gitHref && (
             <div className="skill-origin-row">
               <Github size={12} />
@@ -886,11 +1223,17 @@ export function SkillsSettings() {
               <Save size={13} />
               {t('settings:skills.saveChanges')}
             </button>
-            {isGit && (
+            {isGit && !isPinned && (
               <button className="btn" disabled={busy} onClick={() => void pullExisting(skill)}>
                 <RefreshCw size={13} className={pullingId === skill.id ? 'spin' : ''} />
                 {t('settings:skills.pullUpdate')}
               </button>
+            )}
+            {isPinned && (
+              <span className="skill-pinned-pill mono">
+                <Lock size={11} />
+                {t('settings:skills.pinnedBadge', { ref: pinnedLabel })}
+              </span>
             )}
             {(skill.customName || skill.customDescription) && skill.source !== 'custom' && (
               <button
@@ -919,101 +1262,322 @@ export function SkillsSettings() {
     );
   }
 
+  const hasGit = Boolean(capabilities?.git);
+  const hasActiveMarketplaceFilter =
+    searchQuery.trim().length > 0 || tierFilter !== 'all' || tagFilter !== null;
+
   return (
     <div ref={stageRef} className="skills-stage">
       <div className="settings-application skills-page" hidden={!showList} inert={phase !== 'list'}>
-        <div className="import-bar">
-          <button
-            className="btn small primary"
-            data-skill-card="create"
-            disabled={busy}
-            onClick={() => {
-              setEditName('');
-              setEditDesc('');
-              setEditContent('');
-              openEditor({ kind: 'create' }, 'create');
-            }}
-          >
-            <Plus size={12} /> {t('settings:skills.newRuleSkill')}
-          </button>
-          <button
-            className="btn small"
-            aria-expanded={showGit}
-            aria-controls={showGit ? gitImportId : undefined}
-            disabled={busy}
-            onClick={() => setShowGit((v) => !v)}
-          >
-            <Github size={12} /> {t('settings:skills.importGit')}
-          </button>
-          <button className="btn small" disabled={busy} onClick={() => importSource('zip')}>
-            <Archive size={12} /> {t('settings:skills.importZip')}
-          </button>
-          <button className="btn small" disabled={busy} onClick={() => importSource('folder')}>
-            <FolderOpen size={12} /> {t('settings:skills.importFolder')}
-          </button>
-        </div>
-        <Collapsible open={showGit} id={gitImportId}>
-          <div className="git-row">
-            <input
-              placeholder={t('settings:skills.gitUrlPlaceholder')}
-              value={gitUrl}
-              onChange={(e) => setGitUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && gitUrl.trim()) importGit();
-              }}
-            />
-            <input
-              className="git-sub-input"
-              placeholder={t('settings:skills.gitSubpathPlaceholder')}
-              value={gitSub}
-              onChange={(e) => setGitSub(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && gitUrl.trim()) importGit();
-              }}
-            />
-            <button className="btn small primary" disabled={busy || !gitUrl.trim()} onClick={importGit}>
-              {t('settings:skills.pullImport')}
+        <div className="skills-view-bar">
+          <Segmented role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === 'installed'}
+              className={view === 'installed' ? 'active' : ''}
+              onClick={() => switchView('installed')}
+            >
+              {t('settings:skills.marketplace.tabInstalled', { count: skills.length })}
             </button>
-          </div>
-        </Collapsible>
-        {busy && !pullingId && (
-          <div className="side-empty side-loading">
-            <span className="spinner sm" />
-            {t('common:actions.processing')}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === 'marketplace'}
+              className={view === 'marketplace' ? 'active' : ''}
+              onClick={() => switchView('marketplace')}
+            >
+              <Sparkles size={12} />
+              {t('settings:skills.marketplace.tabMarketplace')}
+            </button>
+          </Segmented>
+          <InfoTip text={t('settings:skills.marketplace.readonlyInfoTip')} />
+          <span className="spacer" />
+          {view === 'marketplace' && marketplaceCatalog?.updatedAt && (
+            <span className="mp-updated-hint">
+              {t('settings:skills.marketplace.sourceUpdated', {
+                time: dateTime(marketplaceCatalog.updatedAt),
+              })}
+            </span>
+          )}
+        </div>
+
+        {view === 'installed' ? (
+          <>
+            <div className="import-bar">
+              <button
+                className="btn small primary"
+                data-skill-card="create"
+                disabled={busy}
+                onClick={() => {
+                  setEditName('');
+                  setEditDesc('');
+                  setEditContent('');
+                  openEditor({ kind: 'create' }, 'create');
+                }}
+              >
+                <Plus size={12} /> {t('settings:skills.newRuleSkill')}
+              </button>
+              <button
+                className="btn small"
+                aria-expanded={showGit}
+                aria-controls={showGit ? gitImportId : undefined}
+                disabled={busy}
+                onClick={() => setShowGit((v) => !v)}
+              >
+                <Github size={12} /> {t('settings:skills.importGit')}
+              </button>
+              <button className="btn small" disabled={busy} onClick={() => importSource('zip')}>
+                <Archive size={12} /> {t('settings:skills.importZip')}
+              </button>
+              <button className="btn small" disabled={busy} onClick={() => importSource('folder')}>
+                <FolderOpen size={12} /> {t('settings:skills.importFolder')}
+              </button>
+            </div>
+            <Collapsible open={showGit} id={gitImportId}>
+              <div className="git-row">
+                <input
+                  placeholder={t('settings:skills.gitUrlPlaceholder')}
+                  value={gitUrl}
+                  onChange={(e) => setGitUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && gitUrl.trim()) importGit();
+                  }}
+                />
+                <input
+                  className="git-sub-input"
+                  placeholder={t('settings:skills.gitSubpathPlaceholder')}
+                  value={gitSub}
+                  onChange={(e) => setGitSub(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && gitUrl.trim()) importGit();
+                  }}
+                />
+                <button className="btn small primary" disabled={busy || !gitUrl.trim()} onClick={importGit}>
+                  {t('settings:skills.pullImport')}
+                </button>
+              </div>
+            </Collapsible>
+            {busy && !pullingId && (
+              <div className="side-empty side-loading">
+                <span className="spinner sm" />
+                {t('common:actions.processing')}
+              </div>
+            )}
+            <BuiltinDefaultCard
+              template={builtinTemplate}
+              onEdit={() => {
+                setEditContent(builtinTemplate);
+                openEditor({ kind: 'builtin' }, 'builtin');
+              }}
+            />
+            {skills.map((skill) => (
+              <SkillCard
+                key={skill.id}
+                skill={skill}
+                busy={busy}
+                pulling={pullingId === skill.id}
+                highlighted={highlightSkillId === skill.id}
+                onToggle={() => void run(() => useApp.getState().toggleSkill(skill.id, !skill.enabled))}
+                onEdit={() => void openEditSkill(skill)}
+                onPull={
+                  skill.source === 'git' && !skill.pinnedCommitSha
+                    ? () => void pullExisting(skill)
+                    : undefined
+                }
+                onRemove={() => {
+                  void confirmDialog({
+                    title: t('common:actions.remove'),
+                    message: t('settings:skills.removeConfirm', { name: skill.name }),
+                    confirmLabel: t('common:actions.remove'),
+                    tone: 'danger',
+                  }).then((ok) => {
+                    if (!ok) return;
+                    void run(async () => {
+                      await useApp.getState().removeSkill(skill.id);
+                      useApp.getState().notify('success', t('settings:skills.removedToast'));
+                    });
+                  });
+                }}
+              />
+            ))}
+          </>
+        ) : (
+          <div className="mp-view">
+            {!hasGit && (
+              <div className="mp-banner warn">
+                <AlertTriangle size={14} />
+                <div className="mp-banner-body">
+                  <strong>{t('settings:skills.marketplace.gitRequiredTitle')}</strong>
+                  <span>{t('settings:skills.marketplace.gitRequiredDesc')}</span>
+                </div>
+                {onOpenGitSettings && (
+                  <button type="button" className="btn small" onClick={onOpenGitSettings}>
+                    {t('settings:skills.marketplace.openGitSettings')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {marketplaceCatalog?.warningCode && (
+              <div className="mp-banner info">
+                <AlertTriangle size={14} />
+                <div className="mp-banner-body">
+                  <span>{t(`settings:skills.marketplace.warnings.${marketplaceCatalog.warningCode}`)}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={marketplaceRefreshing}
+                  onClick={() =>
+                    void useApp
+                      .getState()
+                      .loadMarketplace({ forceRefresh: true })
+                      .catch((e) => useApp.getState().setError(e))
+                  }
+                >
+                  <RefreshCw size={12} className={marketplaceRefreshing ? 'spin' : ''} />
+                  {t('settings:skills.marketplace.retryBtn')}
+                </button>
+              </div>
+            )}
+
+            <div className="mp-toolbar">
+              <div className="mp-search">
+                <Search size={13} className="mp-search-ic" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && searchQuery) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setSearchQuery('');
+                    }
+                  }}
+                  placeholder={t('settings:skills.marketplace.searchPlaceholder')}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="mp-search-clear"
+                    aria-label={t('settings:skills.marketplace.clearSearchAria')}
+                    onClick={() => setSearchQuery('')}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
+              <Segmented className="compact">
+                <button
+                  type="button"
+                  className={tierFilter === 'all' ? 'active' : ''}
+                  onClick={() => setTierFilter('all')}
+                >
+                  {t('settings:skills.marketplace.filterAll')}
+                </button>
+                <button
+                  type="button"
+                  className={tierFilter === 'official' ? 'active' : ''}
+                  onClick={() => setTierFilter('official')}
+                >
+                  {t('settings:skills.marketplace.filterOfficial')}
+                </button>
+                <button
+                  type="button"
+                  className={tierFilter === 'community' ? 'active' : ''}
+                  onClick={() => setTierFilter('community')}
+                >
+                  {t('settings:skills.marketplace.filterCommunity')}
+                </button>
+              </Segmented>
+
+              <button
+                type="button"
+                className="btn small"
+                disabled={marketplaceRefreshing}
+                onClick={() =>
+                  void useApp
+                    .getState()
+                    .loadMarketplace({ forceRefresh: true })
+                    .catch((e) => useApp.getState().setError(e))
+                }
+              >
+                <RefreshCw size={12} className={marketplaceRefreshing ? 'spin' : ''} />
+                {marketplaceRefreshing
+                  ? t('settings:skills.marketplace.refreshing')
+                  : t('settings:skills.marketplace.refreshBtn')}
+              </button>
+            </div>
+
+            {availableTags.length > 0 && (
+              <div className="mp-tags-bar">
+                <button
+                  type="button"
+                  className={`mp-tag-pill ${tagFilter === null ? 'active' : ''}`.trim()}
+                  onClick={() => setTagFilter(null)}
+                >
+                  {t('settings:skills.marketplace.allTags')}
+                </button>
+                {availableTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`mp-tag-pill ${tagFilter === tag ? 'active' : ''}`.trim()}
+                    onClick={() => setTagFilter((prev) => (prev === tag ? null : tag))}
+                  >
+                    {translateMarketplaceTag(tag)}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {(marketplaceLoading && !marketplaceCatalog) ||
+            (marketplaceRefreshing && marketplaceItems.length === 0) ? (
+              <div className="side-empty side-loading">
+                <span className="spinner sm" />
+                {t('settings:skills.marketplace.loading')}
+              </div>
+            ) : marketplaceItems.length === 0 ? (
+              <div className="mp-empty">{t('settings:skills.marketplace.emptyCatalog')}</div>
+            ) : filteredMarketplaceItems.length === 0 ? (
+              <div className="mp-empty">
+                <span>{t('settings:skills.marketplace.emptyFiltered')}</span>
+                {hasActiveMarketplaceFilter && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setTierFilter('all');
+                      setTagFilter(null);
+                    }}
+                  >
+                    {t('settings:skills.marketplace.resetFilters')}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="mp-list">
+                {filteredMarketplaceItems.map((item) => (
+                  <MarketplaceSkillCard
+                    key={item.id}
+                    item={item}
+                    installed={findInstalledMarketplaceSkill(skills, item)}
+                    installing={Boolean(installingCatalogIds[item.id])}
+                    hasGit={hasGit}
+                    appVersion={capabilities?.version}
+                    onInstall={handleInstallMarketplaceItem}
+                    onManage={handleManageInstalled}
+                    onSelectTag={(tag) => setTagFilter((prev) => (prev === tag ? null : tag))}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         )}
-        <BuiltinDefaultCard
-          template={builtinTemplate}
-          onEdit={() => {
-            setEditContent(builtinTemplate);
-            openEditor({ kind: 'builtin' }, 'builtin');
-          }}
-        />
-        {skills.map((skill) => (
-          <SkillCard
-            key={skill.id}
-            skill={skill}
-            busy={busy}
-            pulling={pullingId === skill.id}
-            onToggle={() => void run(() => useApp.getState().toggleSkill(skill.id, !skill.enabled))}
-            onEdit={() => void openEditSkill(skill)}
-            onPull={skill.source === 'git' ? () => void pullExisting(skill) : undefined}
-            onRemove={() => {
-              void confirmDialog({
-                title: t('common:actions.remove'),
-                message: t('settings:skills.removeConfirm', { name: skill.name }),
-                confirmLabel: t('common:actions.remove'),
-                tone: 'danger',
-              }).then((ok) => {
-                if (!ok) return;
-                void run(async () => {
-                  await useApp.getState().removeSkill(skill.id);
-                  useApp.getState().notify('success', t('settings:skills.removedToast'));
-                });
-              });
-            }}
-          />
-        ))}
       </div>
 
       {activeEditor && activeEditor.kind !== 'none' && (
