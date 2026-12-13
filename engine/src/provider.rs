@@ -1109,6 +1109,8 @@ pub struct CompleteOptions {
     pub max_wire_bytes: Option<usize>,
     pub idle_timeout_ms: Option<u64>,
     pub total_timeout_ms: Option<u64>,
+    pub rate_limit_max_retries: Option<u32>,
+    pub rate_limit_max_wait_ms: Option<u64>,
     pub on_retry: Option<RetryNoticeCallback>,
     pub request_gate: Option<RequestGate>,
     pub request_priority: RequestPriority,
@@ -1304,6 +1306,7 @@ pub fn is_excluded(path: &str, patterns: &[String]) -> bool {
 }
 
 /// 增量 UTF-8 与 SSE 分帧解码器：正确处理跨网络包截断的多字节 UTF-8 与 CRLF/LF 分隔。
+#[derive(Default)]
 pub struct SseDecoder {
     utf8_buf: Vec<u8>,
     pending: String,
@@ -2720,10 +2723,16 @@ where
                             collate_error("RATE_LIMITED", "provider.quotaExhaustedGeneric", &[])
                         });
                     }
+                    let effective_rl_max_retries = options
+                        .rate_limit_max_retries
+                        .unwrap_or(RATE_LIMIT_MAX_RETRIES);
+                    let effective_rl_max_wait_ms = options
+                        .rate_limit_max_wait_ms
+                        .unwrap_or(RATE_LIMIT_MAX_WAIT_MS);
                     let authoritative_delay_ms =
                         header_delay.authoritative_ms.or(body_info.retry_delay_ms);
                     if let Some(wait_ms) = authoritative_delay_ms
-                        && wait_ms > RATE_LIMIT_MAX_WAIT_MS
+                        && wait_ms > effective_rl_max_wait_ms
                     {
                         if let Some(p) = permit.take() {
                             p.mark_throttled(wait_ms.min(PROTECTIVE_COOLDOWN_MAX_MS));
@@ -2743,13 +2752,14 @@ where
                             )
                         });
                     }
-                    if rate_limit_retries < RATE_LIMIT_MAX_RETRIES {
+                    if rate_limit_retries < effective_rl_max_retries {
                         let hint_delay_ms = header_delay
                             .hint_ms
-                            .filter(|&ms| ms <= RATE_LIMIT_MAX_WAIT_MS);
+                            .filter(|&ms| ms <= effective_rl_max_wait_ms);
                         let delay = authoritative_delay_ms
                             .or(hint_delay_ms)
-                            .unwrap_or_else(|| rate_limit_backoff_ms(rate_limit_retries));
+                            .unwrap_or_else(|| rate_limit_backoff_ms(rate_limit_retries))
+                            .min(effective_rl_max_wait_ms);
                         if retry_delay_fits(delay, deadline) {
                             // 退避前立即释放槽位、通知桶降档并开启共享冷却，避免同桶惊群撞限流。
                             if let Some(p) = permit.take() {
@@ -2760,7 +2770,7 @@ where
                                 cb.notify(RetryNotice {
                                     status: 429,
                                     attempt: rate_limit_retries,
-                                    max_retries: RATE_LIMIT_MAX_RETRIES,
+                                    max_retries: effective_rl_max_retries,
                                     delay_ms: delay,
                                 });
                             }

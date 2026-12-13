@@ -87,13 +87,46 @@ export interface ReportTargetItem {
   targetKind?: CodebaseTargetKind | null;
   commitOid: string | null;
   commitSubject: string | null;
+  baseRef?: string | null;
+  mergeBaseOid?: string | null;
   fileCount: number;
   source?: 'working' | 'head';
   paths?: string[];
 }
+export type ReportTargetKind = 'staged' | 'commit' | 'codebase' | 'working-tree' | 'range';
 export interface ReportTargetMeta {
-  kind: 'staged' | 'commit' | 'codebase';
+  kind: ReportTargetKind;
   items: ReportTargetItem[];
+}
+export type ReportTrigger = 'desktop' | 'cli' | 'mcp' | 'hook';
+export interface SeverityCounts {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+}
+export interface TrustedRepositoryRecord {
+  commonDirIdentity: string;
+  displayPath: string;
+  source: string;
+  createdAt: string;
+}
+export interface CliHostIntegrationSummary {
+  claudeCode: boolean;
+  cursor: boolean;
+  codex: boolean;
+}
+export interface CliInstallStatus {
+  installed: boolean;
+  installState?: 'installed' | 'not_installed' | 'conflict';
+  bundledAvailable: boolean;
+  bundledPath: string | null;
+  installPath: string;
+  inPath: boolean;
+  pathEntry: string;
+  version: string;
+  platform: string;
+  hosts: CliHostIntegrationSummary;
 }
 export interface ReportReadFile {
   repoId: string;
@@ -131,6 +164,7 @@ export interface ReportSummary {
   reviewId: string;
   workspaceId: string;
   createdAt: string;
+  trigger?: ReportTrigger;
   coverage: Coverage;
   metadata?: Record<string, unknown>;
 }
@@ -150,6 +184,7 @@ export interface StorageGcStats {
   drafts: number;
   decisions: number;
   sessions: number;
+  hookReports?: number;
 }
 export interface ReviewOrchestrationState {
   mode: 'multi';
@@ -200,6 +235,7 @@ export interface Task {
   toolCalls?: number;
   elapsedMs?: number;
   resumable?: boolean;
+  external?: boolean;
   orchestration?: ReviewOrchestrationState;
 }
 export type SkillSource = 'folder' | 'zip' | 'git' | 'builtin' | 'custom';

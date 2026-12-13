@@ -17,6 +17,7 @@ CREATE TABLE workspaces (
   root_identity TEXT NOT NULL UNIQUE,
   availability TEXT NOT NULL DEFAULT 'available'
     CHECK(availability IN ('available','missing','denied')),
+  origin TEXT NOT NULL DEFAULT 'user' CHECK(origin IN ('user','cli')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   forgotten_at TEXT
@@ -147,12 +148,16 @@ CREATE TABLE review_sessions (
   context_manifest_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(context_manifest_json)),
   coverage_json TEXT CHECK(coverage_json IS NULL OR json_valid(coverage_json)),
   last_error_json TEXT CHECK(last_error_json IS NULL OR json_valid(last_error_json)),
+  owner_session TEXT,
+  progress_json TEXT CHECK(progress_json IS NULL OR json_valid(progress_json)),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   finished_at TEXT
 );
 CREATE INDEX review_sessions_workspace_time ON review_sessions(workspace_id,created_at DESC,id);
 CREATE INDEX review_sessions_state ON review_sessions(state);
+CREATE INDEX review_sessions_owner ON review_sessions(owner_session)
+  WHERE state IN ('queued','preparing','running','finalizing','cancel_requested');
 CREATE TABLE review_snapshots (
   review_id TEXT NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
   snapshot_id TEXT NOT NULL,
@@ -183,9 +188,11 @@ CREATE TABLE reports (
   markdown_hash TEXT NOT NULL CHECK(length(markdown_hash)=64),
   coverage_json TEXT NOT NULL CHECK(json_valid(coverage_json)),
   metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)),
+  trigger TEXT NOT NULL DEFAULT 'desktop' CHECK(trigger IN ('desktop','cli','mcp','hook')),
   created_at TEXT NOT NULL
 );
 CREATE INDEX reports_time ON reports(created_at DESC,id);
+CREATE INDEX reports_trigger_time ON reports(trigger,created_at DESC,id);
 CREATE TABLE scope_decisions (
   id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
@@ -238,10 +245,13 @@ CREATE TABLE executor_runs (
   error_json TEXT CHECK(error_json IS NULL OR json_valid(error_json)),
   partial_output_relpath TEXT,
   output_manifest_json TEXT CHECK(output_manifest_json IS NULL OR json_valid(output_manifest_json)),
+  owner_session TEXT,
   created_at TEXT NOT NULL,
   finished_at TEXT,
   UNIQUE(task_id,attempt_number)
 );
+CREATE INDEX executor_runs_owner ON executor_runs(owner_session)
+  WHERE state IN ('queued','running','cancel_requested');
 CREATE TABLE operation_batches (
   id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
@@ -270,6 +280,7 @@ CREATE TABLE git_operations (
   remote_name TEXT,
   target_ref TEXT,
   error_json TEXT CHECK(error_json IS NULL OR json_valid(error_json)),
+  owner_session TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   finished_at TEXT,
@@ -279,11 +290,20 @@ CREATE INDEX operations_repo_time ON git_operations(repo_id,created_at DESC,id);
 CREATE INDEX operations_state ON git_operations(state);
 CREATE INDEX operations_batch ON git_operations(batch_id);
 CREATE INDEX operations_snapshot ON git_operations(snapshot_id);
+CREATE INDEX git_operations_owner ON git_operations(owner_session)
+  WHERE state IN ('prepared','queued','validating','executing','committing','pushing','cancel_requested');
 CREATE TABLE workspace_ui_state (
   workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
   value_json TEXT NOT NULL CHECK(json_valid(value_json)),
   version INTEGER NOT NULL DEFAULT 1 CHECK(version>0),
   updated_at TEXT NOT NULL
+);
+-- 仓库级信任授权表（按 Git common_dir_identity 绑定，绝不存于仓库内）。
+CREATE TABLE trusted_repositories (
+  common_dir_identity TEXT PRIMARY KEY,
+  display_path TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('cli-trust','project-integrate','desktop')),
+  created_at TEXT NOT NULL
 );
 
 -- service 还需要在一个事务中校验范围一致、任务终态与规则 kind。

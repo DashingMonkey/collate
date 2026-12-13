@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "src-tauri"]
+members = ["core", "engine", "cli", "src-tauri"]
 
 [profile.release]
 lto = true

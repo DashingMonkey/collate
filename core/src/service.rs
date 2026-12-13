@@ -1,8 +1,9 @@
 use crate::{
     error::{AppError, Result, invalid, invalid_i18n},
     git::{Git, PREVIEW_BYTES, git_error, valid_oid},
+    lease::{NamedFileLock, SessionLease},
     model::*,
-    store::{GC_GRACE_SECONDS, GC_RETENTION_DAYS, SCHEMA_VERSION, Store, encode},
+    store::{GC_GRACE_SECONDS, GC_RETENTION_DAYS, OpenMode, SCHEMA_VERSION, Store, encode},
     util::*,
 };
 use rusqlite::{OptionalExtension, params};
@@ -36,6 +37,7 @@ struct HistoryState {
 pub struct SharedCoreState {
     pub root: PathBuf,
     pub session: String,
+    _session_lease: SessionLease,
     git: RwLock<(Option<Git>, Option<AppError>)>,
     revision: AtomicU32,
     histories: Mutex<HistoryState>,
@@ -126,7 +128,26 @@ pub fn value<T: serde::Serialize>(v: T) -> Result<Value> {
 
 impl Service {
     pub fn open(root: &Path) -> Result<Self> {
-        let store = Store::open(root)?;
+        Self::open_with_mode(root, OpenMode::Desktop)
+    }
+
+    /// 按模式打开 Core 服务：
+    /// 1. 先持有跨进程会话租约锁 `.locks/session-<id>.lock` 再碰数据库；
+    /// 2. 串行建表/迁移后按模式执行定向僵尸会话回收（`Cli` 永不触碰 `owner_session IS NULL`）；
+    /// 3. 仅 `Desktop` 模式在启动时触发 GC，`Cli` 模式跳过启动 GC 以保证低延迟。
+    pub fn open_with_mode(root: &Path, mode: OpenMode) -> Result<Self> {
+        if !root.is_absolute() {
+            return Err(AppError::i18n(
+                "INVALID_ARGUMENT",
+                "storage.dataRootAbsolute",
+                "应用数据目录必须是绝对路径",
+            ));
+        }
+        fs::create_dir_all(root)?;
+        let session = id();
+        let session_lease = SessionLease::acquire(root, &session)?;
+        let store = Store::open_schema(root)?;
+        store.recover_stale_sessions(mode)?;
         let setting = store.setting("gitPath")?;
         let (git, git_error) = match Git::locate(setting.as_str()) {
             Ok(g) => (Some(g), None),
@@ -134,7 +155,8 @@ impl Service {
         };
         let shared = Arc::new(SharedCoreState {
             root: root.to_path_buf(),
-            session: id(),
+            session,
+            _session_lease: session_lease,
             git: RwLock::new((git, git_error)),
             revision: AtomicU32::new(0),
             histories: Mutex::new(HistoryState {
@@ -151,8 +173,10 @@ impl Service {
                 .store
                 .set_setting("consistencyMode", &json!("normal-verify"))?;
         }
-        // 启动时尽力回收一次；失败不阻塞打开工作区。
-        let _ = service.store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS);
+        if mode == OpenMode::Desktop {
+            // 启动时尽力回收一次；失败不阻塞打开工作区。
+            let _ = service.store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS);
+        }
         Ok(service)
     }
     /// 基于已初始化的共享核心状态打开并发工作实例（独立 SQLite WAL 连接，共享 Git 配置、游标与按仓写锁）。
@@ -169,8 +193,15 @@ impl Service {
     pub fn session(&self) -> &str {
         &self.shared.session
     }
-    pub(crate) fn repo_index_lock(&self, repo_id: &str) -> Arc<Mutex<()>> {
-        self.shared.repo_index_lock(repo_id)
+    pub(crate) fn with_repo_index_lock<T>(
+        &self,
+        repo_id: &str,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mem_lock = self.shared.repo_index_lock(repo_id);
+        let _mem_guard = mem_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _file_guard = NamedFileLock::lock_repo_index(&self.shared.root, repo_id)?;
+        f()
     }
     pub(crate) fn repo_sync_lock(&self, repo_id: &str) -> Arc<Mutex<()>> {
         self.shared.repo_sync_lock(repo_id)
@@ -247,6 +278,22 @@ impl Service {
             }
             "workspace.open" => self.open_workspace(string(&p, "path")?),
             "workspace.list" => value(self.workspaces()?),
+            "workspace.pin" => {
+                let ws_id = string(&p, "workspaceId")?;
+                let changed = self.store.db.execute(
+                    "UPDATE workspaces SET origin='user', forgotten_at=NULL, updated_at=?1 WHERE id=?2",
+                    params![now(), ws_id],
+                )?;
+                if changed != 1 {
+                    return Err(AppError::i18n(
+                        "NOT_FOUND",
+                        "workspace.notFound",
+                        "工作空间不存在",
+                    ));
+                }
+                Ok(Value::Null)
+            }
+            "workspace.resolveForPath" => self.resolve_workspace_for_path(string(&p, "path")?),
             "workspace.forget" => {
                 self.store.db.execute(
                     "UPDATE workspaces SET forgotten_at=?1 WHERE id=?2",
@@ -254,6 +301,10 @@ impl Service {
                 )?;
                 Ok(Value::Null)
             }
+            "trust.add" => self.trust_add(&p),
+            "trust.revoke" => self.trust_revoke(&p),
+            "trust.list" => self.trust_list(),
+            "trust.check" => self.trust_check(&p),
             "repository.discover" => self.discover(string(&p, "workspaceId")?),
             "repository.list" => value(self.repositories(string(&p, "workspaceId")?)?),
             "repository.tree" => self.repository_tree(&p),
@@ -277,14 +328,14 @@ impl Service {
             }
             "git.status" => {
                 let repo = string(&p, "repoId")?;
-                let lock = self.repo_index_lock(repo);
-                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let rev = self
-                    .shared
-                    .revision
-                    .fetch_add(1, Ordering::SeqCst)
-                    .wrapping_add(1);
-                value(self.git()?.status(&self.store, repo, self.session(), rev)?)
+                self.with_repo_index_lock(repo, || {
+                    let rev = self
+                        .shared
+                        .revision
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1);
+                    value(self.git()?.status(&self.store, repo, self.session(), rev)?)
+                })
             }
             "git.diff" => {
                 let group = string(&p, "group")?;
@@ -367,10 +418,16 @@ impl Service {
             | "profiles.secretRefs"
             | "profiles.secretMap"
             | "profiles.credential" => self.profiles(method, &p),
-            "reviews.create" | "reviews.finish" | "reviews.fail" | "reviews.cancel"
-            | "reviews.resume" | "reviews.inspect" | "reviews.listTasks" | "reviews.skip" => {
-                self.review_method(method, &p)
-            }
+            "reviews.create"
+            | "reviews.finish"
+            | "reviews.completeWithoutReport"
+            | "reviews.fail"
+            | "reviews.cancel"
+            | "reviews.resume"
+            | "reviews.inspect"
+            | "reviews.listTasks"
+            | "reviews.skip"
+            | "reviews.updateProgress" => self.review_method(method, &p),
             "reports.list"
             | "reports.get"
             | "reports.delete"
@@ -440,9 +497,176 @@ impl Service {
             .file_name()
             .unwrap_or(root.as_os_str())
             .to_string_lossy();
-        let ws: String = self.store.db.query_row("INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(root_identity) DO UPDATE SET display_name=excluded.display_name,root_display_path=excluded.root_display_path,forgotten_at=NULL,availability='available',updated_at=excluded.updated_at RETURNING id",params![ws,name,display_path(&root),raw_path,identity,t],|r|r.get(0))?;
+        let ws: String = self.store.db.query_row("INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,origin,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'user',?6,?6) ON CONFLICT(root_identity) DO UPDATE SET display_name=excluded.display_name,root_display_path=excluded.root_display_path,forgotten_at=NULL,origin='user',availability='available',updated_at=excluded.updated_at RETURNING id",params![ws,name,display_path(&root),raw_path,identity,t],|r|r.get(0))?;
         let discovery = self.discover(&ws);
         Ok(json!({"workspaceId":ws,"discovery":discovery.as_ref().ok(),"error":discovery.err()}))
+    }
+
+    /// 按仓库路径解析归属工作空间与仓库 ID（供无头 CLI / Hook / MCP 使用）：
+    /// 1. 通过 Git 识别仓库根、`worktree_identity` 与 `common_dir_identity`；
+    /// 2. 优先匹配已关联的活跃用户工作空间（`origin='user' AND forgotten_at IS NULL`，多条按 `updated_at DESC` 取最新）；
+    /// 3. 否则以仓库根目录计算 `root_identity`，新建或恢复为 `origin='cli'` 隐式工作空间（绝不把已遗忘目录复活回主侧栏）。
+    fn resolve_workspace_for_path(&self, path: &str) -> Result<Value> {
+        let raw_input = Path::new(path);
+        let probe = if raw_input.is_file() {
+            raw_input.parent().unwrap_or(raw_input)
+        } else {
+            raw_input
+        };
+        let canonical_probe = probe.canonicalize()?;
+        let git = self.git()?;
+        let (paths, _format) = git.identity(&canonical_probe)?;
+        let worktree_identity = digest(&raw(paths.root.as_os_str()));
+        let common_dir_identity = digest(&raw(paths.common_dir.as_os_str()));
+
+        let matched_user_ws: Option<(String, String)> = self
+            .store
+            .db
+            .query_row(
+                "SELECT w.id, r.id \
+                 FROM repositories r \
+                 JOIN workspace_repositories wr ON wr.repo_id = r.id \
+                 JOIN workspaces w ON w.id = wr.workspace_id \
+                 WHERE r.worktree_identity = ?1 \
+                   AND w.origin = 'user' \
+                   AND w.forgotten_at IS NULL \
+                 ORDER BY w.updated_at DESC, w.id DESC \
+                 LIMIT 1",
+                [&worktree_identity],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((ws_id, repo_id)) = matched_user_ws {
+            return Ok(json!({
+                "workspaceId": ws_id,
+                "repoId": repo_id,
+                "origin": "user",
+                "created": false,
+                "repoRoot": display_path(&paths.root),
+                "worktreeIdentity": worktree_identity,
+                "commonDirIdentity": common_dir_identity,
+            }));
+        }
+
+        let root_raw = raw(paths.root.as_os_str());
+        let root_identity = digest(&root_raw);
+        let t = now();
+        let name = paths
+            .root
+            .file_name()
+            .unwrap_or(paths.root.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let new_ws = id();
+        // 使用单条原子 UPSERT，避免多进程（Hook + MCP / 并发 CLI）同时首次解析同一仓库时撞 UNIQUE(root_identity)。
+        let (ws_id, origin): (String, String) = self.store.db.query_row(
+            "INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,origin,created_at,updated_at) \
+             VALUES (?1,?2,?3,?4,?5,'cli',?6,?6) \
+             ON CONFLICT(root_identity) DO UPDATE SET \
+               display_name=excluded.display_name, \
+               root_display_path=excluded.root_display_path, \
+               origin=CASE WHEN workspaces.forgotten_at IS NOT NULL THEN 'cli' ELSE workspaces.origin END, \
+               forgotten_at=NULL, \
+               availability='available', \
+               updated_at=excluded.updated_at \
+             RETURNING id, origin",
+            params![&new_ws, &name, display_path(&paths.root), &root_raw, &root_identity, &t],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let created = ws_id == new_ws;
+
+        let repo_id = self
+            .register_repository(&ws_id, &git, &paths.root, &paths.root, 0)?
+            .ok_or_else(|| {
+                AppError::i18n(
+                    "NOT_A_REPOSITORY",
+                    "git.notRepository",
+                    "所选路径不是有效的 Git 仓库",
+                )
+            })?;
+        Ok(json!({
+            "workspaceId": ws_id,
+            "repoId": repo_id,
+            "origin": origin,
+            "created": created,
+            "repoRoot": display_path(&paths.root),
+            "worktreeIdentity": worktree_identity,
+            "commonDirIdentity": common_dir_identity,
+        }))
+    }
+
+    fn trust_add(&self, p: &Value) -> Result<Value> {
+        let identity = string(p, "commonDirIdentity")?;
+        let display = string(p, "displayPath")?;
+        let source = optional_string(p, "source").unwrap_or("cli-trust");
+        if !["cli-trust", "project-integrate", "desktop"].contains(&source) {
+            return Err(invalid("source"));
+        }
+        let t = now();
+        self.store.db.execute(
+            "INSERT INTO trusted_repositories (common_dir_identity, display_path, source, created_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(common_dir_identity) DO UPDATE SET display_path=excluded.display_path, source=excluded.source",
+            params![identity, display, source, t],
+        )?;
+        Ok(json!({
+            "commonDirIdentity": identity,
+            "displayPath": display,
+            "source": source,
+            "createdAt": t,
+        }))
+    }
+
+    fn trust_revoke(&self, p: &Value) -> Result<Value> {
+        let identity = string(p, "commonDirIdentity")?;
+        let deleted = self.store.db.execute(
+            "DELETE FROM trusted_repositories WHERE common_dir_identity=?1",
+            [identity],
+        )?;
+        Ok(json!({ "revoked": deleted > 0 }))
+    }
+
+    fn trust_list(&self) -> Result<Value> {
+        let mut stmt = self.store.db.prepare(
+            "SELECT common_dir_identity, display_path, source, created_at FROM trusted_repositories ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(json!({
+                    "commonDirIdentity": r.get::<_, String>(0)?,
+                    "displayPath": strip_windows_verbatim(&r.get::<_, String>(1)?),
+                    "source": r.get::<_, String>(2)?,
+                    "createdAt": r.get::<_, String>(3)?,
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Value::Array(rows))
+    }
+
+    fn trust_check(&self, p: &Value) -> Result<Value> {
+        let identity = string(p, "commonDirIdentity")?;
+        let row: Option<(String, String, String)> = self
+            .store
+            .db
+            .query_row(
+                "SELECT display_path, source, created_at FROM trusted_repositories WHERE common_dir_identity=?1",
+                [identity],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((display, source, created_at)) => Ok(json!({
+                "trusted": true,
+                "entry": {
+                    "commonDirIdentity": identity,
+                    "displayPath": strip_windows_verbatim(&display),
+                    "source": source,
+                    "createdAt": created_at,
+                }
+            })),
+            None => Ok(json!({ "trusted": false, "entry": Value::Null })),
+        }
     }
     fn register_repository(
         &self,
@@ -635,7 +859,7 @@ impl Service {
         Ok(())
     }
     fn workspaces(&self) -> Result<Vec<Workspace>> {
-        let mut stmt=self.store.db.prepare("SELECT id,display_name,root_display_path,created_at,forgotten_at FROM workspaces ORDER BY updated_at DESC")?;
+        let mut stmt=self.store.db.prepare("SELECT id,display_name,root_display_path,created_at,forgotten_at,origin FROM workspaces ORDER BY updated_at DESC")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -644,12 +868,13 @@ impl Service {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(stmt);
         let mut all = Vec::new();
-        for (id, name, path, created, forgotten) in rows {
+        for (id, name, path, created, forgotten, origin) in rows {
             if forgotten.is_none() {
                 self.prune_missing_repositories(&id)?;
             }
@@ -669,6 +894,7 @@ impl Service {
                     .collect::<std::result::Result<_, _>>()?,
                 created_at: created,
                 forgotten: forgotten.is_some(),
+                origin,
             });
         }
         Ok(all)
@@ -2073,7 +2299,13 @@ pub const METHODS: &[&str] = &[
     "git.configure",
     "workspace.open",
     "workspace.list",
+    "workspace.pin",
+    "workspace.resolveForPath",
     "workspace.forget",
+    "trust.add",
+    "trust.revoke",
+    "trust.list",
+    "trust.check",
     "repository.discover",
     "repository.list",
     "repository.tree",
@@ -2106,12 +2338,14 @@ pub const METHODS: &[&str] = &[
     "profiles.disable",
     "reviews.create",
     "reviews.finish",
+    "reviews.completeWithoutReport",
     "reviews.fail",
     "reviews.cancel",
     "reviews.resume",
     "reviews.inspect",
     "reviews.listTasks",
     "reviews.skip",
+    "reviews.updateProgress",
     "reports.list",
     "reports.get",
     "reports.delete",

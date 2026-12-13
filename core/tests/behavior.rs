@@ -4337,3 +4337,981 @@ fn workspace_guardrails_block_case_variants_symlinks_root_git_repo_and_ignored_v
         .unwrap();
     assert!(fallback_tree["totalFiles"].as_u64().unwrap() >= 2);
 }
+
+#[test]
+fn resolve_workspace_for_path_handles_user_multi_workspace_cli_and_forgotten_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let parent_a = dir.path().join("parent-a");
+    let repo = parent_a.join("repo-x");
+    init(&repo);
+    fs::write(repo.join("a.txt"), "v1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let mut svc = Service::open(&data).unwrap();
+
+    // 1. 尚未在任何工作空间登记的仓库：创建 origin='cli' 的隐式工作空间。
+    let resolved = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": repo.join("a.txt").to_string_lossy() }),
+        )
+        .unwrap();
+    let cli_ws_id = resolved["workspaceId"].as_str().unwrap().to_string();
+    assert_eq!(resolved["origin"], "cli");
+    assert_eq!(resolved["created"], true);
+    let common_id = resolved["commonDirIdentity"].as_str().unwrap().to_string();
+
+    // 信任 CRUD 校验。
+    assert_eq!(
+        svc.handle("trust.check", json!({ "commonDirIdentity": &common_id }))
+            .unwrap()["trusted"],
+        false
+    );
+    svc.handle(
+        "trust.add",
+        json!({
+            "commonDirIdentity": &common_id,
+            "displayPath": repo.to_string_lossy(),
+            "source": "cli-trust",
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        svc.handle("trust.check", json!({ "commonDirIdentity": &common_id }))
+            .unwrap()["trusted"],
+        true
+    );
+    assert_eq!(
+        svc.handle("trust.list", json!({}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    svc.handle("trust.revoke", json!({ "commonDirIdentity": &common_id }))
+        .unwrap();
+    assert_eq!(
+        svc.handle("trust.check", json!({ "commonDirIdentity": &common_id }))
+            .unwrap()["trusted"],
+        false
+    );
+
+    // 2. 一键固定（workspace.pin）升格为 origin='user'。
+    svc.handle("workspace.pin", json!({ "workspaceId": &cli_ws_id }))
+        .unwrap();
+    let ws_list = svc.handle("workspace.list", json!({})).unwrap();
+    let pinned = ws_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == cli_ws_id)
+        .unwrap();
+    assert_eq!(pinned["origin"], "user");
+
+    // 3. 遗忘该工作空间后再次通过 CLI 解析：必须恢复为 origin='cli'，不得强行复活回用户主侧栏。
+    svc.handle("workspace.forget", json!({ "workspaceId": &cli_ws_id }))
+        .unwrap();
+    let after_forget = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": repo.to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(after_forget["workspaceId"], cli_ws_id);
+    assert_eq!(after_forget["origin"], "cli");
+
+    // 4. 在多个活跃用户工作空间同时包含该仓库时，选择 updated_at 最新的一条。
+    let ws_parent = svc
+        .handle(
+            "workspace.open",
+            json!({ "path": parent_a.to_string_lossy() }),
+        )
+        .unwrap()["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ws_direct = svc
+        .handle("workspace.open", json!({ "path": repo.to_string_lossy() }))
+        .unwrap()["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // 人为将 ws_parent 的 updated_at 设得更新，验证 resolveForPath 命中最新一条。
+    svc.store
+        .db
+        .execute(
+            "UPDATE workspaces SET updated_at='2099-01-01T00:00:00.000Z' WHERE id=?1",
+            [&ws_parent],
+        )
+        .unwrap();
+    let picked = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": repo.to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(picked["workspaceId"], ws_parent);
+    assert_ne!(ws_parent, ws_direct);
+}
+
+#[test]
+fn dual_process_lease_child_helper() {
+    let Ok(root_str) = std::env::var("COLLATE_LEASE_TEST_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root_str);
+    let mut svc = Service::open_with_mode(&root, collate_core::store::OpenMode::Cli).unwrap();
+    let ws_dir = root.parent().unwrap().join("ws");
+    let ws = svc
+        .handle(
+            "workspace.open",
+            json!({ "path": ws_dir.to_string_lossy() }),
+        )
+        .unwrap()["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let profile = svc
+        .handle(
+            "profiles.save",
+            json!({"name": "p", "config": {"model": "m"}}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rev = svc
+        .handle(
+            "reviews.create",
+            json!({
+                "workspaceId": ws,
+                "mode": "codebase",
+                "targets": [{"repoId": ws, "targetKind": "workspace", "source": "working"}],
+                "intent": "lease child",
+                "profileId": profile,
+                "policy": {"exclusions": []}
+            }),
+        )
+        .unwrap();
+    let rev_id = rev["reviewId"].as_str().unwrap();
+    let ready_tmp = root.join("child-ready.tmp");
+    let ready_path = root.join("child-ready.txt");
+    fs::write(&ready_tmp, format!("{rev_id}:{}", svc.session())).unwrap();
+    fs::rename(&ready_tmp, &ready_path).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(30));
+}
+
+#[test]
+fn dual_process_sigkill_preserves_live_session_and_recovers_after_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let ws_dir = dir.path().join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::write(ws_dir.join("hello.rs"), "fn main() {}\n").unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "dual_process_lease_child_helper",
+            "--test-threads=1",
+        ])
+        .env("COLLATE_LEASE_TEST_ROOT", &data)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let ready_path = data.join("child-ready.txt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (rev_id, child_session) = loop {
+        if let Ok(content) = fs::read_to_string(&ready_path) {
+            let mut parts = content.trim().splitn(2, ':');
+            break (
+                parts.next().unwrap().to_string(),
+                parts.next().unwrap().to_string(),
+            );
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut err_buf = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut se, &mut err_buf);
+            }
+            panic!("child exited before ready file (status={status}): {err_buf}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for dual-process lease child"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+
+    // 子进程存活期间：无论是 Cli 还是 Desktop 多次打开状态库，都绝不误杀其进行中任务！
+    {
+        let mut peer_cli =
+            Service::open_with_mode(&data, collate_core::store::OpenMode::Cli).unwrap();
+        let inspected = peer_cli
+            .handle("reviews.inspect", json!({ "reviewId": &rev_id }))
+            .unwrap();
+        assert_eq!(inspected["state"], "running");
+        assert_eq!(inspected["ownerSession"], child_session);
+
+        let mut peer_desktop =
+            Service::open_with_mode(&data, collate_core::store::OpenMode::Desktop).unwrap();
+        let inspected2 = peer_desktop
+            .handle("reviews.inspect", json!({ "reviewId": &rev_id }))
+            .unwrap();
+        assert_eq!(inspected2["state"], "running");
+    }
+
+    // 强制 kill -9 子进程，内核自动释放其租约锁。
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    // 崩溃后另一进程打开库：精准回收该死亡会话的任务并删除其残留锁文件。
+    let mut recovery = Service::open_with_mode(&data, collate_core::store::OpenMode::Cli).unwrap();
+    let after = recovery
+        .handle("reviews.inspect", json!({ "reviewId": &rev_id }))
+        .unwrap();
+    assert_eq!(after["state"], "interrupted");
+    assert!(
+        !data
+            .join(format!(".locks/session-{child_session}.lock"))
+            .exists(),
+        "stale lock file should be removed after recovery"
+    );
+}
+
+#[test]
+fn working_tree_snapshot_is_side_effect_free_and_covers_all_git_states_and_only_paths() {
+    let mut f = Fixture::new(true);
+    // 准备基础提交：保留 mod.txt, del.txt, ren_old.txt, mm.txt。
+    fs::write(f.repo.join("mod.txt"), "base-mod\n").unwrap();
+    fs::write(f.repo.join("del.txt"), "base-del\n").unwrap();
+    fs::write(f.repo.join("ren_old.txt"), "rename-body\nline2\n").unwrap();
+    fs::write(f.repo.join("mm.txt"), "head-mm\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "seed working tree cases"]);
+
+    // 构造全矩阵工作区状态：
+    // M (unstaged), D (unstaged), R (staged rename), MM (partial staged + edited),
+    // AM (staged add + edited), AD (staged add + deleted -> net zero skipped),
+    // untracked, binary, .env + .ENV (excluded), symlink (unix).
+    fs::write(f.repo.join("mod.txt"), "disk-mod\n").unwrap();
+    fs::remove_file(f.repo.join("del.txt")).unwrap();
+    git(&f.repo, &["mv", "ren_old.txt", "ren_new.txt"]);
+    fs::write(f.repo.join("mm.txt"), "staged-mm\n").unwrap();
+    git(&f.repo, &["add", "mm.txt"]);
+    fs::write(f.repo.join("mm.txt"), "final-disk-mm\n").unwrap();
+    fs::write(f.repo.join("am.txt"), "staged-am\n").unwrap();
+    git(&f.repo, &["add", "am.txt"]);
+    fs::write(f.repo.join("am.txt"), "final-disk-am\n").unwrap();
+    fs::write(f.repo.join("ad.txt"), "transient-ad\n").unwrap();
+    git(&f.repo, &["add", "ad.txt"]);
+    fs::remove_file(f.repo.join("ad.txt")).unwrap();
+    fs::write(f.repo.join("untracked.rs"), "pub fn hi() {}\n").unwrap();
+    fs::write(f.repo.join("bin.dat"), b"\x00\x01\x02\xff").unwrap();
+    fs::write(f.repo.join(".env"), "SECRET_KEY=topsecret\n").unwrap();
+    fs::create_dir_all(f.repo.join("sub")).unwrap();
+    fs::write(f.repo.join("sub/.ENV"), "UPPER_SECRET=topsecret2\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hosts", f.repo.join("link.txt")).unwrap();
+    }
+
+    // 记录捕获前的 .git/index 字节与 .git/objects 数量，验证零副作用。
+    let index_before = fs::read(f.repo.join(".git/index")).unwrap();
+    let count_objects = |root: &Path| -> usize {
+        let mut count = 0;
+        let obj_dir = root.join(".git/objects");
+        for entry in fs::read_dir(&obj_dir).unwrap().flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                count += fs::read_dir(entry.path()).unwrap().count();
+            }
+        }
+        count
+    };
+    let objects_before = count_objects(&f.repo);
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "working-tree",
+                "includeUntracked": true,
+                "exclusions": [".env*"]
+            }]
+        }),
+    );
+    let snap = &snaps[0];
+    assert_eq!(snap["targetKind"], "working-tree");
+
+    // 断言 .git/index 与 .git/objects 零修改！
+    assert_eq!(fs::read(f.repo.join(".git/index")).unwrap(), index_before);
+    assert_eq!(count_objects(&f.repo), objects_before);
+
+    let files = snap["files"].as_array().unwrap();
+    let find_file = |p: &str| files.iter().find(|item| item["displayPath"] == p);
+
+    assert!(find_file("ad.txt").is_none(), "AD net-zero must be skipped");
+    assert_eq!(find_file("mod.txt").unwrap()["change"], "modified");
+    assert_eq!(find_file("del.txt").unwrap()["change"], "deleted");
+    assert_eq!(find_file("ren_new.txt").unwrap()["change"], "renamed");
+    assert_eq!(
+        find_file("ren_new.txt").unwrap()["oldDisplayPath"],
+        "ren_old.txt"
+    );
+    assert_eq!(find_file("untracked.rs").unwrap()["change"], "added");
+    assert_eq!(find_file("bin.dat").unwrap()["after"]["binary"], true);
+
+    // MM 必须对比 HEAD -> final-disk-mm（而不是 staged-mm）。
+    let mm_key = find_file("mm.txt").unwrap()["pathKey"].as_str().unwrap();
+    let mm_diff = f.call(
+        "snapshot.diff",
+        json!({ "snapshotId": snap["id"], "pathKey": mm_key }),
+    );
+    assert_eq!(mm_diff["before"]["text"], "head-mm\n");
+    assert_eq!(mm_diff["after"]["text"], "final-disk-mm\n");
+
+    // .env 与 sub/.ENV 必须标记 omitted 且绝不将明文写入 content/sha256。
+    for secret_name in [".env", "sub/.ENV"] {
+        let entry = find_file(secret_name).unwrap();
+        assert_eq!(entry["after"]["kind"], "omitted");
+        assert!(entry["after"]["blobId"].is_null());
+    }
+
+    #[cfg(unix)]
+    {
+        let link_entry = find_file("link.txt").unwrap();
+        assert_eq!(link_entry["after"]["mode"], "120000");
+        let link_diff = f.call(
+            "snapshot.diff",
+            json!({ "snapshotId": snap["id"], "pathKey": link_entry["pathKey"] }),
+        );
+        assert_eq!(link_diff["after"]["text"], "/etc/hosts");
+    }
+
+    // 验证 onlyPaths 精确白名单过滤（面向 Hook session_touched_paths）。
+    let filtered = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "working-tree",
+                "onlyPaths": ["untracked.rs", "mod.txt"]
+            }]
+        }),
+    );
+    let filtered_paths: Vec<&str> = filtered[0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["displayPath"].as_str().unwrap())
+        .collect();
+    assert_eq!(filtered_paths.len(), 2);
+    assert!(filtered_paths.contains(&"untracked.rs"));
+    assert!(filtered_paths.contains(&"mod.txt"));
+
+    // 验证 working-tree 审查归档后，即使后续工作区文件被改动，reports.readFile 仍返回冻结版本。
+    let profile = f.profile();
+    let rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [filtered[0]["id"]],
+            "intent": "wt test",
+            "profileId": profile,
+            "policy": { "exclusions": [".env*"] }
+        }),
+    );
+    assert_eq!(rev["context"]["reviewMode"], "working-tree");
+    let provided: Vec<Value> = filtered[0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| json!({ "snapshotId": filtered[0]["id"], "pathKey": item["pathKey"] }))
+        .collect();
+    let done = f.call(
+        "reviews.finish",
+        json!({
+            "reviewId": rev["reviewId"],
+            "expectedVersion": 1,
+            "rawMarkdown": "# WT report",
+            "coverage": { "complete": true, "provided": provided, "omitted": [] },
+            "metadata": {},
+            "trigger": "cli"
+        }),
+    );
+    fs::write(f.repo.join("mod.txt"), "mutated-after-report\n").unwrap();
+    let read_back = f.call(
+        "reports.readFile",
+        json!({
+            "reportId": done["reportId"],
+            "repoId": f.rid,
+            "path": "mod.txt"
+        }),
+    );
+    assert_eq!(read_back["text"], "disk-mod\n");
+}
+
+#[test]
+fn working_tree_snapshot_supports_unborn_head_and_rejects_index_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let repo = dir.path().join("unborn");
+    init(&repo);
+    fs::write(repo.join("first.rs"), "fn main() {}\n").unwrap();
+
+    let mut svc = Service::open(&data).unwrap();
+    let resolved = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": repo.to_string_lossy() }),
+        )
+        .unwrap();
+    let snaps = svc
+        .handle(
+            "snapshot.captureBatch",
+            json!({
+                "workspaceId": resolved["workspaceId"],
+                "repositories": [{
+                    "repoId": resolved["repoId"],
+                    "targetKind": "working-tree"
+                }]
+            }),
+        )
+        .unwrap();
+    assert_eq!(snaps[0]["targetKind"], "working-tree");
+    assert!(snaps[0]["headOid"].is_null());
+    assert_eq!(snaps[0]["files"][0]["displayPath"], "first.rs");
+
+    // 构造真实合并冲突，验证 working-tree 返回 INDEX_CONFLICT。
+    let mut f = Fixture::new(true);
+    fs::write(f.repo.join("c.txt"), "base\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "base"]);
+    git(&f.repo, &["checkout", "-b", "side"]);
+    fs::write(f.repo.join("c.txt"), "side\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "side"]);
+    git(&f.repo, &["checkout", "main"]);
+    fs::write(f.repo.join("c.txt"), "main\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "main"]);
+    let _ = Command::new("git")
+        .current_dir(&f.repo)
+        .args(["merge", "side"])
+        .output();
+    let err = f
+        .service
+        .handle(
+            "snapshot.captureBatch",
+            json!({
+                "workspaceId": f.ws,
+                "repositories": [{ "repoId": f.rid, "targetKind": "working-tree" }]
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "INDEX_CONFLICT");
+}
+
+#[test]
+fn range_snapshot_uses_three_dot_merge_base_and_optional_working_overlay() {
+    let mut f = Fixture::new(true);
+    fs::write(f.repo.join("shared.txt"), "v0\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "common ancestor"]);
+
+    git(&f.repo, &["checkout", "-b", "feat"]);
+    fs::write(f.repo.join("feat.rs"), "pub fn feat() {}\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "feat commit"]);
+
+    // main 分叉前进：三点 merge-base 对比时，main 的新文件不应混入 feat 范围。
+    git(&f.repo, &["checkout", "main"]);
+    fs::write(f.repo.join("main_only.rs"), "pub fn main_only() {}\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "main advance"]);
+
+    git(&f.repo, &["checkout", "feat"]);
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "range",
+                "baseRef": "main"
+            }]
+        }),
+    );
+    let snap = &snaps[0];
+    assert_eq!(snap["targetKind"], "range");
+    assert_eq!(snap["baseRef"], "main");
+    assert!(snap["mergeBaseOid"].as_str().is_some());
+    let paths: Vec<&str> = snap["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["displayPath"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["feat.rs"]);
+
+    // 开启 includeWorking 后叠加工作区修改。
+    fs::write(f.repo.join("wip.rs"), "pub fn wip() {}\n").unwrap();
+    let snaps_wt = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "range",
+                "baseRef": "main",
+                "includeWorking": true
+            }]
+        }),
+    );
+    let paths_wt: Vec<&str> = snaps_wt[0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["displayPath"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths_wt.len(), 2);
+    assert!(paths_wt.contains(&"feat.rs"));
+    assert!(paths_wt.contains(&"wip.rs"));
+}
+
+#[test]
+fn working_tree_snapshot_deduplicates_git_rm_cached_modified_file() {
+    let mut f = Fixture::new(true);
+    fs::write(f.repo.join("tracked.rs"), "pub fn v1() -> i32 { 1 }\n").unwrap();
+    git(&f.repo, &["add", "tracked.rs"]);
+    git(&f.repo, &["commit", "-m", "add tracked.rs"]);
+
+    // `git rm --cached` 后保留并修改磁盘文件：git status --porcelain=v2 同时输出 `1 D.` 与 `? tracked.rs`。
+    git(&f.repo, &["rm", "--cached", "tracked.rs"]);
+    fs::write(f.repo.join("tracked.rs"), "pub fn v1() -> i32 { 2 }\n").unwrap();
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "working-tree",
+                "includeUntracked": true
+            }]
+        }),
+    );
+    let files = snaps[0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["displayPath"], "tracked.rs");
+    assert_eq!(files[0]["change"], "modified");
+    assert_eq!(files[0]["before"]["kind"], "stored");
+    assert_eq!(files[0]["after"]["kind"], "stored");
+}
+
+#[test]
+fn range_snapshot_merges_working_tree_rename_and_post_rename_delete() {
+    let mut f = Fixture::new(true);
+    let base_a = "pub fn alpha_v0() {\n    let x = 1;\n    let y = 2;\n    let z = x + y;\n    println!(\"{z}\");\n}\n";
+    let base_c = "pub fn gamma_v0() {\n    let p = 10;\n    let q = 20;\n    let r = p + q;\n    println!(\"{r}\");\n}\n";
+    fs::write(f.repo.join("a.rs"), base_a).unwrap();
+    fs::write(f.repo.join("c.rs"), base_c).unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "base"]);
+
+    git(&f.repo, &["checkout", "-b", "feat"]);
+    // merge-base..HEAD：修改 a.rs，同时把 c.rs 重命名为 d.rs。
+    let head_a = base_a.replace("let z = x + y;", "let z = x + y + 1;");
+    fs::write(f.repo.join("a.rs"), &head_a).unwrap();
+    git(&f.repo, &["mv", "c.rs", "d.rs"]);
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "modify a and rename c to d"]);
+
+    // 工作区：把 a.rs 重命名为 b.rs，同时删除 d.rs。
+    git(&f.repo, &["mv", "a.rs", "b.rs"]);
+    fs::remove_file(f.repo.join("d.rs")).unwrap();
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "range",
+                "baseRef": "main",
+                "includeWorking": true
+            }]
+        }),
+    );
+    let snap = &snaps[0];
+    let files = snap["files"].as_array().unwrap();
+    // 不应再保留陈旧的 a.rs，也不应出现 path=d.rs + oldPath=c.rs 的错位删除条目。
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|item| item["displayPath"].as_str().unwrap())
+        .collect();
+    assert!(!paths.contains(&"a.rs"), "stale a.rs remained: {paths:?}");
+    assert!(
+        !paths.contains(&"d.rs"),
+        "misaligned d.rs remained: {paths:?}"
+    );
+
+    let entry_b = files
+        .iter()
+        .find(|item| item["displayPath"] == "b.rs")
+        .expect("b.rs present");
+    assert_eq!(entry_b["change"], "renamed");
+    assert_eq!(entry_b["oldDisplayPath"], "a.rs");
+    // b.rs 的 before 内容必须是 merge-base 里的 base_a（而不是 HEAD 的 head_a）！
+    let diff_b = f.call(
+        "snapshot.diff",
+        json!({
+            "snapshotId": snap["id"],
+            "pathKey": entry_b["pathKey"]
+        }),
+    );
+    assert_eq!(diff_b["before"]["text"].as_str().unwrap(), base_a);
+
+    let entry_c = files
+        .iter()
+        .find(|item| item["displayPath"] == "c.rs")
+        .expect("c.rs coalesced deletion present");
+    assert_eq!(entry_c["change"], "deleted");
+    assert!(entry_c["oldDisplayPath"].is_null());
+}
+
+#[test]
+fn git_resolve_commit_oid_rejects_option_injection() {
+    let f = Fixture::new(true);
+    let git = collate_core::git::Git::locate(None).unwrap();
+    for bad in ["--default=HEAD", "-n1", "HEAD --all", "HEAD\nfoo", ""] {
+        let err = git.resolve_commit_oid(&f.repo, bad).unwrap_err();
+        assert_eq!(
+            err.code, "INVALID_ARGUMENT",
+            "expected rejection for {bad:?}"
+        );
+    }
+    let head = git.resolve_commit_oid(&f.repo, "HEAD").unwrap();
+    assert!(head.len() >= 40);
+}
+
+#[test]
+fn staged_and_commit_snapshots_omit_excluded_files_without_storing_blobs() {
+    let mut f = Fixture::new(true);
+    let secret_payload = "TOP_SECRET_COLLATE_TOKEN_987654321\n";
+    fs::write(f.repo.join(".env"), secret_payload).unwrap();
+    fs::write(f.repo.join("app.rs"), "pub fn ok() -> i32 { 42 }\n").unwrap();
+    git(&f.repo, &["add", "."]);
+
+    let has_leaked_blob = |data_dir: &Path| -> bool {
+        let sha_dir = data_dir.join("content").join("sha256");
+        if !sha_dir.exists() {
+            return false;
+        }
+        let mut stack = vec![sha_dir];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(bytes) = fs::read(&p)
+                    && bytes
+                        .windows(secret_payload.trim().len())
+                        .any(|w| w == secret_payload.trim().as_bytes())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    // 1. staged 快照：.env 应被 omitted 且明文绝不写入 content/sha256/。
+    let staged_snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "exclusions": [".env*"]
+            }]
+        }),
+    );
+    let staged_files = staged_snaps[0]["files"].as_array().unwrap();
+    let staged_env = staged_files
+        .iter()
+        .find(|item| item["displayPath"] == ".env")
+        .expect(".env entry present");
+    assert_eq!(staged_env["before"]["kind"], "omitted");
+    assert_eq!(staged_env["after"]["kind"], "omitted");
+    assert!(staged_env["after"]["blobId"].is_null());
+    assert!(
+        !has_leaked_blob(&f.data),
+        "excluded .env blob must never be written to content/sha256 during staged capture"
+    );
+
+    // 2. commit 快照：提交后同样过滤 .env，不落盘敏感明文。
+    git(&f.repo, &["commit", "-m", "add env and app"]);
+    let head = git(&f.repo, &["rev-parse", "HEAD"]);
+    let commit_snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "commit",
+                "commitOid": head,
+                "exclusions": [".env*"]
+            }]
+        }),
+    );
+    let commit_files = commit_snaps[0]["files"].as_array().unwrap();
+    let commit_env = commit_files
+        .iter()
+        .find(|item| item["displayPath"] == ".env")
+        .expect(".env entry present in commit snapshot");
+    assert_eq!(commit_env["before"]["kind"], "omitted");
+    assert_eq!(commit_env["after"]["kind"], "omitted");
+    assert!(commit_env["after"]["blobId"].is_null());
+    assert!(
+        !has_leaked_blob(&f.data),
+        "excluded .env blob must never be written to content/sha256 during commit capture"
+    );
+}
+
+#[test]
+fn reviews_complete_without_report_marks_session_completed_and_not_resumable() {
+    let mut f = Fixture::new(true);
+    fs::write(f.repo.join("src.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{ "repoId": f.rid }]
+        }),
+    );
+    let snap_id = snaps[0]["id"].as_str().unwrap().to_string();
+    let profile_id = f.call(
+        "profiles.save",
+        json!({
+            "name": "NoReportProf",
+            "config": {
+                "provider": "compatible",
+                "baseUrl": "https://example.invalid/v1",
+                "model": "m",
+                "authMode": "none",
+                "maxInputBytes": 200000,
+                "maxOutputTokens": 4096,
+                "maxToolCalls": 10,
+                "timeoutSeconds": 10,
+                "exclusions": [],
+                "thinking": "default"
+            }
+        }),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let created = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap_id],
+            "intent": "hook pass without archiving",
+            "profileId": profile_id,
+            "policy": { "exclusions": [] }
+        }),
+    );
+    let review_id = created["reviewId"].as_str().unwrap().to_string();
+
+    let completed = f.call(
+        "reviews.completeWithoutReport",
+        json!({
+            "reviewId": review_id,
+            "expectedVersion": 1,
+            "coverage": { "complete": true, "provided": [], "omitted": [] }
+        }),
+    );
+    assert_eq!(completed["state"], "completed");
+    assert!(completed["reportId"].is_null());
+
+    // 幂等重放仍返回 completed。
+    let replay = f.call(
+        "reviews.completeWithoutReport",
+        json!({ "reviewId": review_id }),
+    );
+    assert_eq!(replay["state"], "completed");
+
+    // 无报告的 completed 会话不可被当作 cancelled/failed 恢复。
+    let resume_err = f
+        .service
+        .handle("reviews.resume", json!({ "reviewId": review_id }))
+        .unwrap_err();
+    assert_eq!(resume_err.code, "STATE_CHANGED");
+}
+
+#[test]
+fn reports_list_filters_by_trigger_and_strict_single_repo_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let ws_root = dir.path().join("multi-ws");
+    let repo_a = ws_root.join("repo-a");
+    let repo_b = ws_root.join("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    for r in [&repo_a, &repo_b] {
+        git(r, &["init"]);
+        git(r, &["config", "user.email", "t@example.com"]);
+        git(r, &["config", "user.name", "Tester"]);
+        fs::write(r.join("base.txt"), "base\n").unwrap();
+        git(r, &["add", "base.txt"]);
+        git(r, &["commit", "-m", "init"]);
+        fs::write(r.join("change.txt"), "changed\n").unwrap();
+        git(r, &["add", "change.txt"]);
+    }
+
+    let mut svc = Service::open(&data).unwrap();
+    let opened = svc
+        .handle("workspace.open", json!({ "path": ws_root }))
+        .unwrap();
+    let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+    let repos = svc
+        .handle("repository.list", json!({ "workspaceId": ws_id }))
+        .unwrap();
+    let arr = repos.as_array().unwrap();
+    let ra = arr
+        .iter()
+        .find(|r| r["displayName"].as_str() == Some("repo-a"))
+        .unwrap();
+    let rb = arr
+        .iter()
+        .find(|r| r["displayName"].as_str() == Some("repo-b"))
+        .unwrap();
+    let ra_id = ra["id"].as_str().unwrap().to_string();
+    let rb_id = rb["id"].as_str().unwrap().to_string();
+    let ra_ident = ra["commonDirectoryIdentity"].as_str().unwrap().to_string();
+    let rb_ident = rb["commonDirectoryIdentity"].as_str().unwrap().to_string();
+    assert_ne!(ra_ident, rb_ident);
+
+    let profile_id = svc
+        .handle(
+            "profiles.save",
+            json!({ "name": "FilterProf", "config": { "model": "m" } }),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut make_report = |repo_ids: &[&str], trigger: &str| -> String {
+        let req_repos: Vec<Value> = repo_ids.iter().map(|id| json!({ "repoId": id })).collect();
+        let snaps = svc
+            .handle(
+                "snapshot.captureBatch",
+                json!({ "workspaceId": ws_id, "repositories": req_repos }),
+            )
+            .unwrap();
+        let snap_ids: Vec<String> = snaps
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_string())
+            .collect();
+        let created = svc
+            .handle(
+                "reviews.create",
+                json!({
+                    "workspaceId": ws_id,
+                    "snapshotIds": snap_ids,
+                    "intent": trigger,
+                    "profileId": profile_id,
+                    "policy": { "exclusions": [] }
+                }),
+            )
+            .unwrap();
+        let rev_id = created["reviewId"].as_str().unwrap().to_string();
+        let finished = svc
+            .handle(
+                "reviews.finish",
+                json!({
+                    "reviewId": rev_id,
+                    "expectedVersion": 1,
+                    "rawMarkdown": format!("# {trigger}"),
+                    "trigger": trigger,
+                    "coverage": { "complete": false, "provided": [], "omitted": [] },
+                    "metadata": {}
+                }),
+            )
+            .unwrap();
+        finished["reportId"].as_str().unwrap().to_string()
+    };
+
+    let rep_a_cli = make_report(&[&ra_id], "cli");
+    let rep_a_mcp = make_report(&[&ra_id], "mcp");
+    let rep_b_cli = make_report(&[&rb_id], "cli");
+    let rep_both_desktop = make_report(&[&ra_id, &rb_id], "desktop");
+
+    // 1. trigger 过滤生效且拒绝未知 trigger。
+    let only_mcp = svc
+        .handle(
+            "reports.list",
+            json!({ "workspaceId": ws_id, "trigger": "mcp" }),
+        )
+        .unwrap();
+    let mcp_ids: Vec<&str> = only_mcp["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(mcp_ids, vec![rep_a_mcp.as_str()]);
+
+    let bad_trigger = svc
+        .handle("reports.list", json!({ "trigger": "bogus" }))
+        .unwrap_err();
+    assert_eq!(bad_trigger.code, "INVALID_ARGUMENT");
+
+    // 2. commonDirIdentity 严格过滤：只返回纯 repo-a 报告，排除兄弟仓 repo-b 及跨仓合并报告。
+    let only_ra = svc
+        .handle("reports.list", json!({ "commonDirIdentity": ra_ident }))
+        .unwrap();
+    let ra_report_ids: Vec<&str> = only_ra["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ra_report_ids.len(), 2);
+    assert!(ra_report_ids.contains(&rep_a_cli.as_str()));
+    assert!(ra_report_ids.contains(&rep_a_mcp.as_str()));
+    assert!(!ra_report_ids.contains(&rep_b_cli.as_str()));
+    assert!(!ra_report_ids.contains(&rep_both_desktop.as_str()));
+
+    // 3. reports.get 暴露准确的 repositoryIdentities 列表。
+    let got_both = svc
+        .handle("reports.get", json!({ "reportId": rep_both_desktop }))
+        .unwrap();
+    let idents: Vec<&str> = got_both["repositoryIdentities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(idents.len(), 2);
+    assert!(idents.contains(&ra_ident.as_str()));
+    assert!(idents.contains(&rb_ident.as_str()));
+}

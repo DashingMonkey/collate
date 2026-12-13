@@ -59,6 +59,7 @@ import {
   nextPollDelayMs,
   nextSessionFailures,
   parseRefs,
+  partitionWorkspaces,
   positionContextMenu,
   pruneDeletedBatchReports,
   pushFailDetailText,
@@ -71,6 +72,7 @@ import {
   reportFileTarget,
   reportMatchesIndex,
   reportReadFiles,
+  reportSeverityCounts,
   reportSkillName,
   reportSubagentCount,
   reportTargetSummary,
@@ -163,6 +165,8 @@ const snapshot: Snapshot = {
   targetKind: 'staged',
   commitOid: null,
   commitSubject: null,
+  baseRef: null,
+  mergeBaseOid: null,
   files: [{ pathKey: change.pathKey, displayPath: change.displayPath } as Snapshot['files'][number]],
   completeness: 'complete',
   limitations: [],
@@ -3172,5 +3176,120 @@ describe('multi-model independent review selection and batch task helpers', () =
     expect(reportTitle(wsReport)).toBe('代码审查报告');
     expect(reportTitle(wsReport, zh.t)).toBe('代码审查报告');
     expect(reportTitle(wsReport, en.t)).toBe('Code Review Report');
+  });
+});
+
+describe('Agent integration UI helpers: working-tree/range targets, 4-tier severity counts, CLI workspaces', () => {
+  it('never matches working-tree or range reports against staged index and formats titles cleanly', () => {
+    const baseSnapshot: Snapshot = {
+      id: 'snap-wt',
+      repoId: 'repo-1',
+      repositoryDisplayName: 'collate',
+      headOid: 'abc123',
+      indexTreeOid: 'tree123',
+      branchRef: 'refs/heads/main',
+      objectFormat: 'sha1',
+      capturedAt: '2026-12-13T00:00:00Z',
+      files: [],
+      completeness: 'complete',
+      limitations: [],
+      targetKind: 'working-tree',
+      commitOid: null,
+      commitSubject: null,
+      baseRef: null,
+      mergeBaseOid: null,
+    };
+    const status: RepositoryStatus = {
+      repoId: 'repo-1',
+      revision: 1,
+      coreSessionId: 'sess-1',
+      branchName: 'main',
+      indexConflict: false,
+      expected: {
+        headOid: 'abc123',
+        indexTreeOid: 'tree123',
+        branchRef: 'refs/heads/main',
+        fingerprint: 'fp',
+      },
+      entries: [
+        {
+          pathKey: 'a.ts',
+          displayPath: 'a.ts',
+          oldPathKey: null,
+          oldDisplayPath: null,
+          indexStatus: 'M',
+          worktreeStatus: '.',
+          conflict: false,
+          headMode: '100644',
+          indexMode: '100644',
+        },
+      ],
+      upstream: null,
+    };
+
+    const wtReport: Report = {
+      id: 'rep-wt',
+      reviewId: 'rev-wt',
+      workspaceId: 'ws-1',
+      createdAt: '2026-12-13T00:00:00Z',
+      trigger: 'cli',
+      coverage: { complete: true, provided: [], omitted: [], limitations: [] },
+      rawMarkdown: '# Review',
+      snapshots: [baseSnapshot],
+      metadata: {
+        severityCounts: { critical: 1, high: 2, medium: 0, low: 3 },
+      },
+    };
+    expect(reportMatchesIndex(wtReport, [status])).toBe(false);
+    expect(reportTitle(wtReport)).toBe('工作区变更审查报告');
+    expect(reportSeverityCounts(wtReport)).toEqual({ critical: 1, high: 2, medium: 0, low: 3 });
+    expect(reportSeverityCounts({ metadata: {} })).toBeNull();
+
+    const rangeReport: Report = {
+      ...wtReport,
+      id: 'rep-range',
+      snapshots: [{ ...baseSnapshot, id: 'snap-range', targetKind: 'range', baseRef: 'origin/main' }],
+      metadata: {},
+    };
+    expect(reportMatchesIndex(rangeReport, [status])).toBe(false);
+    expect(reportTitle(rangeReport)).toBe('分支范围审查报告');
+    expect(reportTargetSummary(rangeReport)).toBe('collate (origin/main..HEAD)');
+  });
+
+  it('partitions user workspaces from CLI-origin workspaces while excluding forgotten ones', () => {
+    const result = partitionWorkspaces([
+      {
+        id: 'ws-user',
+        rootDisplayPath: '/repo-user',
+        displayName: 'repo-user',
+        availability: 'available',
+        repositoryIds: ['r1'],
+        createdAt: '2026-12-13T00:00:00Z',
+        forgotten: false,
+        origin: 'user',
+      },
+      {
+        id: 'ws-cli',
+        rootDisplayPath: '/repo-cli',
+        displayName: 'repo-cli',
+        availability: 'available',
+        repositoryIds: ['r2'],
+        createdAt: '2026-12-13T00:00:00Z',
+        forgotten: false,
+        origin: 'cli',
+      },
+      {
+        id: 'ws-gone',
+        rootDisplayPath: '/repo-gone',
+        displayName: 'repo-gone',
+        availability: 'available',
+        repositoryIds: [],
+        createdAt: '2026-12-13T00:00:00Z',
+        forgotten: true,
+        origin: 'cli',
+      },
+    ]);
+    expect(result.userWorkspaces.map((w) => w.id)).toEqual(['ws-user']);
+    expect(result.cliWorkspaces.map((w) => w.id)).toEqual(['ws-cli']);
   });
 });

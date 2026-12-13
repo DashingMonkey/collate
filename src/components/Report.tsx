@@ -60,10 +60,13 @@ import {
   formatDuration,
   isCodebaseReport,
   isCommitReport,
+  isRangeReport,
+  isWorkingTreeReport,
   reportDurationMs,
   reportFileStats,
   reportFileTarget,
   reportReadFiles,
+  reportSeverityCounts,
   reportSkillName,
   reportSubagentCount,
   reportTargetMeta,
@@ -1205,7 +1208,16 @@ export const Report = memo(function Report({
   );
   const commitMode = isCommitReport(report);
   const codebaseMode = isCodebaseReport(report);
+  const workingTreeMode = isWorkingTreeReport(report);
+  const rangeMode = isRangeReport(report);
   const targetMeta = reportTargetMeta(report);
+  const severityCounts = useMemo(() => reportSeverityCounts(report), [report]);
+  const triggerLabel = useMemo(() => {
+    if (report.trigger === 'cli') return t('workbench:report.triggerCli');
+    if (report.trigger === 'mcp') return t('workbench:report.triggerMcp');
+    if (report.trigger === 'hook') return t('workbench:report.triggerHook');
+    return '';
+  }, [report.trigger, t]);
   const readFiles = useMemo(() => reportReadFiles(report), [report]);
   const fileStats = useMemo(() => reportFileStats(report), [report]);
   const totalFiles = fileStats.total;
@@ -1224,12 +1236,12 @@ export const Report = memo(function Report({
     return rec as ReportOrchestrationMeta;
   }, [report.metadata]);
   const stagedRepoTargets = useMemo(() => {
-    if (commitMode || codebaseMode) return [];
+    if (commitMode || codebaseMode || rangeMode) return [];
     if (targetMeta?.items.length) {
       return targetMeta.items.map((item) => ({ key: item.repoId, name: item.repoName }));
     }
     return report.snapshots.map((s) => ({ key: s.id, name: s.repositoryDisplayName }));
-  }, [commitMode, codebaseMode, targetMeta, report.snapshots]);
+  }, [commitMode, codebaseMode, rangeMode, targetMeta, report.snapshots]);
   return (
     <article className="report">
       <header className="report-heading">
@@ -1281,11 +1293,43 @@ export const Report = memo(function Report({
                   </span>
                 );
               })
-            : stagedRepoTargets.map((item) => (
-                <span className="pill accent" key={item.key}>
-                  {item.name}
-                </span>
-              ))}
+            : rangeMode && targetMeta
+              ? targetMeta.items.map((item) => (
+                  <span
+                    className="pill accent mono"
+                    key={`${item.repoId}:${item.baseRef ?? ''}`}
+                    title={item.mergeBaseOid ?? item.baseRef ?? ''}
+                  >
+                    {item.baseRef ? `${item.repoName} (${item.baseRef}..HEAD)` : item.repoName}
+                  </span>
+                ))
+              : stagedRepoTargets.map((item) => (
+                  <span className="pill accent" key={item.key}>
+                    {item.name}
+                  </span>
+                ))}
+        {workingTreeMode && <span className="pill">{t('workbench:report.scopeWorkingTree')}</span>}
+        {triggerLabel && <span className="pill report-trigger-pill">{triggerLabel}</span>}
+        {severityCounts && (
+          <span className="severity-badge-group" aria-label={t('workbench:report.severitySummaryAria')}>
+            <span
+              className={`pill tabular sev-pill sev-critical${severityCounts.critical > 0 ? ' nonzero' : ''}`}
+            >
+              {t('workbench:report.severityCritical', { count: severityCounts.critical })}
+            </span>
+            <span className={`pill tabular sev-pill sev-high${severityCounts.high > 0 ? ' nonzero' : ''}`}>
+              {t('workbench:report.severityHigh', { count: severityCounts.high })}
+            </span>
+            <span
+              className={`pill tabular sev-pill sev-medium${severityCounts.medium > 0 ? ' nonzero' : ''}`}
+            >
+              {t('workbench:report.severityMedium', { count: severityCounts.medium })}
+            </span>
+            <span className={`pill tabular sev-pill sev-low${severityCounts.low > 0 ? ' nonzero' : ''}`}>
+              {t('workbench:report.severityLow', { count: severityCounts.low })}
+            </span>
+          </span>
+        )}
         <span className="pill tabular">
           {codebaseMode
             ? t('workbench:report.readFilesRatio', { read: fileStats.read, total: fileStats.total })

@@ -28,7 +28,12 @@ const mockCollate = {
     open: vi.fn(),
     list: vi.fn(),
     forget: vi.fn(),
+    pin: vi.fn(),
+    setTrust: vi.fn(),
     opened: vi.fn(),
+  },
+  trust: {
+    list: vi.fn(),
   },
   repository: {
     list: vi.fn(),
@@ -91,7 +96,13 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
     });
     mockCollate.workspace.list.mockReset().mockResolvedValue({ ok: true, result: [] });
     mockCollate.workspace.forget.mockReset().mockResolvedValue({ ok: true, result: null });
+    mockCollate.workspace.pin.mockReset().mockResolvedValue({ ok: true, result: null });
+    mockCollate.workspace.setTrust.mockReset().mockResolvedValue({
+      ok: true,
+      result: { trusted: true, repoCount: 1 },
+    });
     mockCollate.workspace.opened.mockReset().mockResolvedValue({ ok: true, result: {} });
+    mockCollate.trust.list.mockReset().mockResolvedValue({ ok: true, result: [] });
     mockCollate.repository.list.mockReset().mockResolvedValue({ ok: true, result: [] });
     mockCollate.reviews.tasks.mockReset().mockResolvedValue({ ok: true, result: [] });
     mockCollate.git.status.mockReset().mockResolvedValue({ ok: true, result: null });
@@ -425,6 +436,7 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
           repositoryIds: [],
           createdAt: '2026-01-01T00:00:00.000Z',
           forgotten: false,
+          origin: 'user',
         },
       ],
     });
@@ -455,6 +467,7 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
           repositoryIds: [],
           createdAt: '2026-01-01T00:00:00.000Z',
           forgotten: false,
+          origin: 'user',
         },
       ],
       repositories: [],
@@ -571,5 +584,41 @@ describe('state.ts 并发草稿队列、切换刷盘与并发上限', () => {
     expect(useApp.getState().reposLoading).toBe(false);
     expect('ws-git-boot' in useApp.getState().repoLists).toBe(false);
     expect(useApp.getState().ui().sidebar).toBe('commit');
+  });
+
+  it('pinWorkspace promotes CLI workspaces and setWorkspaceTrust syncs trustedRepoIds', async () => {
+    mockCollate.workspace.list.mockResolvedValueOnce({
+      ok: true,
+      result: [
+        {
+          id: 'ws-cli',
+          rootDisplayPath: '/tmp/cli',
+          displayName: 'cli',
+          availability: 'available',
+          repositoryIds: ['r-cli'],
+          createdAt: '2026-12-13T00:00:00Z',
+          forgotten: false,
+          origin: 'user',
+        },
+      ],
+    });
+    await useApp.getState().pinWorkspace('ws-cli');
+    expect(mockCollate.workspace.pin).toHaveBeenCalledWith({ workspaceId: 'ws-cli' });
+    expect(useApp.getState().workspaces[0]?.origin).toBe('user');
+
+    mockCollate.trust.list.mockResolvedValueOnce({
+      ok: true,
+      result: [
+        {
+          commonDirIdentity: 'c1',
+          displayPath: '/r1',
+          source: 'desktop',
+          createdAt: '2026-12-13T00:00:00Z',
+        },
+      ],
+    });
+    await useApp.getState().setWorkspaceTrust('ws-1', true);
+    expect(mockCollate.workspace.setTrust).toHaveBeenCalledWith({ workspaceId: 'ws-1', trusted: true });
+    expect(useApp.getState().trustedRepoIds).toEqual(['c1']);
   });
 });

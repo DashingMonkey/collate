@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, FolderGit2, FolderOpen, FolderPlus, Search, X } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FolderGit2,
+  FolderOpen,
+  FolderPlus,
+  Pin,
+  Search,
+  Shield,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 import type { Workspace } from '../../shared/types';
 import {
   animatePopoverEnter,
@@ -9,7 +21,7 @@ import {
   finishAnimations,
   usePresence,
 } from '../motion';
-import { fullPath } from '../workbench';
+import { fullPath, partitionWorkspaces } from '../workbench';
 import { ScrollArea } from './ScrollArea';
 
 export function WorkspaceSwitcher({
@@ -18,9 +30,13 @@ export function WorkspaceSwitcher({
   openedWorkspaces,
   windowLabel,
   platform,
+  activeTrusted = false,
+  canToggleTrust = false,
   onSelect,
   onAdd,
   onForget,
+  onPin,
+  onToggleTrust,
   onReveal,
 }: {
   workspaces: Workspace[];
@@ -28,14 +44,19 @@ export function WorkspaceSwitcher({
   openedWorkspaces?: Record<string, string>;
   windowLabel?: string;
   platform: string;
+  activeTrusted?: boolean;
+  canToggleTrust?: boolean;
   onSelect: (id: string) => void;
   onAdd: () => void;
   onForget: (id: string) => void;
+  onPin?: (id: string) => void;
+  onToggleTrust?: (workspaceId: string, nextTrusted: boolean) => void;
   onReveal: (id: string) => void;
 }) {
   const { t } = useTranslation('workbench');
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState('');
+  const [cliExpanded, setCliExpanded] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -50,17 +71,18 @@ export function WorkspaceSwitcher({
   const visible = useMemo(() => workspaces.filter((w) => !w.forgotten), [workspaces]);
   const active = visible.find((w) => w.id === activeId) ?? workspaces.find((w) => w.id === activeId);
   const normalized = filter.trim().toLowerCase();
-  const filtered = useMemo(
-    () =>
-      normalized
-        ? visible.filter(
-            (w) =>
-              w.displayName.toLowerCase().includes(normalized) ||
-              fullPath(w.rootDisplayPath, platform).toLowerCase().includes(normalized),
-          )
-        : visible,
-    [visible, normalized, platform],
+  const { userWorkspaces, cliWorkspaces } = useMemo(() => partitionWorkspaces(visible), [visible]);
+  const matchesFilter = useCallback(
+    (w: Workspace) =>
+      !normalized ||
+      w.displayName.toLowerCase().includes(normalized) ||
+      fullPath(w.rootDisplayPath, platform).toLowerCase().includes(normalized),
+    [normalized, platform],
   );
+  const filteredUser = useMemo(() => userWorkspaces.filter(matchesFilter), [userWorkspaces, matchesFilter]);
+  const filteredCli = useMemo(() => cliWorkspaces.filter(matchesFilter), [cliWorkspaces, matchesFilter]);
+  const showCliRows =
+    cliExpanded || Boolean(normalized && filteredCli.length > 0) || active?.origin === 'cli';
 
   const closeMenu = useCallback((returnFocus = false, viaKeyboard = false) => {
     viaKeyboardRef.current = viaKeyboard;
@@ -190,12 +212,12 @@ export function WorkspaceSwitcher({
             viewportProps={{ onMouseLeave: hideHoverPill }}
           >
             <span ref={hoverPillRef} className="menu-hover-pill" aria-hidden="true" />
-            {filtered.length === 0 && (
+            {filteredUser.length === 0 && filteredCli.length === 0 && (
               <div className="ws-empty">
                 {visible.length === 0 ? t('workspace.empty') : t('workspace.noMatch')}
               </div>
             )}
-            {filtered.map((w) => {
+            {filteredUser.map((w) => {
               const selected = w.id === activeId;
               const openedOwner = openedWorkspaces?.[w.id];
               const openedElsewhere = Boolean(openedOwner && openedOwner !== windowLabel);
@@ -259,8 +281,119 @@ export function WorkspaceSwitcher({
                 </div>
               );
             })}
+            {filteredCli.length > 0 && (
+              <div className="ws-cli-group">
+                <button
+                  type="button"
+                  className="ws-cli-toggle"
+                  aria-expanded={showCliRows}
+                  onClick={() => setCliExpanded((v) => !v)}
+                >
+                  <ChevronRight size={12} className={`chev-rot ${showCliRows ? 'open' : ''}`} />
+                  <span>{t('workspace.externalCliGroup')}</span>
+                  <span className="ws-cli-count">{filteredCli.length}</span>
+                </button>
+                {showCliRows &&
+                  filteredCli.map((w) => {
+                    const selected = w.id === activeId;
+                    const openedOwner = openedWorkspaces?.[w.id];
+                    const openedElsewhere = Boolean(openedOwner && openedOwner !== windowLabel);
+                    const displayPath = fullPath(w.rootDisplayPath, platform);
+                    return (
+                      <div
+                        key={w.id}
+                        className={`ws-row is-cli ${selected ? 'selected' : ''}`}
+                        onMouseEnter={(e) => moveHoverPill(e.currentTarget)}
+                        onFocus={(e) => moveHoverPill(e.currentTarget)}
+                      >
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className={`xselect-item ws-pick ${selected ? 'selected' : ''}`}
+                          title={openedElsewhere ? t('workspace.openedInOtherWindowTitle') : displayPath}
+                          onClick={(e) => {
+                            const viaKbd = e.detail === 0;
+                            closeMenu(viaKbd, viaKbd);
+                            if (w.id !== activeId) onSelect(w.id);
+                          }}
+                        >
+                          <span className="ws-pick-body">
+                            <span className="ws-pick-head">
+                              <span className="ws-pick-name">{w.displayName}</span>
+                              <span className="ws-cli-badge">CLI</span>
+                              {openedElsewhere && (
+                                <span className="ws-opened-badge">{t('workspace.openedInOtherWindow')}</span>
+                              )}
+                            </span>
+                            <span className="ws-pick-path mono">{displayPath}</span>
+                          </span>
+                          <Check size={14} className="xcheck" />
+                        </button>
+                        <div className="ws-row-acts">
+                          {onPin && (
+                            <button
+                              type="button"
+                              className="icon-btn xs"
+                              title={t('workspace.pinTitle')}
+                              aria-label={t('workspace.pinAria', { name: w.displayName })}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onPin(w.id);
+                              }}
+                            >
+                              <Pin size={12} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn xs"
+                            title={
+                              platform === 'darwin' ? t('workspace.revealMac') : t('workspace.revealOther')
+                            }
+                            aria-label={t('workspace.revealAria', { name: w.displayName })}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onReveal(w.id);
+                            }}
+                          >
+                            <FolderOpen size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn xs ws-remove"
+                            title={t('workspace.forgetTitle')}
+                            aria-label={t('workspace.forgetAria', { name: w.displayName })}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onForget(w.id);
+                            }}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
           </ScrollArea>
           <div className="ws-menu-foot">
+            {active && canToggleTrust && onToggleTrust && (
+              <button
+                type="button"
+                className={`ws-trust-btn ${activeTrusted ? 'is-trusted' : ''}`}
+                aria-pressed={activeTrusted}
+                title={t('workspace.agentTrustHint')}
+                onClick={() => onToggleTrust(active.id, !activeTrusted)}
+              >
+                {activeTrusted ? <ShieldCheck size={14} /> : <Shield size={14} />}
+                <span>{t('workspace.agentTrustToggle')}</span>
+                <span className={`ws-trust-state ${activeTrusted ? 'on' : ''}`}>
+                  {activeTrusted ? t('workspace.agentTrustOn') : t('workspace.agentTrustOff')}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               className="ws-add-btn"

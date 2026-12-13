@@ -1,5 +1,5 @@
-use crate::i18n::collate_error;
 use collate_core::error::AppError;
+use collate_engine::i18n::collate_error;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,7 +61,7 @@ fn pick_github_asset<'a>(
     fn score(name: &str, platform: &str, arch: &str) -> Option<i32> {
         let kind_ok = match platform {
             "darwin" => name.ends_with(".dmg"),
-            "win32" => name.ends_with(".exe"),
+            "win32" => name.ends_with(".exe") && !name.contains("collate-cli"),
             _ => false,
         };
         if !kind_ok {

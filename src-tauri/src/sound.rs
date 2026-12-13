@@ -271,6 +271,20 @@ impl SoundService {
     }
 }
 
+impl collate_engine::executor::ReviewLifecycleObserver for SoundService {
+    fn register_batch(&self, batch_id: &str, task_ids: &[String]) {
+        SoundService::register_batch(self, batch_id, task_ids);
+    }
+
+    fn register_task(&self, task_id: &str, batch_id: Option<&str>) {
+        SoundService::register_task(self, task_id, batch_id);
+    }
+
+    fn on_task_finished(&self, task_id: &str, batch_id: Option<&str>, state: &str, suppress: bool) {
+        SoundService::on_task_finished(self, task_id, batch_id, state, suppress);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn play_native(app: &tauri::AppHandle, cue: SoundCue) {
     use objc2::{AnyThread, rc::Retained};

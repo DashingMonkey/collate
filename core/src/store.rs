@@ -1,5 +1,6 @@
 use crate::{
     error::{AppError, Result},
+    lease::{NamedFileLock, SessionLockState, inspect_session_lock},
     model::Content,
     util::*,
 };
@@ -18,16 +19,30 @@ pub struct Store {
     pub root: PathBuf,
 }
 
+/// 打开模式：
+/// - `Desktop`：桌面端（具备单实例保证），启动时负责回收无 `owner_session` 的旧库遗留行并异步执行 GC；
+/// - `Cli`：无头 CLI / Hook / MCP，仅按活跃进程租约锁定向回收，绝不触碰 `owner_session IS NULL` 行，且跳过启动 GC。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    Desktop,
+    Cli,
+}
+
 /// 当前数据库结构版本，写入 `PRAGMA user_version`。
 /// 1.0.0 从未写入 user_version，老库读到 0；
 /// v1 为内容回收补索引；v2 放宽 `blob_metadata_immutable` 允许 `put_blob` 刷新 `created_at`；
-/// v3 放宽 `context_evidence.repo_id` 外键，允许无 Git 工作空间目录审查持久化源码证据。
-pub const SCHEMA_VERSION: i64 = 3;
+/// v3 放宽 `context_evidence.repo_id` 外键，允许无 Git 工作空间目录审查持久化源码证据；
+/// v4 引入跨进程 `owner_session`/`progress_json`、`workspaces.origin`、`reports.trigger` 与 `trusted_repositories`。
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// 操作日志与终态会话的保留天数；对齐 Git 默认的 `gc.reflogExpire`（90 天）。
 pub const GC_RETENTION_DAYS: u32 = 90;
 /// 回收未引用内容前的宽限期，避免删到正在捕获、尚未绑定引用的快照。
 pub const GC_GRACE_SECONDS: u32 = 3600;
+/// Hook 自动归档报告的保留天数上限。
+pub const HOOK_REPORT_RETENTION_DAYS: u32 = 7;
+/// 每个工作空间自动保留的最近 Hook 报告份数上限。
+pub const HOOK_REPORT_MAX_PER_WORKSPACE: usize = 20;
 
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,10 +56,12 @@ pub struct GcStats {
     pub drafts: usize,
     pub decisions: usize,
     pub sessions: usize,
+    pub hook_reports: usize,
 }
 
 impl Store {
-    pub fn open(root: &Path) -> Result<Self> {
+    /// 打开数据库并初始化/迁移 Schema（在 `.locks/migrate.lock` 保护下串行化），不执行僵尸会话恢复。
+    pub fn open_schema(root: &Path) -> Result<Self> {
         if !root.is_absolute() {
             return Err(AppError::i18n(
                 "INVALID_ARGUMENT",
@@ -59,6 +76,7 @@ impl Store {
         restrict_dir_mode(&root.join("content"));
         restrict_dir_mode(&root.join("content/sha256"));
         restrict_dir_mode(&root.join("staging"));
+        let _migrate_lock = NamedFileLock::lock_blocking(root, "migrate")?;
         let db_path = root.join("state.sqlite3");
         let mut db = Connection::open(&db_path)?;
         restrict_file_mode(&db_path);
@@ -97,13 +115,127 @@ impl Store {
                 migrate(&mut db, current)?;
             }
         }
-        db.execute("UPDATE review_sessions SET state='interrupted',version=version+1,updated_at=?1,finished_at=?1 WHERE state IN ('queued','preparing','running','finalizing','cancel_requested')", [now()])?;
-        db.execute("UPDATE executor_runs SET state='interrupted',finished_at=?1 WHERE state IN ('queued','running','cancel_requested')", [now()])?;
-        db.execute("UPDATE git_operations SET state=CASE WHEN kind='push' OR state='pushing' THEN 'push_outcome_unknown' WHEN kind='commit' THEN 'commit_outcome_unknown' ELSE 'failed' END,updated_at=?1,error_json=?2 WHERE state IN ('prepared','queued','validating','executing','committing','pushing','cancel_requested')", params![now(), json!({"code":"OUTCOME_UNKNOWN","i18nKey":"storage.interruptedOperation","message":"上次运行中断，请核对实际 Git 状态；操作不会自动重放","retry":"reconcile-first"}).to_string()])?;
         Ok(Self {
             db,
             root: root.to_path_buf(),
         })
+    }
+
+    /// 便捷入口（桌面端与单测默认模式）：建表/迁移后执行桌面端僵尸会话定向恢复。
+    pub fn open(root: &Path) -> Result<Self> {
+        let store = Self::open_schema(root)?;
+        store.recover_stale_sessions(OpenMode::Desktop)?;
+        Ok(store)
+    }
+
+    /// 按进程租约锁定向回收已死亡进程的残留非终态任务：
+    /// - 持有活跃 `.locks/session-<sid>.lock` 的进程任务绝不触碰；
+    /// - 锁文件可被 `try_lock()` 接管（原进程崩溃）或锁文件不存在（原进程已退出并释放租约；因所有进程均先持租约再写库）的会话纳入回收；
+    /// - `owner_session IS NULL`（v3 老库升级遗留）仅在 `OpenMode::Desktop` 下回收，`OpenMode::Cli` 永不触碰。
+    pub fn recover_stale_sessions(&self, mode: OpenMode) -> Result<()> {
+        let Some(_recovery_lock) = NamedFileLock::try_lock(&self.root, "recovery")? else {
+            return Ok(());
+        };
+        let mut sessions: std::collections::HashSet<Option<String>> =
+            std::collections::HashSet::new();
+        let collect =
+            |sql: &str, set: &mut std::collections::HashSet<Option<String>>| -> Result<()> {
+                let mut stmt = self.db.prepare(sql)?;
+                let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+                for row in rows {
+                    set.insert(row?);
+                }
+                Ok(())
+            };
+        collect(
+            "SELECT DISTINCT owner_session FROM review_sessions WHERE state IN ('queued','preparing','running','finalizing','cancel_requested')",
+            &mut sessions,
+        )?;
+        collect(
+            "SELECT DISTINCT owner_session FROM executor_runs WHERE state IN ('queued','running','cancel_requested')",
+            &mut sessions,
+        )?;
+        collect(
+            "SELECT DISTINCT owner_session FROM git_operations WHERE state IN ('prepared','queued','validating','executing','committing','pushing','cancel_requested')",
+            &mut sessions,
+        )?;
+
+        if sessions.is_empty() {
+            return Ok(());
+        }
+
+        let mut recover_null = false;
+        let mut dead_sessions: Vec<String> = Vec::new();
+        let mut dead_locks = Vec::new();
+
+        for owner in sessions {
+            match owner {
+                None => {
+                    if mode == OpenMode::Desktop {
+                        recover_null = true;
+                    }
+                }
+                Some(sid) => match inspect_session_lock(&self.root, &sid)? {
+                    SessionLockState::Alive => {}
+                    SessionLockState::Dead(dead_lock) => {
+                        dead_sessions.push(sid);
+                        dead_locks.push(dead_lock);
+                    }
+                    SessionLockState::Missing => {
+                        dead_sessions.push(sid);
+                    }
+                },
+            }
+        }
+
+        if !recover_null && dead_sessions.is_empty() {
+            return Ok(());
+        }
+
+        let t = now();
+        let interrupted_op_error = json!({
+            "code": "OUTCOME_UNKNOWN",
+            "i18nKey": "storage.interruptedOperation",
+            "message": "上次运行中断，请核对实际 Git 状态；操作不会自动重放",
+            "retry": "reconcile-first"
+        })
+        .to_string();
+
+        let tx = self.begin_immediate()?;
+        for sid in &dead_sessions {
+            tx.execute(
+                "UPDATE review_sessions SET state='interrupted',version=version+1,updated_at=?1,finished_at=?1 WHERE owner_session=?2 AND state IN ('queued','preparing','running','finalizing','cancel_requested')",
+                params![&t, sid],
+            )?;
+            tx.execute(
+                "UPDATE executor_runs SET state='interrupted',finished_at=?1 WHERE owner_session=?2 AND state IN ('queued','running','cancel_requested')",
+                params![&t, sid],
+            )?;
+            tx.execute(
+                "UPDATE git_operations SET state=CASE WHEN kind='push' OR state='pushing' THEN 'push_outcome_unknown' WHEN kind='commit' THEN 'commit_outcome_unknown' ELSE 'failed' END,updated_at=?1,error_json=?2 WHERE owner_session=?3 AND state IN ('prepared','queued','validating','executing','committing','pushing','cancel_requested')",
+                params![&t, &interrupted_op_error, sid],
+            )?;
+        }
+        if recover_null {
+            tx.execute(
+                "UPDATE review_sessions SET state='interrupted',version=version+1,updated_at=?1,finished_at=?1 WHERE owner_session IS NULL AND state IN ('queued','preparing','running','finalizing','cancel_requested')",
+                [&t],
+            )?;
+            tx.execute(
+                "UPDATE executor_runs SET state='interrupted',finished_at=?1 WHERE owner_session IS NULL AND state IN ('queued','running','cancel_requested')",
+                [&t],
+            )?;
+            tx.execute(
+                "UPDATE git_operations SET state=CASE WHEN kind='push' OR state='pushing' THEN 'push_outcome_unknown' WHEN kind='commit' THEN 'commit_outcome_unknown' ELSE 'failed' END,updated_at=?1,error_json=?2 WHERE owner_session IS NULL AND state IN ('prepared','queued','validating','executing','committing','pushing','cancel_requested')",
+                params![&t, &interrupted_op_error],
+            )?;
+        }
+        tx.commit()?;
+
+        for dead_lock in dead_locks {
+            dead_lock.cleanup();
+        }
+        Ok(())
     }
     /// 打开共享同一状态库的并发工作连接（不重复建表、迁移或执行启动恢复）。
     pub fn open_worker(root: &Path) -> Result<Self> {
@@ -314,15 +446,45 @@ impl Store {
         }
         Ok(bytes)
     }
-    /// 回收未引用的快照、内容对象与过期操作记录。
-    /// 只删除没有任何引用的数据；报告本身只由用户显式删除。
+    /// 回收未引用的快照、内容对象、过期操作记录与超限/超期 Hook 报告。
+    /// `desktop | cli | mcp` 报告只由用户显式删除；`trigger = 'hook'` 报告自动保留每工作空间最近 20 份且不超过 7 天。
     pub fn gc(&self, retention_days: u32, grace_seconds: u32) -> Result<GcStats> {
         let now = chrono::Utc::now();
         let cutoff = (now - chrono::Duration::days(i64::from(retention_days)))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let grace = (now - chrono::Duration::seconds(i64::from(grace_seconds)))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let hook_cutoff = (now - chrono::Duration::days(i64::from(HOOK_REPORT_RETENTION_DAYS)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let tx = self.begin_immediate()?;
+        let stale_hooks: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, review_id FROM ( \
+                   SELECT r.id, r.review_id, r.created_at, \
+                          ROW_NUMBER() OVER (PARTITION BY s.workspace_id ORDER BY r.created_at DESC, r.id DESC) AS rn \
+                   FROM reports r \
+                   JOIN review_sessions s ON s.id = r.review_id \
+                   WHERE r.trigger = 'hook' \
+                 ) WHERE created_at < ?1 OR rn > ?2",
+            )?;
+            stmt.query_map(
+                params![&hook_cutoff, HOOK_REPORT_MAX_PER_WORKSPACE as i64],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut hook_reports = 0usize;
+        for (report_id, review_id) in &stale_hooks {
+            tx.execute(
+                "DELETE FROM scope_decisions WHERE report_id=?1",
+                [report_id],
+            )?;
+            hook_reports += tx.execute("DELETE FROM reports WHERE id=?1", [report_id])?;
+            tx.execute(
+                "DELETE FROM review_sessions WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM reports WHERE review_id=?1)",
+                [review_id],
+            )?;
+        }
         let operations = tx.execute(
             "DELETE FROM git_operations WHERE state IN ('completed','committed','rejected_before_commit','failed','commit_failed','committed_push_failed','commit_outcome_unknown','push_outcome_unknown','committed_unverified','cancelled') AND updated_at < ?1",
             [&cutoff],
@@ -387,6 +549,7 @@ impl Store {
             drafts,
             decisions,
             sessions,
+            hook_reports,
         })
     }
     pub fn hydrate(&self, content: &Content, limit: usize) -> Result<Content> {
@@ -483,6 +646,67 @@ fn migrate(db: &mut Connection, from: i64) -> Result<()> {
                     "数据库外键完整性校验失败",
                 ));
             }
+        }
+        if from < 4 {
+            // v4：跨进程活跃任务归属与异步进度、工作空间来源、报告触发来源与仓库级信任授权表。
+            let ensure_column = |table: &str, col: &str, alter_sql: &str| -> Result<()> {
+                let exists: bool = tx.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
+                    ),
+                    [col],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    tx.execute_batch(alter_sql)?;
+                }
+                Ok(())
+            };
+            ensure_column(
+                "review_sessions",
+                "owner_session",
+                "ALTER TABLE review_sessions ADD COLUMN owner_session TEXT;",
+            )?;
+            ensure_column(
+                "review_sessions",
+                "progress_json",
+                "ALTER TABLE review_sessions ADD COLUMN progress_json TEXT CHECK(progress_json IS NULL OR json_valid(progress_json));",
+            )?;
+            ensure_column(
+                "executor_runs",
+                "owner_session",
+                "ALTER TABLE executor_runs ADD COLUMN owner_session TEXT;",
+            )?;
+            ensure_column(
+                "git_operations",
+                "owner_session",
+                "ALTER TABLE git_operations ADD COLUMN owner_session TEXT;",
+            )?;
+            ensure_column(
+                "workspaces",
+                "origin",
+                "ALTER TABLE workspaces ADD COLUMN origin TEXT NOT NULL DEFAULT 'user' CHECK(origin IN ('user','cli'));",
+            )?;
+            ensure_column(
+                "reports",
+                "trigger",
+                "ALTER TABLE reports ADD COLUMN trigger TEXT NOT NULL DEFAULT 'desktop' CHECK(trigger IN ('desktop','cli','mcp','hook'));",
+            )?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS review_sessions_owner ON review_sessions(owner_session)
+                   WHERE state IN ('queued','preparing','running','finalizing','cancel_requested');
+                 CREATE INDEX IF NOT EXISTS executor_runs_owner ON executor_runs(owner_session)
+                   WHERE state IN ('queued','running','cancel_requested');
+                 CREATE INDEX IF NOT EXISTS git_operations_owner ON git_operations(owner_session)
+                   WHERE state IN ('prepared','queued','validating','executing','committing','pushing','cancel_requested');
+                 CREATE INDEX IF NOT EXISTS reports_trigger_time ON reports(trigger, created_at DESC, id);
+                 CREATE TABLE IF NOT EXISTS trusted_repositories (
+                   common_dir_identity TEXT PRIMARY KEY,
+                   display_path TEXT NOT NULL,
+                   source TEXT NOT NULL CHECK(source IN ('cli-trust','project-integrate','desktop')),
+                   created_at TEXT NOT NULL
+                 );",
+            )?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -793,5 +1017,201 @@ mod tests {
             ddl.contains("REFERENCES repositories(id)"),
             "failed v2->v3 migration must roll back table rebuild DDL: {ddl}"
         );
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open(dir.path()).unwrap();
+            let t = now();
+            // 构造简化版 v3 语义（通过降版本号并删除 v4 索引/表模拟从 v3 升级）。
+            store
+                .db
+                .execute_batch(
+                    "DROP INDEX IF EXISTS review_sessions_owner;
+                     DROP INDEX IF EXISTS executor_runs_owner;
+                     DROP INDEX IF EXISTS git_operations_owner;
+                     DROP INDEX IF EXISTS reports_trigger_time;
+                     DROP TABLE IF EXISTS trusted_repositories;
+                     PRAGMA user_version=3;",
+                )
+                .unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,created_at,updated_at) VALUES ('ws-v3','ws','/tmp/ws',?1,'id-ws-v3',?2,?2)",
+                    params![b"/tmp/ws".as_slice(), &t],
+                )
+                .unwrap();
+        }
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(user_version(&store.db), SCHEMA_VERSION);
+        assert!(has_index(&store.db, "review_sessions_owner"));
+        assert!(has_index(&store.db, "executor_runs_owner"));
+        assert!(has_index(&store.db, "git_operations_owner"));
+        assert!(has_index(&store.db, "reports_trigger_time"));
+        let origin: String = store
+            .db
+            .query_row("SELECT origin FROM workspaces WHERE id='ws-v3'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(origin, "user");
+        let trust_exists: bool = store
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trusted_repositories')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(trust_exists);
+    }
+
+    #[test]
+    fn selective_recovery_preserves_live_leases_and_cli_never_touches_null_owner() {
+        use crate::lease::SessionLease;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_schema(dir.path()).unwrap();
+        let t = now();
+        store
+            .db
+            .execute(
+                "INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,created_at,updated_at) VALUES ('ws-rec','ws','/tmp/ws',?1,'id-ws-rec',?2,?2)",
+                params![b"/tmp/ws".as_slice(), &t],
+            )
+            .unwrap();
+
+        // 1. 存活进程（持租约锁）的任务
+        let live_lease = SessionLease::acquire(dir.path(), "sess-live").unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO review_sessions (id,workspace_id,state,intent,prompt_version,context_manifest_json,owner_session,created_at,updated_at) VALUES ('rev-live','ws-rec','running','','review-v2','{}','sess-live',?1,?1)",
+                [&t],
+            )
+            .unwrap();
+
+        // 2. 已崩溃进程（锁文件存在但无进程持有）的任务
+        let dead_lock_path = dir.path().join(".locks/session-sess-dead.lock");
+        fs::create_dir_all(dead_lock_path.parent().unwrap()).unwrap();
+        fs::File::create(&dead_lock_path).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO review_sessions (id,workspace_id,state,intent,prompt_version,context_manifest_json,owner_session,created_at,updated_at) VALUES ('rev-dead','ws-rec','running','','review-v2','{}','sess-dead',?1,?1)",
+                [&t],
+            )
+            .unwrap();
+
+        // 3. v3 遗留（owner_session IS NULL）的任务
+        store
+            .db
+            .execute(
+                "INSERT INTO review_sessions (id,workspace_id,state,intent,prompt_version,context_manifest_json,owner_session,created_at,updated_at) VALUES ('rev-null','ws-rec','running','','review-v2','{}',NULL,?1,?1)",
+                [&t],
+            )
+            .unwrap();
+
+        // Cli 模式恢复：只回收 sess-dead，绝不碰 sess-live 与 NULL！
+        store.recover_stale_sessions(OpenMode::Cli).unwrap();
+        let state_of = |rev_id: &str| -> String {
+            store
+                .db
+                .query_row(
+                    "SELECT state FROM review_sessions WHERE id=?1",
+                    [rev_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(state_of("rev-live"), "running");
+        assert_eq!(state_of("rev-dead"), "interrupted");
+        assert_eq!(state_of("rev-null"), "running");
+        assert!(
+            !dead_lock_path.exists(),
+            "dead session lock must be cleaned"
+        );
+
+        // Desktop 模式恢复：回收 NULL，同时依然保护存活的 sess-live。
+        store.recover_stale_sessions(OpenMode::Desktop).unwrap();
+        assert_eq!(state_of("rev-live"), "running");
+        assert_eq!(state_of("rev-null"), "interrupted");
+
+        drop(live_lease);
+    }
+
+    #[test]
+    fn gc_prunes_excess_and_expired_hook_reports_while_preserving_other_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let t = now();
+        store
+            .db
+            .execute(
+                "INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,created_at,updated_at) VALUES ('ws-gc','ws','/tmp/ws',?1,'id-ws-gc',?2,?2)",
+                params![b"/tmp/ws".as_slice(), &t],
+            )
+            .unwrap();
+
+        let insert_report = |rid: &str, trigger: &str, created_at: &str| {
+            let rev_id = format!("rev-{rid}");
+            store
+                .db
+                .execute(
+                    "INSERT INTO review_sessions (id,workspace_id,state,intent,prompt_version,context_manifest_json,created_at,updated_at,finished_at) VALUES (?1,'ws-gc','completed','','review-v2','{}',?2,?2,?2)",
+                    params![&rev_id, created_at],
+                )
+                .unwrap();
+            let md = format!("# Report {rid}");
+            store
+                .db
+                .execute(
+                    "INSERT INTO reports (id,review_id,raw_markdown,markdown_hash,coverage_json,metadata_json,trigger,created_at) VALUES (?1,?2,?3,?4,'{\"complete\":true}','{}',?5,?6)",
+                    params![rid, &rev_id, &md, digest(md.as_bytes()), trigger, created_at],
+                )
+                .unwrap();
+        };
+
+        // 插入 25 份近期 hook 报告（超出每工作空间 20 份上限 -> 应裁剪 5 份）。
+        let base_time = chrono::Utc::now() - chrono::Duration::hours(2);
+        for i in 0..25 {
+            let ts = (base_time + chrono::Duration::seconds(i))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            insert_report(&format!("hook-recent-{i:02}"), "hook", &ts);
+        }
+        // 插入 1 份 10 天前的过期 hook 报告（超 7 天 -> 应裁剪）。
+        let old_ts = (chrono::Utc::now() - chrono::Duration::days(10))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        insert_report("hook-expired", "hook", &old_ts);
+
+        // 插入 10 天前的 desktop / cli / mcp 报告（绝不可被自动裁剪）。
+        insert_report("desktop-old", "desktop", &old_ts);
+        insert_report("cli-old", "cli", &old_ts);
+        insert_report("mcp-old", "mcp", &old_ts);
+
+        let stats = store.gc(GC_RETENTION_DAYS, 0).unwrap();
+        assert_eq!(stats.hook_reports, 6);
+
+        let hook_remaining: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM reports WHERE trigger='hook'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hook_remaining, 20);
+        let non_hook_remaining: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM reports WHERE trigger IN ('desktop','cli','mcp')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_hook_remaining, 3);
     }
 }

@@ -157,7 +157,7 @@ impl Service {
         let mut snapshots = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut total = 0usize;
-        let mut commit_mode: Option<bool> = None;
+        let mut batch_kind: Option<String> = None;
         for input in requested {
             let repo = string(input, "repoId")?;
             if !seen.insert(repo) {
@@ -171,20 +171,84 @@ impl Service {
                 )
             })?;
             let requested_commit = optional_string(input, "commitOid");
-            let is_commit = requested_commit.is_some();
-            if let Some(prev) = commit_mode {
-                if prev != is_commit {
+            let requested_base = optional_string(input, "baseRef");
+            let explicit_kind = optional_string(input, "targetKind");
+            let resolved_kind = match explicit_kind {
+                Some("working-tree") => "working-tree",
+                Some("range") => "range",
+                Some("commit") => "commit",
+                Some("staged") => "staged",
+                Some(_) => return Err(invalid("targetKind")),
+                None => {
+                    if requested_commit.is_some() {
+                        "commit"
+                    } else if requested_base.is_some() {
+                        "range"
+                    } else {
+                        "staged"
+                    }
+                }
+            };
+            if let Some(ref prev) = batch_kind {
+                if prev != resolved_kind {
                     return Err(invalid_i18n(
                         "snapshot.mixedBatchModes",
-                        "单次批次不能混用暂存区与历史提交快照",
+                        "单次批次不能混用不同类型的快照",
                     ));
                 }
             } else {
-                commit_mode = Some(is_commit);
+                batch_kind = Some(resolved_kind.to_string());
             }
+
+            let only_paths = parse_optional_path_filter(input.get("onlyPaths"))?;
+            let exclusions = parse_optional_exclusions(input.get("exclusions"));
+
+            if resolved_kind == "working-tree" {
+                let include_untracked = input
+                    .get("includeUntracked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let snap = self.capture_working_tree_snapshot(
+                    &git,
+                    descriptor,
+                    include_untracked,
+                    only_paths.as_ref(),
+                    &exclusions,
+                    &mut total,
+                )?;
+                snapshots.push(snap);
+                continue;
+            }
+            if resolved_kind == "range" {
+                let base_ref = requested_base
+                    .ok_or_else(|| invalid_i18n("snapshot.invalidBaseRef", "无效的对比基准引用"))?;
+                let include_working = input
+                    .get("includeWorking")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let include_untracked = input
+                    .get("includeUntracked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let snap = self.capture_range_snapshot(
+                    &git,
+                    descriptor,
+                    base_ref,
+                    include_working,
+                    include_untracked,
+                    only_paths.as_ref(),
+                    &exclusions,
+                    &mut total,
+                )?;
+                snapshots.push(snap);
+                continue;
+            }
+
+            let is_commit = resolved_kind == "commit";
             let paths = git.validate_identity(&self.store, repo)?;
             let (head_oid, tree, branch_ref, changes, commit_oid, commit_subject, expected_check) =
-                if let Some(raw_commit) = requested_commit {
+                if is_commit {
+                    let raw_commit = requested_commit.ok_or_else(|| invalid("commitOid"))?;
                     valid_oid(raw_commit)?;
                     let verified_commit = git.text(
                         &paths.root,
@@ -226,37 +290,37 @@ impl Service {
                         None,
                     )
                 } else {
-                    let index_lock = self.repo_index_lock(repo);
-                    let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let status = git.status(&self.store, repo, self.session(), 0)?;
-                    let tree = status.expected.index_tree_oid.clone().ok_or_else(|| {
-                        AppError::i18n(
-                            "INDEX_CONFLICT",
-                            "snapshot.indexConflictCapture",
-                            "暂存区存在冲突，请在外部工具解决",
-                        )
-                    })?;
-                    let base = match status.expected.head_oid.clone() {
-                        Some(h) => h,
-                        None => git.empty_tree(&paths.root)?,
-                    };
-                    let changes = git.changes(&paths.root, &base, &tree)?;
-                    if changes.is_empty() {
-                        return Err(AppError::i18n(
-                            "EMPTY_INDEX",
-                            "snapshot.emptyIndex",
-                            "仓库没有暂存改动",
-                        ));
-                    }
-                    (
-                        status.expected.head_oid.clone(),
-                        tree,
-                        status.expected.branch_ref.clone(),
-                        changes,
-                        None,
-                        None,
-                        Some(status.expected),
-                    )
+                    self.with_repo_index_lock(repo, || {
+                        let status = git.status(&self.store, repo, self.session(), 0)?;
+                        let tree = status.expected.index_tree_oid.clone().ok_or_else(|| {
+                            AppError::i18n(
+                                "INDEX_CONFLICT",
+                                "snapshot.indexConflictCapture",
+                                "暂存区存在冲突，请在外部工具解决",
+                            )
+                        })?;
+                        let base = match status.expected.head_oid.clone() {
+                            Some(h) => h,
+                            None => git.empty_tree(&paths.root)?,
+                        };
+                        let changes = git.changes(&paths.root, &base, &tree)?;
+                        if changes.is_empty() {
+                            return Err(AppError::i18n(
+                                "EMPTY_INDEX",
+                                "snapshot.emptyIndex",
+                                "仓库没有暂存改动",
+                            ));
+                        }
+                        Ok((
+                            status.expected.head_oid.clone(),
+                            tree,
+                            status.expected.branch_ref.clone(),
+                            changes,
+                            None,
+                            None,
+                            Some(status.expected),
+                        ))
+                    })?
                 };
             if changes.len() > 2000 {
                 return Err(AppError::i18n(
@@ -268,28 +332,47 @@ impl Service {
             let mut files = Vec::new();
             for chunk in changes.chunks(256) {
                 let mut items = Vec::with_capacity(chunk.len() * 2);
+                let mut excl_flags = Vec::with_capacity(chunk.len());
                 for f in chunk {
-                    items.push((f.before_oid.clone(), f.before_mode.clone()));
-                    items.push((f.after_oid.clone(), f.after_mode.clone()));
+                    let is_excl = excluded_by_patterns(&exclusions, &f.path)
+                        || f.old_path
+                            .as_deref()
+                            .is_some_and(|op| excluded_by_patterns(&exclusions, op));
+                    excl_flags.push(is_excl);
+                    if !is_excl {
+                        items.push((f.before_oid.clone(), f.before_mode.clone()));
+                        items.push((f.after_oid.clone(), f.after_mode.clone()));
+                    }
                 }
-                let mut contents = git
-                    .objects_batch(&self.store, &paths.root, &items)?
-                    .into_iter();
-                for f in chunk {
-                    let before = contents.next().ok_or_else(|| {
-                        AppError::i18n(
-                            "INTERNAL_ERROR",
-                            "snapshot.missingBatchObject",
-                            "对象批处理结果缺失",
+                let mut contents = if items.is_empty() {
+                    Vec::new().into_iter()
+                } else {
+                    git.objects_batch(&self.store, &paths.root, &items)?
+                        .into_iter()
+                };
+                for (f, is_excl) in chunk.iter().zip(excl_flags) {
+                    let (before, after) = if is_excl {
+                        (
+                            omitted_content(&f.before_mode),
+                            omitted_content(&f.after_mode),
                         )
-                    })?;
-                    let after = contents.next().ok_or_else(|| {
-                        AppError::i18n(
-                            "INTERNAL_ERROR",
-                            "snapshot.missingBatchObject",
-                            "对象批处理结果缺失",
-                        )
-                    })?;
+                    } else {
+                        let b = contents.next().ok_or_else(|| {
+                            AppError::i18n(
+                                "INTERNAL_ERROR",
+                                "snapshot.missingBatchObject",
+                                "对象批处理结果缺失",
+                            )
+                        })?;
+                        let a = contents.next().ok_or_else(|| {
+                            AppError::i18n(
+                                "INTERNAL_ERROR",
+                                "snapshot.missingBatchObject",
+                                "对象批处理结果缺失",
+                            )
+                        })?;
+                        (b, a)
+                    };
                     total += before.byte_length as usize + after.byte_length as usize;
                     if total > 64 * 1024 * 1024 {
                         return Err(AppError::i18n(
@@ -317,18 +400,19 @@ impl Service {
                 }
             }
             if let Some(expected) = expected_check {
-                let index_lock = self.repo_index_lock(repo);
-                let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if expected.head_oid != git.head(&paths.root)
-                    || tree != git.tree(&paths.root)?
-                    || expected.branch_ref != git.branch(&paths.root)
-                {
-                    return Err(AppError::i18n(
-                        "STATE_CHANGED",
-                        "snapshot.changedDuringCapture",
-                        "快照捕获期间暂存区或 HEAD 改变",
-                    ));
-                }
+                self.with_repo_index_lock(repo, || {
+                    if expected.head_oid != git.head(&paths.root)
+                        || tree != git.tree(&paths.root)?
+                        || expected.branch_ref != git.branch(&paths.root)
+                    {
+                        return Err(AppError::i18n(
+                            "STATE_CHANGED",
+                            "snapshot.changedDuringCapture",
+                            "快照捕获期间暂存区或 HEAD 改变",
+                        ));
+                    }
+                    Ok(())
+                })?;
             }
             snapshots.push(Snapshot {
                 id: id(),
@@ -345,30 +429,33 @@ impl Service {
                 target_kind: Some(if is_commit { "commit" } else { "staged" }.into()),
                 commit_oid,
                 commit_subject,
+                base_ref: None,
+                merge_base_oid: None,
             });
         }
         for snapshot in &snapshots {
-            if snapshot.target_kind.as_deref() == Some("commit") {
+            if snapshot.target_kind.as_deref() != Some("staged") {
                 continue;
             }
-            let index_lock = self.repo_index_lock(&snapshot.repo_id);
-            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let paths = git.validate_identity(&self.store, &snapshot.repo_id)?;
-            if snapshot.head_oid != git.head(&paths.root)
-                || snapshot.index_tree_oid != git.tree(&paths.root)?
-                || snapshot.branch_ref != git.branch(&paths.root)
-            {
-                return Err(AppError::i18n(
-                    "STATE_CHANGED",
-                    "snapshot.changedDuringJointCapture",
-                    "联合捕获期间某仓库发生变化；未登记部分范围",
-                ));
-            }
+            self.with_repo_index_lock(&snapshot.repo_id, || {
+                let paths = git.validate_identity(&self.store, &snapshot.repo_id)?;
+                if snapshot.head_oid != git.head(&paths.root)
+                    || snapshot.index_tree_oid != git.tree(&paths.root)?
+                    || snapshot.branch_ref != git.branch(&paths.root)
+                {
+                    return Err(AppError::i18n(
+                        "STATE_CHANGED",
+                        "snapshot.changedDuringJointCapture",
+                        "联合捕获期间某仓库发生变化；未登记部分范围",
+                    ));
+                }
+                Ok(())
+            })?;
         }
         let tx = self.store.begin_immediate()?;
         for s in &snapshots {
             let manifest = encode(s)?;
-            tx.execute("INSERT INTO snapshots (id,repo_id,repository_name,head_oid,index_tree_oid,object_format,branch_name,manifest_digest,completeness,limitations_json,captured_at,manifest_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'complete','[]',?9,?10)",params![s.id,s.repo_id,s.repository_display_name,s.head_oid,s.index_tree_oid,s.object_format,s.branch_ref,digest(manifest.as_bytes()),s.captured_at,manifest])?;
+            tx.execute("INSERT INTO snapshots (id,repo_id,repository_name,head_oid,index_tree_oid,object_format,branch_name,manifest_digest,completeness,limitations_json,captured_at,manifest_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'complete',?9,?10,?11)",params![s.id,s.repo_id,s.repository_display_name,s.head_oid,s.index_tree_oid,s.object_format,s.branch_ref,digest(manifest.as_bytes()),encode(&s.limitations)?,s.captured_at,manifest])?;
             for f in &s.files {
                 let path = self.store.path(&s.repo_id, &f.path_key)?;
                 let old = f
@@ -381,6 +468,558 @@ impl Service {
         }
         tx.commit()?;
         value(snapshots)
+    }
+
+    /// 捕获无副作用的 `working-tree` 快照（绝不修改 `.git/index` 或 `.git/objects`）。
+    /// 支持 `onlyPaths` 白名单（面向 Hook `session_touched_paths`）、`exclusions` 隐私过滤及二次 TOCTOU 校验。
+    fn capture_working_tree_snapshot(
+        &self,
+        git: &Git,
+        descriptor: &Repository,
+        include_untracked: bool,
+        only_paths: Option<&std::collections::HashSet<String>>,
+        exclusions: &[String],
+        total_bytes: &mut usize,
+    ) -> Result<Snapshot> {
+        let paths = git.validate_identity(&self.store, &descriptor.id)?;
+        let base_total = *total_bytes;
+
+        for attempt in 0..3 {
+            *total_bytes = base_total;
+            let (head_oid, branch_ref, entries) =
+                git.working_status_v2(&paths.root, include_untracked)?;
+            if entries.iter().any(|e| e.conflict) {
+                return Err(AppError::i18n(
+                    "INDEX_CONFLICT",
+                    "snapshot.indexConflictCapture",
+                    "暂存区存在冲突，请在外部工具解决",
+                ));
+            }
+            let head_tree = match head_oid.as_deref() {
+                Some(h) => git.text(
+                    &paths.root,
+                    &["rev-parse", "--verify", &format!("{h}^{{tree}}")],
+                )?,
+                None => git.empty_tree(&paths.root)?,
+            };
+
+            let candidates = build_working_tree_candidates(&paths.root, &entries, only_paths);
+            if candidates.is_empty() {
+                return Err(AppError::i18n(
+                    "EMPTY_WORKING_TREE",
+                    "snapshot.emptyWorkingTree",
+                    "工作区没有可审查的未提交变更",
+                ));
+            }
+            if candidates.len() > 2000 {
+                return Err(AppError::i18n(
+                    "CONTENT_LIMIT",
+                    "snapshot.tooManyChangedFiles",
+                    "变更文件数量超过当前工程上限 2000；未调用模型",
+                ));
+            }
+
+            let dir =
+                cap_std::fs::Dir::open_ambient_dir(&paths.root, cap_std::ambient_authority())?;
+            let mut pre_stats: Vec<(Vec<u8>, Option<DiskStat>)> = Vec::new();
+            let mut before_oids: Vec<(usize, String, String)> = Vec::new();
+            let mut files_work: Vec<WorkingFileResolved> = Vec::with_capacity(candidates.len());
+
+            for (idx, c) in candidates.iter().enumerate() {
+                let is_excl = excluded_by_patterns(exclusions, &c.path)
+                    || c.old_path
+                        .as_deref()
+                        .is_some_and(|op| excluded_by_patterns(exclusions, op));
+                if is_excl {
+                    files_work.push(WorkingFileResolved {
+                        path: c.path.clone(),
+                        old_path: c.old_path.clone(),
+                        change: c.change.clone(),
+                        before: omitted_content(&c.before_mode),
+                        after: omitted_content(&c.after_mode),
+                    });
+                    continue;
+                }
+                if c.is_gitlink {
+                    files_work.push(WorkingFileResolved {
+                        path: c.path.clone(),
+                        old_path: c.old_path.clone(),
+                        change: c.change.clone(),
+                        before: if c.has_before {
+                            gitlink_content()
+                        } else {
+                            Content::absent()
+                        },
+                        after: if c.read_after_disk {
+                            gitlink_content()
+                        } else {
+                            Content::absent()
+                        },
+                    });
+                    continue;
+                }
+                if c.has_before && !c.before_oid.is_empty() {
+                    before_oids.push((idx, c.before_oid.clone(), c.before_mode.clone()));
+                }
+                if c.read_after_disk {
+                    pre_stats.push((c.path.clone(), disk_stat(&paths.root, &c.path)));
+                }
+                files_work.push(WorkingFileResolved {
+                    path: c.path.clone(),
+                    old_path: c.old_path.clone(),
+                    change: c.change.clone(),
+                    before: Content::absent(),
+                    after: Content::absent(),
+                });
+            }
+
+            // 批量读取 HEAD 侧对象（零写 .git）。
+            for chunk in before_oids.chunks(256) {
+                let items: Vec<(String, String)> = chunk
+                    .iter()
+                    .map(|(_, oid, mode)| (oid.clone(), mode.clone()))
+                    .collect();
+                let contents = git.objects_batch(&self.store, &paths.root, &items)?;
+                for ((idx, _, _), content) in chunk.iter().zip(contents) {
+                    *total_bytes += content.byte_length as usize;
+                    if *total_bytes > 64 * 1024 * 1024 {
+                        return Err(AppError::i18n(
+                            "CONTENT_LIMIT",
+                            "snapshot.batchContentLimit",
+                            "批次内容超过当前工程上限 64 MiB；未生成部分审查",
+                        ));
+                    }
+                    files_work[*idx].before = content;
+                }
+            }
+
+            // 通过 cap-std 安全读取磁盘侧内容，并存入 Collate 对象库 content/sha256/（零污染 .git/objects）。
+            let mut toctou_retry = false;
+            for (idx, c) in candidates.iter().enumerate() {
+                if !c.read_after_disk || c.is_gitlink {
+                    continue;
+                }
+                let is_excl = excluded_by_patterns(exclusions, &c.path)
+                    || c.old_path
+                        .as_deref()
+                        .is_some_and(|op| excluded_by_patterns(exclusions, op));
+                if is_excl {
+                    continue;
+                }
+                match read_disk_content_for_snapshot(
+                    &self.store,
+                    &paths.root,
+                    &dir,
+                    &c.path,
+                    &c.after_mode,
+                ) {
+                    Ok(Some(content)) => {
+                        *total_bytes += content.byte_length as usize;
+                        if *total_bytes > 64 * 1024 * 1024 {
+                            return Err(AppError::i18n(
+                                "CONTENT_LIMIT",
+                                "snapshot.batchContentLimit",
+                                "批次内容超过当前工程上限 64 MiB；未生成部分审查",
+                            ));
+                        }
+                        files_work[idx].after = content;
+                    }
+                    Ok(None) => {
+                        toctou_retry = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            // 二次 TOCTOU 复核：HEAD 与所有已读磁盘文件的 (mtime, len, is_symlink) 必须一致。
+            if !toctou_retry {
+                if git.head(&paths.root) != head_oid {
+                    toctou_retry = true;
+                } else {
+                    for (raw_path, expected_stat) in &pre_stats {
+                        if disk_stat(&paths.root, raw_path) != *expected_stat {
+                            toctou_retry = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if toctou_retry {
+                if attempt < 2 {
+                    continue;
+                }
+                return Err(AppError::i18n(
+                    "STATE_CHANGED",
+                    "snapshot.workingTreeMutated",
+                    "快照捕获期间工作区文件持续变化，请稍后重试",
+                ));
+            }
+
+            let mut snap_files = Vec::new();
+            for wf in files_work {
+                // 净无变化跳过（如先改后改回 HEAD 内容）。
+                if wf.before.kind == "stored"
+                    && wf.after.kind == "stored"
+                    && wf.before.blob_id == wf.after.blob_id
+                    && wf.before.mode == wf.after.mode
+                    && wf.old_path.is_none()
+                {
+                    continue;
+                }
+                snap_files.push(SnapshotFile {
+                    path_key: self.store.token(&descriptor.id, &wf.path)?,
+                    display_path: String::from_utf8_lossy(&wf.path).into_owned(),
+                    old_path_key: wf
+                        .old_path
+                        .as_ref()
+                        .map(|b| self.store.token(&descriptor.id, b))
+                        .transpose()?,
+                    old_display_path: wf
+                        .old_path
+                        .as_ref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned()),
+                    change: wf.change,
+                    before: wf.before,
+                    after: wf.after,
+                });
+            }
+            if snap_files.is_empty() {
+                return Err(AppError::i18n(
+                    "EMPTY_WORKING_TREE",
+                    "snapshot.emptyWorkingTree",
+                    "工作区没有可审查的未提交变更",
+                ));
+            }
+            return Ok(Snapshot {
+                id: id(),
+                repo_id: descriptor.id.clone(),
+                repository_display_name: descriptor.display_name.clone(),
+                head_oid,
+                index_tree_oid: head_tree,
+                branch_ref,
+                object_format: descriptor.object_format.clone(),
+                captured_at: now(),
+                files: snap_files,
+                completeness: "complete".into(),
+                limitations: vec![],
+                target_kind: Some("working-tree".into()),
+                commit_oid: None,
+                commit_subject: None,
+                base_ref: None,
+                merge_base_oid: None,
+            });
+        }
+        Err(AppError::i18n(
+            "STATE_CHANGED",
+            "snapshot.workingTreeMutated",
+            "快照捕获期间工作区文件持续变化，请稍后重试",
+        ))
+    }
+
+    /// 捕获基于 `git merge-base <baseRef> HEAD` 的分支/提交范围快照（可选叠加工作区未提交改动）。
+    #[allow(clippy::too_many_arguments)]
+    fn capture_range_snapshot(
+        &self,
+        git: &Git,
+        descriptor: &Repository,
+        base_ref: &str,
+        include_working: bool,
+        include_untracked: bool,
+        only_paths: Option<&std::collections::HashSet<String>>,
+        exclusions: &[String],
+        total_bytes: &mut usize,
+    ) -> Result<Snapshot> {
+        let paths = git.validate_identity(&self.store, &descriptor.id)?;
+        let head_oid = git
+            .head(&paths.root)
+            .ok_or_else(|| invalid_i18n("git.noCommitsYet", "尚无提交"))?;
+        let head_tree = git.text(
+            &paths.root,
+            &["rev-parse", "--verify", &format!("{head_oid}^{{tree}}")],
+        )?;
+        let branch_ref = git.branch(&paths.root);
+        let merge_base_oid = git.merge_base(&paths.root, base_ref, &head_oid)?;
+
+        let committed_changes = git.changes(&paths.root, &merge_base_oid, &head_oid)?;
+        let mut by_path: std::collections::BTreeMap<Vec<u8>, WorkingFileResolved> =
+            std::collections::BTreeMap::new();
+
+        // 1. 先加载 merge-base..HEAD 的提交变更。
+        let filtered_committed: Vec<&crate::git::RawChange> = committed_changes
+            .iter()
+            .filter(|c| path_filter_allows(only_paths, &c.path, c.old_path.as_deref()))
+            .collect();
+        if filtered_committed.len() > 2000 {
+            return Err(AppError::i18n(
+                "CONTENT_LIMIT",
+                "snapshot.tooManyChangedFiles",
+                "变更文件数量超过当前工程上限 2000；未调用模型",
+            ));
+        }
+        for chunk in filtered_committed.chunks(256) {
+            let mut items = Vec::with_capacity(chunk.len() * 2);
+            let mut excl_flags = Vec::with_capacity(chunk.len());
+            for f in chunk {
+                let is_excl = excluded_by_patterns(exclusions, &f.path)
+                    || f.old_path
+                        .as_deref()
+                        .is_some_and(|op| excluded_by_patterns(exclusions, op));
+                excl_flags.push(is_excl);
+                if !is_excl {
+                    items.push((f.before_oid.clone(), f.before_mode.clone()));
+                    items.push((f.after_oid.clone(), f.after_mode.clone()));
+                }
+            }
+            let mut contents = if items.is_empty() {
+                Vec::new().into_iter()
+            } else {
+                git.objects_batch(&self.store, &paths.root, &items)?
+                    .into_iter()
+            };
+            for (f, is_excl) in chunk.iter().zip(excl_flags) {
+                let (before, after) = if is_excl {
+                    (
+                        omitted_content(&f.before_mode),
+                        omitted_content(&f.after_mode),
+                    )
+                } else {
+                    let b = contents.next().ok_or_else(|| {
+                        AppError::i18n(
+                            "INTERNAL_ERROR",
+                            "snapshot.missingBatchObject",
+                            "对象批处理结果缺失",
+                        )
+                    })?;
+                    let a = contents.next().ok_or_else(|| {
+                        AppError::i18n(
+                            "INTERNAL_ERROR",
+                            "snapshot.missingBatchObject",
+                            "对象批处理结果缺失",
+                        )
+                    })?;
+                    *total_bytes += b.byte_length as usize + a.byte_length as usize;
+                    if *total_bytes > 64 * 1024 * 1024 {
+                        return Err(AppError::i18n(
+                            "CONTENT_LIMIT",
+                            "snapshot.batchContentLimit",
+                            "批次内容超过当前工程上限 64 MiB；未生成部分审查",
+                        ));
+                    }
+                    (b, a)
+                };
+                by_path.insert(
+                    f.path.clone(),
+                    WorkingFileResolved {
+                        path: f.path.clone(),
+                        old_path: f.old_path.clone(),
+                        change: f.change.clone(),
+                        before,
+                        after,
+                    },
+                );
+            }
+        }
+
+        // 2. 若启用 includeWorking，叠加工作区未提交改动（merge-base -> 磁盘最终态）。
+        if include_working {
+            match self.capture_working_tree_snapshot(
+                git,
+                descriptor,
+                include_untracked,
+                only_paths,
+                exclusions,
+                total_bytes,
+            ) {
+                Ok(wt_snap) => {
+                    if wt_snap.head_oid.as_deref() != Some(head_oid.as_str()) {
+                        return Err(AppError::i18n(
+                            "STATE_CHANGED",
+                            "snapshot.workingTreeMutated",
+                            "快照捕获期间仓库 HEAD 发生变化，请稍后重试",
+                        ));
+                    }
+                    for wf in wt_snap.files {
+                        let raw_path = self.store.path(&descriptor.id, &wf.path_key)?;
+                        let raw_old = wf
+                            .old_path_key
+                            .as_ref()
+                            .map(|k| self.store.path(&descriptor.id, k))
+                            .transpose()?;
+
+                        // 情况 A：工作区发生重命名（wt_old -> raw_path），优先按 wt_old 继承 merge-base 侧的 before 与 old_path。
+                        if wf.change == "renamed"
+                            && let Some(wt_old) = raw_old
+                        {
+                            let (before, orig_old) = if let Some(prev) = by_path.remove(&wt_old) {
+                                (prev.before, prev.old_path.or(Some(wt_old)))
+                            } else {
+                                (wf.before, Some(wt_old))
+                            };
+                            let after = wf.after;
+                            if before.kind == "absent" && after.kind == "absent" {
+                                continue;
+                            }
+                            if after.kind == "absent" {
+                                let del_path = orig_old.unwrap_or(raw_path);
+                                by_path.insert(
+                                    del_path.clone(),
+                                    WorkingFileResolved {
+                                        path: del_path,
+                                        old_path: None,
+                                        change: "deleted".to_string(),
+                                        before,
+                                        after,
+                                    },
+                                );
+                                continue;
+                            }
+                            let (final_old, final_change) = if before.kind == "absent" {
+                                (None, "added".to_string())
+                            } else if orig_old.as_deref() == Some(raw_path.as_slice()) {
+                                (None, "modified".to_string())
+                            } else {
+                                (orig_old, "renamed".to_string())
+                            };
+                            by_path.insert(
+                                raw_path.clone(),
+                                WorkingFileResolved {
+                                    path: raw_path,
+                                    old_path: final_old,
+                                    change: final_change,
+                                    before,
+                                    after,
+                                },
+                            );
+                            continue;
+                        }
+
+                        // 情况 B：常规修改 / 新增 / 删除 / 复制，按 raw_path 合并到 merge-base..HEAD 条目。
+                        if let Some(mut existing) = by_path.remove(&raw_path) {
+                            existing.after = wf.after;
+                            if existing.before.kind == "absent" && existing.after.kind == "absent" {
+                                continue;
+                            }
+                            if existing.after.kind == "absent" {
+                                // 若 merge-base..HEAD 中曾从 a -> b 重命名，工作区又删掉 b，则等价于删除原路径 a。
+                                if let Some(orig_mb_path) = existing.old_path.take() {
+                                    if let Some(recreated) = by_path.get_mut(&orig_mb_path)
+                                        && recreated.before.kind == "absent"
+                                    {
+                                        recreated.before = existing.before;
+                                        recreated.change = "modified".to_string();
+                                    } else {
+                                        existing.path = orig_mb_path.clone();
+                                        existing.change = "deleted".to_string();
+                                        by_path.insert(orig_mb_path, existing);
+                                    }
+                                } else {
+                                    existing.change = "deleted".to_string();
+                                    by_path.insert(raw_path, existing);
+                                }
+                                continue;
+                            }
+                            if existing.before.kind == "absent" {
+                                existing.old_path = None;
+                                existing.change = "added".to_string();
+                            } else if existing.old_path.is_some() {
+                                existing.change = "renamed".to_string();
+                            } else {
+                                existing.change = "modified".to_string();
+                            }
+                            by_path.insert(raw_path, existing);
+                        } else {
+                            by_path.insert(
+                                raw_path.clone(),
+                                WorkingFileResolved {
+                                    path: raw_path,
+                                    old_path: raw_old,
+                                    change: wf.change,
+                                    before: wf.before,
+                                    after: wf.after,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(e) if e.code == "EMPTY_WORKING_TREE" => {
+                    if git.head(&paths.root).as_deref() != Some(head_oid.as_str()) {
+                        return Err(AppError::i18n(
+                            "STATE_CHANGED",
+                            "snapshot.workingTreeMutated",
+                            "快照捕获期间仓库 HEAD 发生变化，请稍后重试",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if by_path.len() > 2000 {
+            return Err(AppError::i18n(
+                "CONTENT_LIMIT",
+                "snapshot.tooManyChangedFiles",
+                "变更文件数量超过当前工程上限 2000；未调用模型",
+            ));
+        }
+
+        let mut files = Vec::new();
+        for (_, wf) in by_path {
+            if wf.before.kind == "stored"
+                && wf.after.kind == "stored"
+                && wf.before.blob_id == wf.after.blob_id
+                && wf.before.mode == wf.after.mode
+                && wf.old_path.is_none()
+            {
+                continue;
+            }
+            files.push(SnapshotFile {
+                path_key: self.store.token(&descriptor.id, &wf.path)?,
+                display_path: String::from_utf8_lossy(&wf.path).into_owned(),
+                old_path_key: wf
+                    .old_path
+                    .as_ref()
+                    .map(|b| self.store.token(&descriptor.id, b))
+                    .transpose()?,
+                old_display_path: wf
+                    .old_path
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned()),
+                change: wf.change,
+                before: wf.before,
+                after: wf.after,
+            });
+        }
+        if files.is_empty() {
+            return Err(AppError::i18n(
+                "EMPTY_RANGE",
+                "snapshot.emptyRange",
+                "所选基准与当前状态之间没有文件变更",
+            ));
+        }
+
+        let mut limitations = Vec::new();
+        if include_working {
+            limitations.push("range-includes-working-tree".to_string());
+        }
+        Ok(Snapshot {
+            id: id(),
+            repo_id: descriptor.id.clone(),
+            repository_display_name: descriptor.display_name.clone(),
+            head_oid: Some(head_oid),
+            index_tree_oid: head_tree,
+            branch_ref,
+            object_format: descriptor.object_format.clone(),
+            captured_at: now(),
+            files,
+            completeness: "complete".into(),
+            limitations,
+            target_kind: Some("range".into()),
+            commit_oid: None,
+            commit_subject: None,
+            base_ref: Some(base_ref.trim().to_string()),
+            merge_base_oid: Some(merge_base_oid),
+        })
     }
     pub(super) fn seed_rules(&self) -> Result<()> {
         let message = json!({ "prompt": DEFAULT_MESSAGE_RULE_PROMPT });
@@ -757,4 +1396,352 @@ impl Service {
             _ => Err(invalid("profile method")),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct WorkingFileCandidate {
+    path: Vec<u8>,
+    old_path: Option<Vec<u8>>,
+    change: String,
+    has_before: bool,
+    before_oid: String,
+    before_mode: String,
+    read_after_disk: bool,
+    after_mode: String,
+    is_gitlink: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WorkingFileResolved {
+    path: Vec<u8>,
+    old_path: Option<Vec<u8>>,
+    change: String,
+    before: Content,
+    after: Content,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiskStat {
+    mtime_nanos: Option<u128>,
+    len: u64,
+    is_symlink: bool,
+}
+
+fn disk_stat(root: &Path, raw_path: &[u8]) -> Option<DiskStat> {
+    if safe_relative(raw_path).is_err() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(root.join(os(raw_path))).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some(DiskStat {
+        mtime_nanos,
+        len: meta.len(),
+        is_symlink: meta.file_type().is_symlink(),
+    })
+}
+
+fn normalize_filter_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+fn parse_optional_path_filter(
+    raw: Option<&Value>,
+) -> Result<Option<std::collections::HashSet<String>>> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = val.as_array().ok_or_else(|| invalid("onlyPaths"))?;
+    if arr.is_empty() {
+        return Ok(None);
+    }
+    let mut set = std::collections::HashSet::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| invalid("onlyPaths"))?;
+        let norm = normalize_filter_path(s);
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+    }
+    if set.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(set))
+    }
+}
+
+fn parse_optional_exclusions(raw: Option<&Value>) -> Vec<String> {
+    raw.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn path_filter_allows(
+    only_paths: Option<&std::collections::HashSet<String>>,
+    path: &[u8],
+    old_path: Option<&[u8]>,
+) -> bool {
+    let Some(set) = only_paths else {
+        return true;
+    };
+    let norm = normalize_filter_path(&String::from_utf8_lossy(path));
+    if set.contains(&norm) {
+        return true;
+    }
+    if let Some(op) = old_path {
+        let norm_old = normalize_filter_path(&String::from_utf8_lossy(op));
+        if set.contains(&norm_old) {
+            return true;
+        }
+    }
+    false
+}
+
+fn omitted_content(mode: &str) -> Content {
+    Content {
+        kind: "omitted".into(),
+        mode: if mode.is_empty() {
+            "100644".into()
+        } else {
+            mode.into()
+        },
+        ..Content::absent()
+    }
+}
+
+fn gitlink_content() -> Content {
+    Content {
+        kind: "gitlink".into(),
+        mode: "160000".into(),
+        ..Content::absent()
+    }
+}
+
+fn build_working_tree_candidates(
+    root: &Path,
+    entries: &[crate::git::WorkingStatusEntry],
+    only_paths: Option<&std::collections::HashSet<String>>,
+) -> Vec<WorkingFileCandidate> {
+    // 按路径归并去重：例如 `git rm --cached <path>` 后工作区文件仍存在时，
+    // `git status --porcelain=v2` 会对同一路径同时输出 `1 D.` 与 `? <path>` 两条记录，
+    // 必须收敛为单条带 HEAD before_oid 的记录，避免落库触发 (snapshot_id, path_key) 主键冲突。
+    let mut by_path: std::collections::BTreeMap<Vec<u8>, WorkingFileCandidate> =
+        std::collections::BTreeMap::new();
+    for e in entries {
+        if e.conflict {
+            continue;
+        }
+        if e.untracked {
+            if !path_filter_allows(only_paths, &e.path, None) {
+                continue;
+            }
+            let disk_mode = detect_disk_mode(root, &e.path);
+            if let Some(existing) = by_path.get_mut(&e.path) {
+                // 若此前已有已追踪删除记录（例如 R+D 释放了原路径后磁盘又新建同名文件），合并为 modified。
+                if existing.has_before && !existing.read_after_disk {
+                    existing.change = "modified".into();
+                    existing.read_after_disk = true;
+                    existing.after_mode = disk_mode;
+                }
+                continue;
+            }
+            by_path.insert(
+                e.path.clone(),
+                WorkingFileCandidate {
+                    path: e.path.clone(),
+                    old_path: None,
+                    change: "added".into(),
+                    has_before: false,
+                    before_oid: String::new(),
+                    before_mode: "000000".into(),
+                    read_after_disk: true,
+                    after_mode: disk_mode,
+                    is_gitlink: false,
+                },
+            );
+            continue;
+        }
+        let bytes = e.xy.as_bytes();
+        if bytes.len() != 2 {
+            continue;
+        }
+        let (x, y) = (bytes[0], bytes[1]);
+        let has_head = e.head_mode != "000000" && !e.head_oid.is_empty();
+        let is_gitlink =
+            e.head_mode == "160000" || e.worktree_mode == "160000" || e.sub.starts_with('S');
+
+        // AD（先暂存新建、再从工作区删除）：相对 HEAD 净无变化，跳过。
+        if x == b'A' && y == b'D' && !has_head {
+            continue;
+        }
+
+        // 重命名后又删除工作区目标文件：相对 HEAD 等价于原路径被删除（若原路径在磁盘上又有新文件则归并为 modified）。
+        if x == b'R' && y == b'D' {
+            let deleted_path = e.old_path.clone().unwrap_or_else(|| e.path.clone());
+            if !has_head || !path_filter_allows(only_paths, &deleted_path, None) {
+                continue;
+            }
+            let exists_orig = disk_stat(root, &deleted_path).is_some();
+            let candidate = if exists_orig {
+                WorkingFileCandidate {
+                    path: deleted_path.clone(),
+                    old_path: None,
+                    change: "modified".into(),
+                    has_before: true,
+                    before_oid: e.head_oid.clone(),
+                    before_mode: e.head_mode.clone(),
+                    read_after_disk: true,
+                    after_mode: detect_disk_mode(root, &deleted_path),
+                    is_gitlink,
+                }
+            } else {
+                WorkingFileCandidate {
+                    path: deleted_path.clone(),
+                    old_path: None,
+                    change: "deleted".into(),
+                    has_before: true,
+                    before_oid: e.head_oid.clone(),
+                    before_mode: e.head_mode.clone(),
+                    read_after_disk: false,
+                    after_mode: "000000".into(),
+                    is_gitlink,
+                }
+            };
+            by_path.insert(deleted_path, candidate);
+            continue;
+        }
+
+        if !path_filter_allows(only_paths, &e.path, e.old_path.as_deref()) {
+            continue;
+        }
+
+        let exists_on_disk = disk_stat(root, &e.path).is_some();
+        let deleted_final = y == b'D' || (x == b'D' && !exists_on_disk);
+        if deleted_final {
+            if !has_head {
+                continue;
+            }
+            by_path.insert(
+                e.path.clone(),
+                WorkingFileCandidate {
+                    path: e.path.clone(),
+                    old_path: None,
+                    change: "deleted".into(),
+                    has_before: true,
+                    before_oid: e.head_oid.clone(),
+                    before_mode: e.head_mode.clone(),
+                    read_after_disk: false,
+                    after_mode: "000000".into(),
+                    is_gitlink,
+                },
+            );
+            continue;
+        }
+
+        let after_mode = if e.worktree_mode != "000000" {
+            e.worktree_mode.clone()
+        } else {
+            detect_disk_mode(root, &e.path)
+        };
+        let change = if !has_head {
+            "added"
+        } else if x == b'R' {
+            "renamed"
+        } else if x == b'C' {
+            "copied"
+        } else if x == b'T' || y == b'T' {
+            "typechanged"
+        } else {
+            "modified"
+        };
+
+        by_path.insert(
+            e.path.clone(),
+            WorkingFileCandidate {
+                path: e.path.clone(),
+                old_path: e.old_path.clone(),
+                change: change.into(),
+                has_before: has_head,
+                before_oid: if has_head {
+                    e.head_oid.clone()
+                } else {
+                    String::new()
+                },
+                before_mode: if has_head {
+                    e.head_mode.clone()
+                } else {
+                    "000000".into()
+                },
+                read_after_disk: true,
+                after_mode,
+                is_gitlink,
+            },
+        );
+    }
+    by_path.into_values().collect()
+}
+
+fn detect_disk_mode(root: &Path, raw_path: &[u8]) -> String {
+    if safe_relative(raw_path).is_err() {
+        return "100644".into();
+    }
+    let Ok(meta) = fs::symlink_metadata(root.join(os(raw_path))) else {
+        return "100644".into();
+    };
+    if meta.file_type().is_symlink() {
+        return "120000".into();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return "100755".into();
+        }
+    }
+    "100644".into()
+}
+
+fn read_disk_content_for_snapshot(
+    store: &Store,
+    root: &Path,
+    dir: &cap_std::fs::Dir,
+    raw_path: &[u8],
+    mode: &str,
+) -> Result<Option<Content>> {
+    let rel = safe_relative(raw_path)?;
+    let full = root.join(rel);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        // 符号链接存字面目标路径，绝不跟随指向外部文件系统。
+        let target = link_beneath_dir(dir, raw_path)?;
+        let target_bytes = raw(target.as_os_str());
+        return Ok(Some(store.put_blob(&target_bytes, None, "120000")?));
+    }
+    if meta.is_dir() {
+        return Ok(Some(gitlink_content()));
+    }
+    let bytes = match read_beneath_dir(dir, raw_path, crate::git::MAX_BLOB) {
+        Ok(b) => b,
+        Err(e) if e.code == "FORBIDDEN_PATH" && !full.exists() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(store.put_blob(&bytes, None, mode)?))
 }

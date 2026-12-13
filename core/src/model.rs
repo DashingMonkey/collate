@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+fn default_workspace_origin() -> String {
+    "user".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../shared/generated/")]
@@ -12,6 +16,8 @@ pub struct Workspace {
     pub repository_ids: Vec<String>,
     pub created_at: String,
     pub forgotten: bool,
+    #[serde(default = "default_workspace_origin")]
+    pub origin: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +135,10 @@ pub struct Snapshot {
     pub commit_oid: Option<String>,
     #[serde(default)]
     pub commit_subject: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub merge_base_oid: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

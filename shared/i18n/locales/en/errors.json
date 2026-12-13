@@ -69,7 +69,9 @@
     "symlinkNotFollowed": "Symlinked directories are not followed",
     "readInsideAuthorizedFailed": "Unable to read file within authorized directory: {{detail}}",
     "notRegularFile": "Not a regular file",
-    "fileExceedsReadLimit": "File exceeds read size limit"
+    "fileExceedsReadLimit": "File exceeds read size limit",
+    "dataDirUnavailable": "Unable to resolve application data directory; set COLLATE_DATA_DIR explicitly",
+    "sessionLeaseBusy": "Session lease lock is already held"
   },
   "git": {
     "unavailable": "Git is unavailable",
@@ -118,6 +120,8 @@
     "historyCursorMismatch": "History cursor does not match this query",
     "commitDetailParseFailed": "Failed to parse commit details",
     "operationNotFound": "Operation record not found",
+    "repoLockBusy": "Repository index is busy in another Collate process; please retry shortly",
+    "notRepository": "Selected path is not a valid Git repository",
     "operationIdUuid": "operationId must be a UUID",
     "operationIdReused": "operationId was already used with different parameters",
     "snapshotRepoMismatch": "Snapshot does not belong to this repository",
@@ -167,6 +171,10 @@
     "repoNotInWorkspace": "Repository does not belong to this workspace",
     "mixedBatchModes": "Cannot mix staged and historical commit snapshots in one batch",
     "emptyCommit": "Selected commit has no file changes",
+    "emptyWorkingTree": "No reviewable uncommitted changes in working tree",
+    "emptyRange": "No file changes between the selected base ref and current state",
+    "invalidBaseRef": "Invalid base ref for range comparison",
+    "workingTreeMutated": "Working tree files changed repeatedly during snapshot capture; please retry",
     "stateChangedBeforeCapture": "Repository state changed before capture; refresh and retry",
     "indexConflictCapture": "Staging area has unresolved conflicts; resolve them externally",
     "emptyIndex": "Repository has no staged changes",
@@ -371,5 +379,11 @@
     "depthLimit": "Skipped deep directory: {{path}}",
     "cannotReadDir": "Unable to read directory: {{path}}",
     "cannotReadEntry": "Unable to read directory entry: {{path}}"
+  },
+  "cli": {
+    "bundledNotFound": "Bundled `collate` CLI binary was not found alongside Collate Desktop",
+    "installPathConflict": "Target path already exists and is not a Collate symlink; cancelled to avoid overwriting it",
+    "installFailed": "Failed to install the `collate` CLI",
+    "uninstallFailed": "Failed to uninstall the `collate` CLI"
   }
 }

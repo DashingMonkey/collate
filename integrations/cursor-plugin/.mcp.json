@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "collate": {
+      "command": "node",
+      "args": ["${CURSOR_PLUGIN_ROOT}/bin/run-collate.mjs", "mcp"]
+    }
+  }
+}

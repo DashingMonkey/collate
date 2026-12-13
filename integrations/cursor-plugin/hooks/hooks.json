@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": "node \"${CURSOR_PLUGIN_ROOT}/bin/run-collate.mjs\" hook cursor-post-edit",
+        "timeout": 5,
+        "failClosed": false
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": "node \"${CURSOR_PLUGIN_ROOT}/bin/run-collate.mjs\" hook cursor-post-edit",
+        "timeout": 5,
+        "failClosed": false
+      }
+    ],
+    "stop": [
+      {
+        "command": "node \"${CURSOR_PLUGIN_ROOT}/bin/run-collate.mjs\" hook cursor-stop",
+        "timeout": 120,
+        "failClosed": false
+      }
+    ]
+  }
+}

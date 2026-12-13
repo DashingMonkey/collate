@@ -1,26 +1,10 @@
+mod cli_install;
 mod commits;
-mod core_bridge;
-mod credentials;
-mod executor;
-mod i18n;
-mod orchestrator;
-mod prompts;
-mod provider;
-mod rules;
-mod skills;
 mod sound;
 mod updates;
 mod windows;
 
 use crate::{
-    core_bridge::CoreHandle,
-    credentials::{CredentialVault, ProfileCredentialService},
-    executor::Executor,
-    i18n::{
-        Locale, collate_error, current_locale, desktop_t, parse_ai_language_preference,
-        resolve_locale_preference, resolve_system_locale, set_desktop_locale,
-    },
-    skills::SkillStore,
     sound::{SoundCue, SoundService, resolve_shell_sound_enabled},
     windows::{
         ClaimOutcome, PendingFlush, WindowRegistry, format_window_title, merge_shell_setting,
@@ -28,6 +12,16 @@ use crate::{
     },
 };
 use collate_core::error::AppError;
+use collate_engine::{
+    core_bridge::CoreHandle,
+    credentials::{CredentialVault, ProfileCredentialService},
+    executor::{Executor, MessageStreamEvent},
+    i18n::{
+        Locale, collate_error, current_locale, desktop_t, parse_ai_language_preference,
+        resolve_locale_preference, resolve_system_locale, set_desktop_locale,
+    },
+    skills::SkillStore,
+};
 use serde_json::{Value, json};
 #[cfg(not(windows))]
 use std::process::Command;
@@ -72,7 +66,13 @@ const ALLOWED_METHODS: &[&str] = &[
     "workspace.opened",
     "workspace.list",
     "workspace.forget",
+    "workspace.pin",
+    "workspace.setTrust",
     "workspace.reveal",
+    "trust.list",
+    "cli.status",
+    "cli.install",
+    "cli.uninstall",
     "repository.list",
     "repository.discover",
     "repository.tree",
@@ -140,6 +140,10 @@ const WRITE_METHODS: &[&str] = &[
     "workspace.open",
     "workspace.activate",
     "workspace.forget",
+    "workspace.pin",
+    "workspace.setTrust",
+    "cli.install",
+    "cli.uninstall",
     "repository.discover",
     "git.configure",
     "git.stage",
@@ -195,6 +199,8 @@ const READ_OR_CONTROL_METHODS: &[&str] = &[
     "workspace.opened",
     "workspace.list",
     "workspace.reveal",
+    "trust.list",
+    "cli.status",
     "repository.list",
     "repository.tree",
     "files.list",
@@ -312,7 +318,7 @@ impl EventBus {
         }
     }
 
-    fn emit_message_stream(&self, ev: crate::executor::MessageStreamEvent) {
+    fn emit_message_stream(&self, ev: MessageStreamEvent) {
         let ws = ev.workspace_id.clone();
         let mut payload = json!({ "topic": "message.stream", "messageStream": ev });
         if let (Some(workspace_id), Some(obj)) = (&ws, payload.as_object_mut()) {
@@ -1857,6 +1863,83 @@ async fn dispatch_rpc(
                 .emit_workspaces_opened(state.windows.opened_workspaces());
             Ok(res)
         }
+        "workspace.pin" => {
+            let res = state.core.call("workspace.pin", params).await?;
+            state.events.emit_workspaces_changed();
+            Ok(res)
+        }
+        "workspace.setTrust" => {
+            let workspace_id = require_str(&params, "workspaceId")?.to_string();
+            let trusted = params
+                .get("trusted")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+            let repos = state
+                .core
+                .call("repository.list", json!({ "workspaceId": workspace_id }))
+                .await?;
+            let mut count = 0usize;
+            if let Some(arr) = repos.as_array() {
+                for repo in arr {
+                    let Some(identity) = repo
+                        .get("commonDirectoryIdentity")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if trusted {
+                        let display = repo
+                            .get("rootDisplayPath")
+                            .and_then(Value::as_str)
+                            .unwrap_or(identity);
+                        state
+                            .core
+                            .call(
+                                "trust.add",
+                                json!({
+                                    "commonDirIdentity": identity,
+                                    "displayPath": display,
+                                    "source": "desktop"
+                                }),
+                            )
+                            .await?;
+                    } else {
+                        state
+                            .core
+                            .call("trust.revoke", json!({ "commonDirIdentity": identity }))
+                            .await?;
+                    }
+                    count += 1;
+                }
+            }
+            Ok(json!({ "trusted": trusted, "repoCount": count }))
+        }
+        "trust.list" => state.core.call("trust.list", params).await,
+        "cli.status" => {
+            let status = tokio::task::spawn_blocking(cli_install::cli_status)
+                .await
+                .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?;
+            serde_json::to_value(status).map_err(|e| {
+                AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
+            })
+        }
+        "cli.install" => {
+            let status = tokio::task::spawn_blocking(cli_install::cli_install)
+                .await
+                .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))??;
+            serde_json::to_value(status).map_err(|e| {
+                AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
+            })
+        }
+        "cli.uninstall" => {
+            let status = tokio::task::spawn_blocking(cli_install::cli_uninstall)
+                .await
+                .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))??;
+            serde_json::to_value(status).map_err(|e| {
+                AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())
+            })
+        }
         "workspace.reveal" => {
             let workspace_id = require_str(&params, "workspaceId")?;
             let list = state.core.call("workspace.list", json!({})).await?;
@@ -2468,7 +2551,7 @@ pub fn run() {
                         events_stream.emit_message_stream(ev);
                     }),
                 )
-                .with_sound(Arc::clone(&sound)),
+                .with_lifecycle_observer(Arc::clone(&sound)),
             );
 
             let initial_dark = resolve_shell_dark(saved_shell.as_ref());
@@ -2739,6 +2822,22 @@ mod tests {
     fn format_exit_code_avoids_rust_debug_option_wrapper() {
         assert_eq!(format_exit_code(Some(1)), "exit code 1");
         assert_eq!(format_exit_code(None), "terminated by signal");
+    }
+
+    #[test]
+    fn core_default_data_root_matches_tauri_app_data_dir() {
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let identifier = conf["identifier"].as_str().unwrap().to_string();
+        assert_eq!(identifier, collate_core::data_dir::APP_IDENTIFIER);
+        let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+        ctx.config_mut().identifier = identifier;
+        let app = tauri::test::mock_builder()
+            .build(ctx)
+            .expect("build mock tauri app");
+        let tauri_dir = app.path().app_data_dir().expect("tauri app_data_dir");
+        let core_dir =
+            collate_core::data_dir::resolve_default_data_root().expect("core default data root");
+        assert_eq!(core_dir, tauri_dir);
     }
 
     #[cfg(windows)]

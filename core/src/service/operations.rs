@@ -36,7 +36,7 @@ impl Service {
             return Ok((op.into(), false));
         }
         let t = now();
-        self.store.db.execute("INSERT INTO git_operations (id,repo_id,kind,state,request_hash,request_json,created_at,updated_at) VALUES (?1,?2,?3,'prepared',?4,?5,?6,?6)",params![op,repo,kind,hash,p.to_string(),t])?;
+        self.store.db.execute("INSERT INTO git_operations (id,repo_id,kind,state,request_hash,request_json,owner_session,created_at,updated_at) VALUES (?1,?2,?3,'prepared',?4,?5,?6,?7,?7)",params![op,repo,kind,hash,p.to_string(),self.session(),t])?;
         Ok((op.into(), true))
     }
     fn op_state(&self, op: &str, state: &str, error: Option<&AppError>) -> Result<()> {
@@ -45,28 +45,28 @@ impl Service {
     }
     pub(super) fn stage_operation(&self, p: &Value, unstage: bool) -> Result<Value> {
         let repo = string(p, "repoId")?;
-        let repo_lock = self.repo_index_lock(repo);
-        let _repo_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut files: Vec<(String, Option<String>)> = Vec::new();
-        for item in p["files"].as_array().map(Vec::as_slice).unwrap_or_default() {
-            files.push((
-                string(item, "pathKey")?.to_string(),
-                optional_string(item, "oldPathKey").map(str::to_string),
-            ));
-        }
-        let (op, fresh) =
-            self.begin_operation(p, if unstage { "unstage" } else { "stage" }, repo)?;
-        if fresh {
-            self.op_state(&op, "executing", None)?;
-            let outcome = self
-                .git()
-                .and_then(|git| git.stage(&self.store, repo, &files, unstage));
-            match outcome {
-                Ok(()) => self.op_state(&op, "completed", None)?,
-                Err(e) => self.op_state(&op, "failed", Some(&e))?,
+        self.with_repo_index_lock(repo, || {
+            let mut files: Vec<(String, Option<String>)> = Vec::new();
+            for item in p["files"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                files.push((
+                    string(item, "pathKey")?.to_string(),
+                    optional_string(item, "oldPathKey").map(str::to_string),
+                ));
             }
-        }
-        value(self.operation(&op)?)
+            let (op, fresh) =
+                self.begin_operation(p, if unstage { "unstage" } else { "stage" }, repo)?;
+            if fresh {
+                self.op_state(&op, "executing", None)?;
+                let outcome = self
+                    .git()
+                    .and_then(|git| git.stage(&self.store, repo, &files, unstage));
+                match outcome {
+                    Ok(()) => self.op_state(&op, "completed", None)?,
+                    Err(e) => self.op_state(&op, "failed", Some(&e))?,
+                }
+            }
+            value(self.operation(&op)?)
+        })
     }
     pub(super) fn list_operations(&self, repo: Option<&str>) -> Result<Value> {
         let mut stmt = self.store.db.prepare(
@@ -100,8 +100,9 @@ impl Service {
     }
     pub(super) fn prepare_commit(&self, p: &Value) -> Result<Value> {
         let repo = string(p, "repoId")?;
-        let repo_lock = self.repo_index_lock(repo);
-        let _repo_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_repo_index_lock(repo, || self.prepare_commit_locked(p, repo))
+    }
+    fn prepare_commit_locked(&self, p: &Value, repo: &str) -> Result<Value> {
         let snap = self.snapshot(string(p, "snapshotId")?)?;
         if snap.repo_id != repo {
             return Err(invalid_i18n("git.snapshotRepoMismatch", "快照不属于此仓库"));
@@ -225,9 +226,7 @@ impl Service {
     }
     fn commit_inner(&self, op: &str, plan: &Value) -> Result<()> {
         let repo = string(plan, "repoId")?;
-        let actual_to_push = {
-            let index_lock = self.repo_index_lock(repo);
-            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let actual_to_push = self.with_repo_index_lock(repo, || {
             self.op_state(op, "validating", None)?;
             let git = self.git()?;
             let paths = git.validate_identity(&self.store, repo)?;
@@ -285,7 +284,7 @@ impl Service {
                     },
                     Some(&error),
                 )?;
-                return Ok(());
+                return Ok(None);
             }
             let Some(actual) = actual else {
                 return Err(AppError::i18n(
@@ -306,14 +305,17 @@ impl Service {
                 || git.head(&paths.root).as_deref() != Some(actual.as_str())
             {
                 self.op_state(op,"committed_unverified",Some(&AppError::i18n("STATE_CHANGED","git.committedUnverified","本地提交已创建，但内容或分支状态与提交计划不一致，已停止自动推送。请核对实际 commit；不会自动回滚或重复提交。")))?;
-                return Ok(());
+                return Ok(None);
             }
             self.op_state(op, "committed", None)?;
             self.store.db.execute(
                 "UPDATE message_drafts SET text='',edit_version=edit_version+1,updated_at=?1 WHERE id=?2 AND edit_version=?3",
                 params![now(), draft.id, draft.edit_version],
             )?;
-            actual
+            Ok(Some(actual))
+        })?;
+        let Some(actual_to_push) = actual_to_push else {
+            return Ok(());
         };
         // 本地提交完成后已释放 index 锁，网络推送阶段不再阻塞本仓的 status/diff 查询。
         if !plan["pushTarget"].is_null() {
@@ -451,24 +453,24 @@ impl Service {
                     )?;
                     (oid, remote, target)
                 } else {
-                    let index_lock = self.repo_index_lock(repo);
-                    let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let status = git.status(&self.store, repo, self.session(), 0)?;
-                    let upstream = status.upstream.ok_or_else(|| {
-                        AppError::i18n(
-                            "UPSTREAM_REQUIRED",
-                            "git.noUpstreamForPush",
-                            "没有明确 upstream，请先在外部 Git 工具配置",
-                        )
-                    })?;
-                    (
-                        status
-                            .expected
-                            .head_oid
-                            .ok_or_else(|| invalid_i18n("git.noCommitsYet", "尚无提交"))?,
-                        upstream.remote,
-                        upstream.target_ref,
-                    )
+                    self.with_repo_index_lock(repo, || {
+                        let status = git.status(&self.store, repo, self.session(), 0)?;
+                        let upstream = status.upstream.ok_or_else(|| {
+                            AppError::i18n(
+                                "UPSTREAM_REQUIRED",
+                                "git.noUpstreamForPush",
+                                "没有明确 upstream，请先在外部 Git 工具配置",
+                            )
+                        })?;
+                        Ok((
+                            status
+                                .expected
+                                .head_oid
+                                .ok_or_else(|| invalid_i18n("git.noCommitsYet", "尚无提交"))?,
+                            upstream.remote,
+                            upstream.target_ref,
+                        ))
+                    })?
                 };
             self.op_state(op, "pushing", None)?;
             return self.push_oid(op, repo, &oid, &remote, &target, false);
@@ -499,11 +501,8 @@ impl Service {
         // 不再提前拦截已暂存改动（对齐 VS Code 与 dsh-git-panel）：
         // 若已暂存文件与远端改动无冲突，git pull 可直接拉取并保留暂存区；
         // 若确实冲突或策略要求干净 index，由 git 自身安全拒绝且绝不自动 stash。
-        let status = {
-            let index_lock = self.repo_index_lock(repo);
-            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
-            git.status(&self.store, repo, self.session(), 0)?
-        };
+        let status =
+            self.with_repo_index_lock(repo, || git.status(&self.store, repo, self.session(), 0))?;
         let upstream = status.upstream.ok_or_else(|| {
             AppError::i18n(
                 "UPSTREAM_REQUIRED",
@@ -547,63 +546,63 @@ impl Service {
         if !fetched.success {
             return Err(git_error(&fetched.stderr));
         }
-        let index_lock = self.repo_index_lock(repo);
-        let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let after = git.status(&self.store, repo, self.session(), 0)?;
-        // 未暂存 / 未跟踪文件在 Fetch 前后本来就可能存在，不再作为"状态变化"；
-        // HEAD、index tree 与分支仍是冻结基准，任一变化即中止。
-        if after.expected.head_oid != status.expected.head_oid
-            || after.expected.index_tree_oid != status.expected.index_tree_oid
-            || after.expected.branch_ref != status.expected.branch_ref
-        {
-            return Err(AppError::i18n(
-                "STATE_CHANGED",
-                "git.worktreeChangedDuringFetch",
-                "Fetch 期间工作区发生变化，未执行 Pull",
-            ));
-        }
-        if configured.is_none()
-            && strategy.is_none()
-            && after
-                .upstream
-                .as_ref()
-                .is_some_and(|u| u.ahead > 0 && u.behind > 0)
-        {
-            return Err(AppError::i18n(
-                "PULL_STRATEGY_REQUIRED",
-                "git.pullStrategyRequired",
-                "本地与远端已分叉且未配置 Pull 策略，请选择 merge、rebase 或 ff-only",
-            ));
-        }
-        let mut args = vec!["pull"];
-        match strategy {
-            Some("merge") => args.push("--no-rebase"),
-            Some("rebase") => args.push("--rebase"),
-            Some("ff-only") => args.push("--ff-only"),
-            _ if configured.is_none() => args.push("--ff-only"),
-            _ => {}
-        }
-        let out = git.run(&paths.root, &args, None, true)?;
-        if !out.success {
-            return Err(git_error(&out.stderr));
-        }
-        self.op_state(op, "completed", None)?;
-        Ok(())
+        self.with_repo_index_lock(repo, || {
+            let after = git.status(&self.store, repo, self.session(), 0)?;
+            // 未暂存 / 未跟踪文件在 Fetch 前后本来就可能存在，不再作为"状态变化"；
+            // HEAD、index tree 与分支仍是冻结基准，任一变化即中止。
+            if after.expected.head_oid != status.expected.head_oid
+                || after.expected.index_tree_oid != status.expected.index_tree_oid
+                || after.expected.branch_ref != status.expected.branch_ref
+            {
+                return Err(AppError::i18n(
+                    "STATE_CHANGED",
+                    "git.worktreeChangedDuringFetch",
+                    "Fetch 期间工作区发生变化，未执行 Pull",
+                ));
+            }
+            if configured.is_none()
+                && strategy.is_none()
+                && after
+                    .upstream
+                    .as_ref()
+                    .is_some_and(|u| u.ahead > 0 && u.behind > 0)
+            {
+                return Err(AppError::i18n(
+                    "PULL_STRATEGY_REQUIRED",
+                    "git.pullStrategyRequired",
+                    "本地与远端已分叉且未配置 Pull 策略，请选择 merge、rebase 或 ff-only",
+                ));
+            }
+            let mut args = vec!["pull"];
+            match strategy {
+                Some("merge") => args.push("--no-rebase"),
+                Some("rebase") => args.push("--rebase"),
+                Some("ff-only") => args.push("--ff-only"),
+                _ if configured.is_none() => args.push("--ff-only"),
+                _ => {}
+            }
+            let out = git.run(&paths.root, &args, None, true)?;
+            if !out.success {
+                return Err(git_error(&out.stderr));
+            }
+            self.op_state(op, "completed", None)?;
+            Ok(())
+        })
     }
     /// 执行 `git reset --soft/--hard HEAD~1`：强制复核 expectedHeadOid 与父提交存在性，
     /// 避免在 HEAD 已移动时误撤其他提交，也不自动回滚或重放。
     pub(super) fn reset_operation(&self, p: &Value) -> Result<Value> {
         let repo = string(p, "repoId")?;
-        let repo_lock = self.repo_index_lock(repo);
-        let _repo_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (op, fresh) = self.begin_operation(p, "reset", repo)?;
-        if fresh {
-            self.op_state(&op, "validating", None)?;
-            if let Err(e) = self.reset_inner(&op, repo, p) {
-                self.op_state(&op, "failed", Some(&e))?;
+        self.with_repo_index_lock(repo, || {
+            let (op, fresh) = self.begin_operation(p, "reset", repo)?;
+            if fresh {
+                self.op_state(&op, "validating", None)?;
+                if let Err(e) = self.reset_inner(&op, repo, p) {
+                    self.op_state(&op, "failed", Some(&e))?;
+                }
             }
-        }
-        value(self.operation(&op)?)
+            value(self.operation(&op)?)
+        })
     }
     fn reset_inner(&self, op: &str, repo: &str, p: &Value) -> Result<()> {
         let mode = string(p, "mode")?;
@@ -708,11 +707,8 @@ impl Service {
         let operation = self.operation(string(p, "operationId")?)?;
         let git = self.git()?;
         let root = Git::paths(&self.store, &operation.repo_id)?.root;
-        let current_tree = {
-            let index_lock = self.repo_index_lock(&operation.repo_id);
-            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
-            git.tree(&root).ok()
-        };
+        let current_tree =
+            self.with_repo_index_lock(&operation.repo_id, || Ok(git.tree(&root).ok()))?;
         let mut facts = json!({"currentHead":git.head(&root),"currentTree":current_tree,"automaticReplay":false});
         if let Some(oid) = &operation.actual_commit_oid {
             let target:Option<(String,String)>=self.store.db.query_row("SELECT remote_name,target_ref FROM git_operations WHERE id=?1 AND remote_name IS NOT NULL AND target_ref IS NOT NULL",[&operation.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;

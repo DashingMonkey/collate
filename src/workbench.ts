@@ -13,13 +13,16 @@ import type {
   Profile,
   Report,
   ReportReadFile,
+  ReportTargetKind,
   ReportTargetMeta,
   Repository,
   RepositoryStatus,
   RepositoryTree,
+  SeverityCounts,
   Snapshot,
   Task,
   ThinkingMode,
+  Workspace,
 } from '../shared/types';
 import { isThinkingMode, profileModels } from '../shared/models';
 
@@ -200,6 +203,7 @@ export function buildChangeGroups(
 }
 
 export function reportMatchesIndex(report: Report, statuses: RepositoryStatus[]) {
+  if (reportKind(report) !== 'staged') return false;
   const staged = statuses.filter((status) => status.entries.some(isStaged));
   return (
     staged.length === report.snapshots.length &&
@@ -472,19 +476,32 @@ export function reportTargetMeta(report: {
   const raw = report.metadata?.reviewTarget as ReportTargetMeta | undefined;
   if (
     raw &&
-    (raw.kind === 'commit' || raw.kind === 'staged' || raw.kind === 'codebase') &&
+    (raw.kind === 'commit' ||
+      raw.kind === 'staged' ||
+      raw.kind === 'codebase' ||
+      raw.kind === 'working-tree' ||
+      raw.kind === 'range') &&
     Array.isArray(raw.items)
   )
     return raw;
   if (report.snapshots?.length) {
-    const isCommit = report.snapshots.some((s) => s.targetKind === 'commit');
+    const firstKind = report.snapshots[0]?.targetKind;
+    const inferredKind: ReportKind = report.snapshots.some((s) => s.targetKind === 'commit')
+      ? 'commit'
+      : firstKind === 'working-tree'
+        ? 'working-tree'
+        : firstKind === 'range'
+          ? 'range'
+          : 'staged';
     return {
-      kind: isCommit ? 'commit' : 'staged',
+      kind: inferredKind,
       items: report.snapshots.map((s) => ({
         repoId: s.repoId,
         repoName: s.repositoryDisplayName,
         commitOid: s.commitOid ?? null,
         commitSubject: s.commitSubject ?? null,
+        baseRef: s.baseRef ?? null,
+        mergeBaseOid: s.mergeBaseOid ?? null,
         fileCount: s.files.length,
       })),
     };
@@ -492,7 +509,7 @@ export function reportTargetMeta(report: {
   return null;
 }
 
-export type ReportKind = 'staged' | 'commit' | 'codebase';
+export type ReportKind = ReportTargetKind;
 
 export function reportKind(report: {
   metadata?: Record<string, unknown>;
@@ -515,6 +532,48 @@ export function isCodebaseReport(report: {
   return reportKind(report) === 'codebase';
 }
 
+export function isWorkingTreeReport(report: {
+  metadata?: Record<string, unknown>;
+  snapshots?: Snapshot[];
+}): boolean {
+  return reportKind(report) === 'working-tree';
+}
+
+export function isRangeReport(report: {
+  metadata?: Record<string, unknown>;
+  snapshots?: Snapshot[];
+}): boolean {
+  return reportKind(report) === 'range';
+}
+
+/** 读取报告的 4 级严重度计数（历史旧报告无此字段时返回 null，无损降级）。 */
+export function reportSeverityCounts(report: { metadata?: Record<string, unknown> }): SeverityCounts | null {
+  const raw = report.metadata?.severityCounts;
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const critical = typeof rec.critical === 'number' && Number.isFinite(rec.critical) ? rec.critical : null;
+  const high = typeof rec.high === 'number' && Number.isFinite(rec.high) ? rec.high : null;
+  const medium = typeof rec.medium === 'number' && Number.isFinite(rec.medium) ? rec.medium : null;
+  const low = typeof rec.low === 'number' && Number.isFinite(rec.low) ? rec.low : null;
+  if (critical === null || high === null || medium === null || low === null) return null;
+  return { critical, high, medium, low };
+}
+
+/** 将未遗忘的工作空间拆分为用户显式打开的主工作空间与外部 CLI/Hook 隐式工作空间。 */
+export function partitionWorkspaces(workspaces: readonly Workspace[]): {
+  userWorkspaces: Workspace[];
+  cliWorkspaces: Workspace[];
+} {
+  const userWorkspaces: Workspace[] = [];
+  const cliWorkspaces: Workspace[] = [];
+  for (const w of workspaces) {
+    if (w.forgotten) continue;
+    if (w.origin === 'cli') cliWorkspaces.push(w);
+    else userWorkspaces.push(w);
+  }
+  return { userWorkspaces, cliWorkspaces };
+}
+
 export function reportReadFiles(report: { metadata?: Record<string, unknown> }): ReportReadFile[] {
   const raw = report.metadata?.readFiles;
   if (!Array.isArray(raw)) return [];
@@ -528,13 +587,15 @@ export function reportReadFiles(report: { metadata?: Record<string, unknown> }):
   );
 }
 
-/** 统一三类审查报告的规范标题（左侧列表与右侧报告正文共用）。 */
+/** 统一各类审查报告的规范标题（左侧列表与右侧报告正文共用）。 */
 export function reportTitle(
   report: { metadata?: Record<string, unknown>; snapshots?: Snapshot[] },
   t?: TFunction,
 ): string {
   const kind = reportKind(report);
   if (kind === 'commit') return t ? t('workbench:report.titleCommit') : '历史提交审查报告';
+  if (kind === 'working-tree') return t ? t('workbench:report.titleWorkingTree') : '工作区变更审查报告';
+  if (kind === 'range') return t ? t('workbench:report.titleRange') : '分支范围审查报告';
   if (kind === 'codebase') {
     const target = reportTargetMeta(report);
     const workspaceOnly = Boolean(
@@ -548,7 +609,7 @@ export function reportTitle(
   return t ? t('workbench:report.titleStaged') : '暂存代码审查报告';
 }
 
-/** 提取报告对象的紧凑摘要（仓库名 / 仓库名@hash），供左侧列表第二行与提示复用。 */
+/** 提取报告对象的紧凑摘要（仓库名 / 仓库名@hash / 仓库名 (base..HEAD)），供左侧列表第二行与提示复用。 */
 export function reportTargetSummary(
   report: { metadata?: Record<string, unknown>; snapshots?: Snapshot[] },
   t?: TFunction,
@@ -561,6 +622,9 @@ export function reportTargetSummary(
       if (target.kind === 'commit') {
         const short = item.commitOid ? item.commitOid.slice(0, 8) : '';
         return short ? `${item.repoName}@${short}` : item.repoName;
+      }
+      if (target.kind === 'range') {
+        return item.baseRef ? `${item.repoName} (${item.baseRef}..HEAD)` : item.repoName;
       }
       if (target.kind === 'codebase' && item.paths?.length) {
         return t

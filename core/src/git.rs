@@ -114,6 +114,20 @@ pub struct RawChange {
     pub after_mode: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct WorkingStatusEntry {
+    pub path: Vec<u8>,
+    pub old_path: Option<Vec<u8>>,
+    pub xy: String,
+    pub sub: String,
+    pub head_mode: String,
+    pub index_mode: String,
+    pub worktree_mode: String,
+    pub head_oid: String,
+    pub conflict: bool,
+    pub untracked: bool,
+}
+
 fn drain(mut input: impl Read, max: usize) -> std::io::Result<(Vec<u8>, bool)> {
     let mut all = Vec::new();
     let mut buf = [0; 8192];
@@ -727,6 +741,186 @@ impl Git {
             behind: n.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
         })
     }
+    /// 只读解析 `git status --porcelain=v2 -z --branch`，绝不触发 `write-tree` 或修改 `.git/index`。
+    pub fn working_status_v2(
+        &self,
+        root: &Path,
+        include_untracked: bool,
+    ) -> Result<(Option<String>, Option<String>, Vec<WorkingStatusEntry>)> {
+        let untracked_flag = if include_untracked {
+            "--untracked-files=all"
+        } else {
+            "--untracked-files=no"
+        };
+        let output = self.bytes(
+            root,
+            &["status", "--porcelain=v2", "-z", "--branch", untracked_flag],
+        )?;
+        let parts: Vec<_> = output.split(|b| *b == 0).collect();
+        let mut head_oid: Option<String> = None;
+        let mut branch_ref: Option<String> = None;
+        let mut entries = Vec::new();
+        let mut i = 0;
+        while i < parts.len() {
+            let line = parts[i];
+            i += 1;
+            if line.is_empty() {
+                continue;
+            }
+            if line[0] == b'#' {
+                let header = String::from_utf8_lossy(line);
+                if let Some(oid) = header.strip_prefix("# branch.oid ") {
+                    let oid = oid.trim();
+                    head_oid = if oid.is_empty() || oid == "(initial)" {
+                        None
+                    } else {
+                        Some(oid.to_string())
+                    };
+                } else if let Some(head_name) = header.strip_prefix("# branch.head ") {
+                    let head_name = head_name.trim();
+                    branch_ref = if head_name.is_empty() || head_name == "(detached)" {
+                        None
+                    } else {
+                        Some(format!("refs/heads/{head_name}"))
+                    };
+                }
+                continue;
+            }
+            if line.len() < 3 || line[1] != b' ' {
+                return Err(AppError::i18n(
+                    "GIT_PARSE_ERROR",
+                    "git.invalidStatusRecord",
+                    "无效 status 记录",
+                ));
+            }
+            match line[0] {
+                b'?' => {
+                    entries.push(WorkingStatusEntry {
+                        path: line[2..].to_vec(),
+                        old_path: None,
+                        xy: "??".to_string(),
+                        sub: "N...".to_string(),
+                        head_mode: "000000".to_string(),
+                        index_mode: "000000".to_string(),
+                        worktree_mode: "000000".to_string(),
+                        head_oid: String::new(),
+                        conflict: false,
+                        untracked: true,
+                    });
+                }
+                b'!' => {}
+                b'1' | b'2' => {
+                    let count = if line[0] == b'1' { 9 } else { 10 };
+                    let fields: Vec<_> = line.splitn(count, |b| *b == b' ').collect();
+                    if fields.len() != count {
+                        return Err(AppError::i18n(
+                            "GIT_PARSE_ERROR",
+                            "git.invalidStatusRecord",
+                            "无效 status 记录",
+                        ));
+                    }
+                    let xy = std::str::from_utf8(fields[1])
+                        .map_err(|_| {
+                            AppError::i18n("GIT_PARSE_ERROR", "git.invalidStatusCode", "无效状态码")
+                        })?
+                        .to_string();
+                    let sub = String::from_utf8_lossy(fields[2]).into_owned();
+                    let head_mode = String::from_utf8_lossy(fields[3]).into_owned();
+                    let index_mode = String::from_utf8_lossy(fields[4]).into_owned();
+                    let worktree_mode = String::from_utf8_lossy(fields[5]).into_owned();
+                    let h_oid = String::from_utf8_lossy(fields[6]).into_owned();
+                    let old_path = if line[0] == b'2' {
+                        let p = parts.get(i).ok_or_else(|| {
+                            AppError::i18n(
+                                "GIT_PARSE_ERROR",
+                                "git.missingRenamePath",
+                                "缺失重命名路径",
+                            )
+                        })?;
+                        i += 1;
+                        Some(p.to_vec())
+                    } else {
+                        None
+                    };
+                    entries.push(WorkingStatusEntry {
+                        path: fields[count - 1].to_vec(),
+                        old_path,
+                        xy,
+                        sub,
+                        head_mode,
+                        index_mode,
+                        worktree_mode,
+                        head_oid: h_oid,
+                        conflict: false,
+                        untracked: false,
+                    });
+                }
+                b'u' => {
+                    let fields: Vec<_> = line.splitn(11, |b| *b == b' ').collect();
+                    if fields.len() != 11 {
+                        return Err(AppError::i18n(
+                            "GIT_PARSE_ERROR",
+                            "git.invalidStatusRecord",
+                            "无效 status 记录",
+                        ));
+                    }
+                    entries.push(WorkingStatusEntry {
+                        path: fields[10].to_vec(),
+                        old_path: None,
+                        xy: String::from_utf8_lossy(fields[1]).into_owned(),
+                        sub: String::from_utf8_lossy(fields[2]).into_owned(),
+                        head_mode: "000000".to_string(),
+                        index_mode: "000000".to_string(),
+                        worktree_mode: "000000".to_string(),
+                        head_oid: String::new(),
+                        conflict: true,
+                        untracked: false,
+                    });
+                }
+                _ => {
+                    return Err(AppError::i18n(
+                        "GIT_PARSE_ERROR",
+                        "git.unsupportedStatusRecord",
+                        "不支持的 Git 状态记录",
+                    ));
+                }
+            }
+        }
+        Ok((head_oid, branch_ref, entries))
+    }
+
+    /// 校验并解析外部传入的提交引用（防选项注入：拒绝前导 `-`、空白与控制字符）。
+    pub fn resolve_commit_oid(&self, root: &Path, rev_expr: &str) -> Result<String> {
+        let trimmed = rev_expr.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.contains('\0')
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(AppError::i18n(
+                "INVALID_ARGUMENT",
+                "snapshot.invalidBaseRef",
+                "无效的对比基准引用",
+            ));
+        }
+        self.text(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{trimmed}^{{commit}}"),
+            ],
+        )
+    }
+
+    /// 计算三点范围对比基准 `git merge-base <base_ref> <head_oid>`。
+    pub fn merge_base(&self, root: &Path, base_ref: &str, head_oid: &str) -> Result<String> {
+        let base_commit = self.resolve_commit_oid(root, base_ref)?;
+        valid_oid(head_oid)?;
+        self.text(root, &["merge-base", &base_commit, head_oid])
+    }
+
     pub fn changes(&self, root: &Path, base: &str, target: &str) -> Result<Vec<RawChange>> {
         valid_oid(base)?;
         valid_oid(target)?;

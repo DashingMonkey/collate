@@ -1,6 +1,12 @@
 use crate::{
+    config::ReviewDepth,
     core_bridge::CoreHandle,
     credentials::{ProfileCredentialService, ResolveKeyOverride, normalize_api_key},
+    findings::{
+        FailOnThreshold, StructuredReview, build_submit_review_result_tool,
+        extract_trailing_findings_comment, filter_blocking_findings, parse_structured_review_json,
+        render_structured_markdown,
+    },
     i18n::{Locale, ai_t, collate_error, current_ai_locale, desktop_t, desktop_t_params},
     orchestrator::{
         OrchestrationCheckpoint, PendingSubagentBatch, ReviewOrchestrationState,
@@ -10,7 +16,8 @@ use crate::{
     prompts::{
         ReviewMode, RuleInferSample, build_context_tools, build_readonly_tools,
         build_subagent_tool, commit_message_messages, diagram_repair_messages, forbidden_tool_hint,
-        review_system_prompt, review_user_task_label, rule_infer_messages, tool_arg_error_hint,
+        review_system_prompt_for_depth, review_user_task_label, rule_infer_messages,
+        tool_arg_error_hint,
     },
     provider::{
         ChatMessage, CompleteOptions, ConcurrencyPool, ProfileConfig, RemoteModelInfo,
@@ -24,11 +31,11 @@ use crate::{
         extract_message_rule_prompt, is_builtin_default_review_template,
     },
     skills::SkillStore,
-    sound::SoundService,
 };
 use collate_core::{
     error::AppError,
     model::{Content, Snapshot},
+    util::DEFAULT_EXCLUSIONS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -46,9 +53,14 @@ use tokio::sync::{Notify, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const DEFAULT_EXCLUSIONS: &[&str] = &[".env*", "*.pem", "*.key", "id_rsa", "id_ed25519"];
 const MAX_CONSECUTIVE_INVALID_TOOL_ROUNDS: usize = 3;
 pub const MAX_LEAD_SOFT_ROUNDS: usize = 200;
+pub const MAX_FAST_LEAD_SOFT_ROUNDS: usize = 12;
+const FAST_WRAP_UP_ROUND: usize = 10;
+pub const FAST_INLINE_DIFF_MAX_BYTES: usize = 24 * 1024;
+pub const FAST_INLINE_DIFF_MAX_FILES: usize = 8;
+const FAST_RATE_LIMIT_MAX_RETRIES: u32 = 1;
+const FAST_RATE_LIMIT_MAX_WAIT_MS: u64 = 10_000;
 const MESSAGE_STREAM_THROTTLE_MS: u64 = 40;
 const MAX_RESUMABLE_CHECKPOINTS: usize = 24;
 const MAX_RESUMABLE_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
@@ -304,6 +316,56 @@ struct CachedToolResult {
 
 type SharedDiffCache = Arc<Mutex<HashMap<String, Arc<OnceCell<CachedToolResult>>>>>;
 
+/// 无头审查报告归档策略：
+/// - `Always`：始终调用 `reviews.finish` 归档（桌面端 / 手动 CLI / MCP / `hook.archive = all`）；
+/// - `Never`：仅返回内存结果，不写入 `reports`（`--no-save`）；
+/// - `FailOnly`：仅当存在命中门禁条件的缺陷时归档（Hook 默认，避免 PASS 刷屏）。
+#[derive(Debug, Clone)]
+pub enum ReportSavePolicy {
+    Always,
+    Never,
+    FailOnly {
+        fail_on: FailOnThreshold,
+        min_confidence: u8,
+        touched_paths: Option<HashSet<String>>,
+    },
+}
+
+/// 无头同步审查请求（供 `collate review`、`collate hook` 与 `collate mcp` 复用）。
+#[derive(Debug, Clone)]
+pub struct HeadlessReviewRequest {
+    pub workspace_id: String,
+    pub repositories: Vec<Value>,
+    pub intent: String,
+    pub profile_selector: Option<String>,
+    pub model_override: Option<String>,
+    pub skill_id: Option<String>,
+    pub depth: ReviewDepth,
+    pub trigger: String,
+    pub save_policy: ReportSavePolicy,
+    pub extra_exclusions: Vec<String>,
+    pub timeout: Option<Duration>,
+    pub persist_progress: bool,
+    pub existing_review_id: Option<String>,
+    pub cancel: Option<CancellationToken>,
+}
+
+/// 无头审查最终结构化输出。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadlessReviewOutcome {
+    pub review_id: String,
+    pub report_id: Option<String>,
+    pub markdown: String,
+    pub structured: StructuredReview,
+    pub profile_id: String,
+    pub model: String,
+    pub depth: ReviewDepth,
+    pub usage: Map<String, Value>,
+    pub tool_calls: usize,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ReviewLoopFlags {
     rounds: usize,
@@ -313,6 +375,7 @@ struct ReviewLoopFlags {
     budget_notice_rounds: usize,
     wrap_up_prompted: bool,
     leaked_markup_retried: bool,
+    findings_repair_retried: bool,
     loop_guard_triggered: bool,
     soft_round_limit_reached: bool,
     context_soft_limit_reached: bool,
@@ -452,6 +515,12 @@ struct ReviewLoopInput {
     orchestration: Option<OrchestrationCheckpoint>,
     pending_batch: Option<PendingTurnBatch>,
     flags: ReviewLoopFlags,
+    depth: ReviewDepth,
+    trigger: String,
+    save_policy: ReportSavePolicy,
+    deadline: Option<Instant>,
+    persist_progress: bool,
+    headless_out: Option<Arc<Mutex<Option<HeadlessReviewOutcome>>>>,
 }
 
 enum PreparedSnapshots {
@@ -700,6 +769,11 @@ fn resolve_context_source(
             Some(other) => other.to_string(),
         },
         ReviewMode::Staged => requested.unwrap_or("index").to_string(),
+        ReviewMode::WorkingTree => requested.unwrap_or("working").to_string(),
+        ReviewMode::Range => requested
+            .map(String::from)
+            .or_else(|| repo_sources.get(repo_id).cloned())
+            .unwrap_or_else(|| "index".to_string()),
     }
 }
 
@@ -1250,6 +1324,18 @@ impl ReviewRuntime {
             } else {
                 "codebase-head-tree"
             }
+        } else if self.review_mode == ReviewMode::WorkingTree {
+            if resolved_source == "working" {
+                "frozen-working-tree"
+            } else {
+                "fixed-head-tree"
+            }
+        } else if self.review_mode == ReviewMode::Range {
+            if resolved_source == "working" {
+                "range-working-tree"
+            } else {
+                "range-head-tree"
+            }
         } else if resolved_source == "working" {
             "frozen-working; not part of staged changes"
         } else if is_commit {
@@ -1314,6 +1400,13 @@ impl AuxiliaryTask {
     }
 }
 
+/// 审查任务生命周期观察者（用于解耦桌面端音效提示等宿主行为，保持 `collate-engine` 零桌面依赖）。
+pub trait ReviewLifecycleObserver: Send + Sync {
+    fn register_batch(&self, batch_id: &str, task_ids: &[String]);
+    fn register_task(&self, task_id: &str, batch_id: Option<&str>);
+    fn on_task_finished(&self, task_id: &str, batch_id: Option<&str>, state: &str, suppress: bool);
+}
+
 /// 原生 Rust LLM 流式执行器：管理审查任务、提交消息流式生成、规则归纳、图表修复与连通性测试。
 pub struct Executor {
     core: CoreHandle,
@@ -1328,7 +1421,7 @@ pub struct Executor {
     message_tasks: Arc<Mutex<HashMap<String, CancellationToken>>>,
     early_cancelled_messages: Arc<Mutex<HashMap<String, Instant>>>,
     cancelling_all: Arc<AtomicBool>,
-    sound: Option<Arc<SoundService>>,
+    lifecycle_observer: Option<Arc<dyn ReviewLifecycleObserver>>,
 }
 
 impl Executor {
@@ -1352,17 +1445,20 @@ impl Executor {
             message_tasks: Arc::new(Mutex::new(HashMap::new())),
             early_cancelled_messages: Arc::new(Mutex::new(HashMap::new())),
             cancelling_all: Arc::new(AtomicBool::new(false)),
-            sound: None,
+            lifecycle_observer: None,
         }
     }
 
-    pub fn with_sound(mut self, sound: Arc<SoundService>) -> Self {
-        self.sound = Some(sound);
+    pub fn with_lifecycle_observer<T: ReviewLifecycleObserver + 'static>(
+        mut self,
+        observer: Arc<T>,
+    ) -> Self {
+        self.lifecycle_observer = Some(observer);
         self
     }
 
     fn notify_review_finished(&self, running_bg: &RunningReview, outcome_ok: bool) {
-        let Some(sound) = self.sound.as_ref() else {
+        let Some(observer) = self.lifecycle_observer.as_ref() else {
             return;
         };
         let (task_id, batch_id, raw_state) = {
@@ -1376,7 +1472,7 @@ impl Executor {
             _ => "failed",
         };
         let suppress = self.cancelling_all.load(Ordering::SeqCst);
-        sound.on_task_finished(&task_id, batch_id.as_deref(), final_state, suppress);
+        observer.on_task_finished(&task_id, batch_id.as_deref(), final_state, suppress);
     }
 
     fn save_checkpoint(&self, mut cp: ReviewCheckpoint) {
@@ -1721,16 +1817,25 @@ impl Executor {
                     })
                     .collect()
             };
+            let current_session = self.core.session();
             for item in arr {
                 let tid = item.get("taskId").and_then(Value::as_str).unwrap_or("");
                 if !live_ids.contains(tid) {
                     let mut entry = item.clone();
-                    if let (Some(extra), Some(obj)) = (
-                        cp_meta.get(tid).and_then(Value::as_object),
-                        entry.as_object_mut(),
-                    ) {
-                        for (k, v) in extra {
-                            obj.entry(k.clone()).or_insert_with(|| v.clone());
+                    if let Some(obj) = entry.as_object_mut() {
+                        let state = obj.get("state").and_then(Value::as_str).unwrap_or("");
+                        let active = matches!(
+                            state,
+                            "queued" | "preparing" | "running" | "finalizing" | "cancel_requested"
+                        );
+                        let owner = obj.get("ownerSession").and_then(Value::as_str);
+                        if active && owner.is_some_and(|s| s != current_session) {
+                            obj.insert("external".to_string(), json!(true));
+                        }
+                        if let Some(extra) = cp_meta.get(tid).and_then(Value::as_object) {
+                            for (k, v) in extra {
+                                obj.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
                         }
                     }
                     out.push(entry);
@@ -1818,7 +1923,9 @@ impl Executor {
         let initial_progress = match review_mode {
             ReviewMode::Commit => desktop_t("executor.capturingCommit"),
             ReviewMode::Codebase => desktop_t("executor.scanningRepo"),
-            ReviewMode::Staged => desktop_t("executor.capturingStaged"),
+            ReviewMode::Staged | ReviewMode::WorkingTree | ReviewMode::Range => {
+                desktop_t("executor.capturingStaged")
+            }
         };
 
         let initial_task = TaskSnapshot {
@@ -1980,8 +2087,8 @@ impl Executor {
             review_id: Arc::new(Mutex::new(Some(cp.task_id.clone()))),
         });
 
-        if let Some(sound) = self.sound.as_ref() {
-            sound.register_task(&cp.task_id, cp.batch_id.as_deref());
+        if let Some(observer) = self.lifecycle_observer.as_ref() {
+            observer.register_task(&cp.task_id, cp.batch_id.as_deref());
         }
         self.running
             .lock()
@@ -2097,8 +2204,8 @@ impl Executor {
         };
         let diff_cache: SharedDiffCache = Arc::new(Mutex::new(HashMap::new()));
         let task_id = Uuid::new_v4().to_string();
-        if let Some(sound) = self.sound.as_ref() {
-            sound.register_task(&task_id, batch_id.as_deref());
+        if let Some(observer) = self.lifecycle_observer.as_ref() {
+            observer.register_task(&task_id, batch_id.as_deref());
         }
         let initial_json = self.spawn_review_task(
             task_id,
@@ -2189,13 +2296,17 @@ impl Executor {
             let core_cap = self.core.clone();
             let ws_cap = workspace_id.clone();
             let repos_cap = repositories.clone();
+            let target_pids: Vec<String> = targets.iter().map(|(pid, _)| pid.clone()).collect();
             tokio::spawn(async move {
+                let batch_exclusions =
+                    resolve_shared_batch_exclusions(&core_cap, &target_pids).await;
+                let capture_repos = attach_exclusions_to_repo_specs(&repos_cap, &batch_exclusions);
                 let res = match core_cap
                     .call(
                         "snapshot.captureBatch",
                         json!({
                             "workspaceId": ws_cap,
-                            "repositories": repos_cap,
+                            "repositories": capture_repos,
                         }),
                     )
                     .await
@@ -2221,8 +2332,9 @@ impl Executor {
         let task_ids: Vec<String> = (0..targets.len())
             .map(|_| Uuid::new_v4().to_string())
             .collect();
-        if let (Some(sound), Some(bid)) = (self.sound.as_ref(), batch_id.as_deref()) {
-            sound.register_batch(bid, &task_ids);
+        if let (Some(observer), Some(bid)) = (self.lifecycle_observer.as_ref(), batch_id.as_deref())
+        {
+            observer.register_batch(bid, &task_ids);
         }
 
         let mut created = Vec::with_capacity(targets.len());
@@ -2283,6 +2395,8 @@ impl Executor {
                         .old_display_path
                         .as_deref()
                         .is_some_and(|op| is_excluded(op, &profile.config.exclusions))
+                    || file.before.kind == "omitted"
+                    || file.after.kind == "omitted"
                 {
                     ai_t("desktop", "reportAudit.omittedExcluded", &[], locale)
                 } else if file.before.binary || file.after.binary {
@@ -2454,13 +2568,15 @@ impl Executor {
         } else {
             snapshots = match prepared_snapshots {
                 PreparedSnapshots::CaptureFresh => {
+                    let capture_repos =
+                        attach_exclusions_to_repo_specs(&repositories, &profile.config.exclusions);
                     let snaps_val = self
                         .core
                         .call(
                             "snapshot.captureBatch",
                             json!({
                                 "workspaceId": workspace_id,
-                                "repositories": repositories,
+                                "repositories": capture_repos,
                             }),
                         )
                         .await?;
@@ -2633,11 +2749,13 @@ impl Executor {
         };
 
         let messages = vec![
-            ChatMessage::system(review_system_prompt(
+            ChatMessage::system(review_system_prompt_for_depth(
                 review_mode,
                 &requirement,
                 ai_locale,
                 subagent_enabled,
+                ReviewDepth::Deep,
+                true,
             )),
             ChatMessage::user(first_turn_json.clone()),
         ];
@@ -2743,10 +2861,511 @@ impl Executor {
                 orchestration: None,
                 pending_batch: None,
                 flags: ReviewLoopFlags::default(),
+                depth: ReviewDepth::Deep,
+                trigger: "desktop".to_string(),
+                save_policy: ReportSavePolicy::Always,
+                deadline: None,
+                persist_progress: false,
+                headless_out: None,
             },
             running,
         )
         .await
+    }
+
+    /// 5 级默认 Profile / Model 回退链（供 CLI / Hook / MCP 使用）：
+    /// 1. 显式传入 selector（支持 Profile UUID 或不区分大小写的名称）+ model_override；
+    /// 2. 桌面端 `workspaceUi`（对应工作空间最近选中的 reviewProfileId / reviewModel）；
+    /// 3. 桌面端 `shell` 全局默认 profile；
+    /// 4. 数据库中首个有效已启用 Profile。
+    pub async fn resolve_profile_and_model(
+        &self,
+        workspace_id: Option<&str>,
+        selector: Option<&str>,
+        model_override: Option<&str>,
+    ) -> Result<(String, String), AppError> {
+        let profiles_val = self.core.call("profiles.list", json!({})).await?;
+        let profiles: Vec<ProfileRecord> = serde_json::from_value(profiles_val).map_err(|e| {
+            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+        })?;
+        if profiles.is_empty() {
+            return Err(collate_error(
+                "EXECUTOR_NOT_CONFIGURED",
+                "profiles.notConfigured",
+                &[],
+            ));
+        }
+        let mut chosen: Option<&ProfileRecord> = None;
+        if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+            chosen = profiles
+                .iter()
+                .find(|p| p.id == sel || p.name.eq_ignore_ascii_case(sel));
+            if chosen.is_none() {
+                return Err(collate_error(
+                    "EXECUTOR_NOT_CONFIGURED",
+                    "profiles.notConfigured",
+                    &[],
+                ));
+            }
+        }
+        let mut ws_default_model: Option<String> = None;
+        if chosen.is_none()
+            && let Some(ws_id) = workspace_id
+            && let Ok(ws_ui) = self
+                .core
+                .call("settings.get", json!({ "key": "workspaceUi" }))
+                .await
+            && let Some(entry) = ws_ui.get(ws_id)
+        {
+            if let Some(pid) = entry
+                .get("reviewProfileId")
+                .or_else(|| entry.get("profileId"))
+                .and_then(Value::as_str)
+            {
+                chosen = profiles.iter().find(|p| p.id == pid);
+            }
+            // 仅当工作区保存的 Profile 实际命中时才沿用其默认模型，避免回退到其他厂商 Profile 时混用不兼容模型名。
+            if chosen.is_some() {
+                ws_default_model = entry
+                    .get("reviewModel")
+                    .or_else(|| entry.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+            }
+        }
+        if chosen.is_none()
+            && let Ok(shell) = self
+                .core
+                .call("settings.get", json!({ "key": "shell" }))
+                .await
+            && let Some(pid) = shell.get("defaultProfileId").and_then(Value::as_str)
+        {
+            chosen = profiles.iter().find(|p| p.id == pid);
+        }
+        let prof = chosen
+            .or_else(|| {
+                profiles
+                    .iter()
+                    .find(|p| p.has_key || p.config.auth_mode.as_deref() != Some("stored"))
+            })
+            .unwrap_or(&profiles[0]);
+        let resolved_model = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(ws_default_model)
+            .unwrap_or_else(|| prof.config.model.clone());
+        Ok((prof.id.clone(), resolved_model))
+    }
+
+    /// 同步无头执行一次代码审查（供 `collate review`、`collate hook`、`collate mcp` 共用）。
+    /// 保证在返回前完整收口（零悬空后台子代理任务），并严格遵守 `depth`、`timeout` 与 `save_policy`。
+    pub async fn run_review_headless(
+        &self,
+        req: HeadlessReviewRequest,
+    ) -> Result<HeadlessReviewOutcome, AppError> {
+        let review_started_at = Instant::now();
+        let deadline = req.timeout.map(|d| review_started_at + d);
+        let cancel = req.cancel.unwrap_or_default();
+        let ai_locale = current_ai_locale();
+
+        let (profile_id, resolved_model) = self
+            .resolve_profile_and_model(
+                Some(&req.workspace_id),
+                req.profile_selector.as_deref(),
+                req.model_override.as_deref(),
+            )
+            .await?;
+        let mut profile = self
+            .load_profile(&profile_id, Some(&resolved_model))
+            .await?;
+        for pat in &req.extra_exclusions {
+            if !profile.config.exclusions.contains(pat) {
+                profile.config.exclusions.push(pat.clone());
+            }
+        }
+        let key = self.credentials.resolve_key(&profile.id, None).await?;
+
+        let custom_skill_id = req
+            .skill_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && *id != "builtin:multi-agent");
+        let custom_skill = match custom_skill_id {
+            Some(sid) => {
+                let (skill_name, skill_prompt) =
+                    self.skills.get_native_prompt(sid)?.ok_or_else(|| {
+                        collate_error("INVALID_ARGUMENT", "executor.nativeSkillUnavailable", &[])
+                    })?;
+                Some((sid.to_string(), skill_name, skill_prompt))
+            }
+            None => None,
+        };
+
+        let task_id = req
+            .existing_review_id
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let capture_repos =
+            attach_exclusions_to_repo_specs(&req.repositories, &profile.config.exclusions);
+        let snaps_val = self
+            .core
+            .call(
+                "snapshot.captureBatch",
+                json!({
+                    "workspaceId": req.workspace_id,
+                    "repositories": capture_repos,
+                }),
+            )
+            .await?;
+        let snapshots: Vec<Snapshot> = serde_json::from_value(snaps_val).map_err(|e| {
+            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+        })?;
+        let review_mode = match snapshots.first().and_then(|s| s.target_kind.as_deref()) {
+            Some("working-tree") => ReviewMode::WorkingTree,
+            Some("range") => ReviewMode::Range,
+            Some("commit") => ReviewMode::Commit,
+            _ => ReviewMode::Staged,
+        };
+
+        let (payload_vec, coverage) = Self::build_manifest(&snapshots, &profile, ai_locale)?;
+        let snap_ids: Vec<String> = snapshots.iter().map(|s| s.id.clone()).collect();
+        let created_val = self
+            .core
+            .call(
+                "reviews.create",
+                json!({
+                    "reviewId": task_id,
+                    "workspaceId": req.workspace_id,
+                    "snapshotIds": snap_ids,
+                    "intent": req.intent,
+                    "profileId": profile.id,
+                    "policy": { "exclusions": profile.config.exclusions },
+                }),
+            )
+            .await?;
+        let created_review_id = created_val
+            .get("reviewId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+            .to_string();
+        let created_version = created_val
+            .get("version")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+
+        // `reviews.create` 成功后立即构造 RunningReview，确保后续初始化（如 runs.create）
+        // 任何提前失败都经由 finalize_failed_review 回写 `failed`，绝不遗留永久 `running` 僵尸会话。
+        let running = Arc::new(RunningReview {
+            task: Arc::new(Mutex::new(TaskSnapshot {
+                task_id: task_id.clone(),
+                workspace_id: req.workspace_id.clone(),
+                state: "running".to_string(),
+                batch_id: None,
+                profile_id: Some(profile.id.clone()),
+                model: Some(profile.config.model.clone()),
+                snapshot_ids: Some(snap_ids),
+                report_id: None,
+                review_id: Some(created_review_id.clone()),
+                preview: Some(String::new()),
+                progress: None,
+                error: None,
+                usage: None,
+                tool_calls: None,
+                elapsed_ms: None,
+                resumable: None,
+                orchestration: None,
+            })),
+            cancel,
+            done_flag: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(Notify::new()),
+            review_id: Arc::new(Mutex::new(Some(created_review_id.clone()))),
+        });
+
+        if req.persist_progress {
+            let _ = self
+                .core
+                .call(
+                    "reviews.updateProgress",
+                    json!({
+                        "reviewId": created_review_id,
+                        "progress": {
+                            "phase": "running",
+                            "mode": req.depth.as_str(),
+                            "toolCalls": 0,
+                        }
+                    }),
+                )
+                .await;
+        }
+
+        // `fast` 档位小 Diff 首轮直接内联（总文件 <= 8 且总补丁 <= 24 KiB），省去一轮 read_diff RTT。
+        let mut initial_fetched_diffs = HashSet::new();
+        let mut inline_diffs: Vec<Value> = Vec::new();
+        if req.depth == ReviewDepth::Fast && coverage.provided.len() <= FAST_INLINE_DIFF_MAX_FILES {
+            let mut total_patch_bytes = 0usize;
+            let mut fits = true;
+            let mut candidate_keys = Vec::new();
+            for item in &coverage.provided {
+                let Some(snap) = snapshots.iter().find(|s| s.id == item.snapshot_id) else {
+                    continue;
+                };
+                let Some(file) = snap.files.iter().find(|f| f.path_key == item.path_key) else {
+                    continue;
+                };
+                if let Ok(diff_val) = self
+                    .core
+                    .call(
+                        "snapshot.diff",
+                        json!({ "snapshotId": snap.id, "pathKey": file.path_key }),
+                    )
+                    .await
+                {
+                    let before: Content = diff_val
+                        .get("before")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_else(Content::absent);
+                    let after: Content = diff_val
+                        .get("after")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_else(Content::absent);
+                    let patch = unified_patch(
+                        &file.display_path,
+                        file.old_display_path.as_deref(),
+                        &file.change,
+                        &before,
+                        &after,
+                    );
+                    total_patch_bytes = total_patch_bytes.saturating_add(patch.len());
+                    if total_patch_bytes > FAST_INLINE_DIFF_MAX_BYTES {
+                        fits = false;
+                        break;
+                    }
+                    candidate_keys.push(format!("{}:{}", snap.id, file.path_key));
+                    inline_diffs.push(json!({
+                        "repo": snap.repository_display_name,
+                        "repoId": snap.repo_id,
+                        "snapshotId": snap.id,
+                        "pathKey": file.path_key,
+                        "path": file.display_path,
+                        "oldPath": file.old_display_path,
+                        "change": file.change,
+                        "patch": patch,
+                    }));
+                }
+            }
+            if fits && !inline_diffs.is_empty() {
+                for k in candidate_keys {
+                    initial_fetched_diffs.insert(k);
+                }
+            } else {
+                inline_diffs.clear();
+            }
+        }
+
+        let requirement = if let Some((_, _, ref skill_prompt)) = custom_skill {
+            skill_prompt.clone()
+        } else if req.depth == ReviewDepth::Fast {
+            String::new()
+        } else {
+            let rule_content = created_val
+                .pointer("/rule/content")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = rule_content.as_object()
+                && let Some(tmpl) = obj.get("template").and_then(Value::as_str)
+                && is_builtin_default_review_template(tmpl)
+            {
+                let mut cloned = obj.clone();
+                cloned.insert(
+                    "template".to_string(),
+                    json!(default_review_template(ai_locale)),
+                );
+                Value::Object(cloned).to_string()
+            } else {
+                rule_content.to_string()
+            }
+        };
+
+        let mut repo_names = HashMap::new();
+        let mut repo_sources = HashMap::new();
+        for s in &snapshots {
+            repo_names.insert(s.repo_id.clone(), s.repository_display_name.clone());
+            if s.target_kind.as_deref() == Some("working-tree") {
+                repo_sources.insert(s.repo_id.clone(), "working".to_string());
+            } else if let Some(ctx_repos) = created_val
+                .pointer("/context/repositories")
+                .and_then(Value::as_array)
+                && let Some(entry) = ctx_repos
+                    .iter()
+                    .find(|r| r["repoId"].as_str() == Some(s.repo_id.as_str()))
+                && let Some(src) = entry.get("treeSource").and_then(Value::as_str)
+                && src == "working"
+            {
+                repo_sources.insert(s.repo_id.clone(), "working".to_string());
+            }
+        }
+
+        let effective_max_tool_calls = compute_effective_tool_budget(profile.config.max_tool_calls);
+        let tools_enabled = effective_max_tool_calls != Some(0);
+        let subagent_enabled = req.depth == ReviewDepth::Deep
+            && tools_enabled
+            && profile.config.effective_max_concurrency() > 0;
+
+        let mut first_turn_obj = json!({
+            "task": review_user_task_label(review_mode, ai_locale),
+            "mode": review_mode.as_str(),
+            "depth": req.depth.as_str(),
+            "intent": req.intent,
+            "snapshots": payload_vec,
+            "contextRepositories": created_val.get("context").cloned().unwrap_or(Value::Null),
+            "verifiedFacts": [],
+        });
+        if !inline_diffs.is_empty()
+            && let Some(obj) = first_turn_obj.as_object_mut()
+        {
+            obj.insert("inlineDiffs".to_string(), Value::Array(inline_diffs));
+        }
+        let first_turn_json = first_turn_obj.to_string();
+
+        let messages = vec![
+            ChatMessage::system(review_system_prompt_for_depth(
+                review_mode,
+                &requirement,
+                ai_locale,
+                subagent_enabled,
+                req.depth,
+                req.depth == ReviewDepth::Deep,
+            )),
+            ChatMessage::user(first_turn_json.clone()),
+        ];
+
+        let run_val = match self
+            .core
+            .call(
+                "runs.create",
+                json!({
+                    "kind": "review",
+                    "ownerId": created_review_id,
+                    "profileId": profile.id,
+                    "profileSnapshot": profile,
+                    "inputHash": sha256_hex(&serde_json::to_string(&messages).unwrap_or_default()),
+                }),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.finalize_failed_review(&running, err.clone()).await;
+                return Err(err);
+            }
+        };
+        let run_id = match run_val.get("runId").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => {
+                let err = collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]);
+                self.finalize_failed_review(&running, err.clone()).await;
+                return Err(err);
+            }
+        };
+
+        let active_tools = build_readonly_tools(review_mode, ai_locale);
+        let mut lead_tools = Vec::new();
+        if tools_enabled {
+            lead_tools.extend(active_tools.clone());
+            if subagent_enabled {
+                lead_tools.push(build_subagent_tool(ai_locale));
+            }
+            if req.depth == ReviewDepth::Fast {
+                lead_tools.push(build_submit_review_result_tool(ai_locale));
+            }
+        }
+
+        let review_target = json!({
+            "kind": review_mode.as_str(),
+            "items": snapshots.iter().map(|s| json!({
+                "repoId": s.repo_id,
+                "repoName": s.repository_display_name,
+                "commitOid": s.commit_oid,
+                "commitSubject": s.commit_subject,
+                "baseRef": s.base_ref,
+                "mergeBaseOid": s.merge_base_oid,
+                "fileCount": s.files.len(),
+            })).collect::<Vec<_>>(),
+        });
+
+        let headless_out: Arc<Mutex<Option<HeadlessReviewOutcome>>> = Arc::new(Mutex::new(None));
+        let limitations = coverage.limitations.clone();
+        let res = self
+            .run_review_loop(
+                ReviewLoopInput {
+                    task_id,
+                    workspace_id: req.workspace_id,
+                    batch_id: None,
+                    repositories: req.repositories,
+                    snapshots,
+                    profile,
+                    key,
+                    created_review_id: created_review_id.clone(),
+                    expected_version: created_version,
+                    run_id,
+                    review_mode,
+                    ai_locale,
+                    custom_skill,
+                    requirement,
+                    first_turn_json,
+                    coverage,
+                    review_target,
+                    repo_names,
+                    repo_sources,
+                    total_scope_files: 0,
+                    total_excluded_files: 0,
+                    active_tools,
+                    lead_tools,
+                    effective_max_tool_calls,
+                    tools_enabled,
+                    diff_cache: Arc::new(Mutex::new(HashMap::new())),
+                    context_cache: HashMap::new(),
+                    messages,
+                    seen_tool_calls: HashSet::new(),
+                    fetched_diffs: initial_fetched_diffs,
+                    read_files: HashMap::new(),
+                    limitations,
+                    usage_total: Map::new(),
+                    total_calls: 0,
+                    prior_elapsed_ms: 0,
+                    segment_started_at: review_started_at,
+                    orchestration: None,
+                    pending_batch: None,
+                    flags: ReviewLoopFlags::default(),
+                    depth: req.depth,
+                    trigger: req.trigger,
+                    save_policy: req.save_policy,
+                    deadline,
+                    persist_progress: req.persist_progress,
+                    headless_out: Some(Arc::clone(&headless_out)),
+                },
+                Arc::clone(&running),
+            )
+            .await;
+
+        if let Err(err) = res {
+            self.finalize_failed_review(&running, err.clone()).await;
+            return Err(err);
+        }
+
+        let Some(outcome) = headless_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            let err = collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]);
+            self.finalize_failed_review(&running, err.clone()).await;
+            return Err(err);
+        };
+        Ok(outcome)
     }
 
     async fn run_resumed_review(
@@ -2885,6 +3504,12 @@ impl Executor {
                 orchestration: cp.orchestration,
                 pending_batch: cp.pending_batch,
                 flags: cp.flags,
+                depth: ReviewDepth::Deep,
+                trigger: "desktop".to_string(),
+                save_policy: ReportSavePolicy::Always,
+                deadline: None,
+                persist_progress: false,
+                headless_out: None,
             },
             running,
         )
@@ -2937,12 +3562,57 @@ impl Executor {
             orchestration: initial_orchestration,
             pending_batch: initial_pending_batch,
             mut flags,
+            depth,
+            trigger,
+            save_policy,
+            deadline,
+            persist_progress,
+            headless_out,
         } = input;
+
+        let default_repo_name = snapshots
+            .first()
+            .map(|s| s.repository_display_name.clone())
+            .or_else(|| repo_names.values().next().cloned())
+            .unwrap_or_default();
+        let soft_round_limit = if depth == ReviewDepth::Fast {
+            MAX_FAST_LEAD_SOFT_ROUNDS
+        } else {
+            MAX_LEAD_SOFT_ROUNDS
+        };
+        let submit_only_tools: Vec<ToolDefinition> = if depth == ReviewDepth::Fast && tools_enabled
+        {
+            vec![build_submit_review_result_tool(ai_locale)]
+        } else {
+            Vec::new()
+        };
 
         let is_codebase = review_mode == ReviewMode::Codebase;
         let calls = Arc::new(AtomicUsize::new(initial_total_calls));
         let usage_total = Arc::new(Mutex::new(initial_usage_total));
         let seen_tool_calls = Arc::new(Mutex::new(initial_seen_tool_calls));
+
+        // 若设置了绝对截止时间（--timeout），用子取消令牌 + 看门狗定时器硬约束主代理与全部子代理批次，
+        // 避免子代理执行阶段拖过 deadline；退出时自动 abort 定时器确保无后台任务泄漏。
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+        let loop_cancel = cancel.child_token();
+        let deadline_fired = Arc::new(AtomicBool::new(false));
+        let _deadline_guard = AbortOnDrop(deadline.map(|dl| {
+            let tok = loop_cancel.clone();
+            let fired = Arc::clone(&deadline_fired);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                fired.store(true, Ordering::SeqCst);
+                tok.cancel();
+            })
+        }));
 
         let runtime = Arc::new(ReviewRuntime {
             core: self.core.clone(),
@@ -3033,7 +3703,7 @@ impl Executor {
             first_turn_json: first_turn_json.clone(),
             readonly_tools: active_tools.clone(),
             effective_lead_budget: effective_max_tool_calls,
-            cancel: cancel.clone(),
+            cancel: loop_cancel.clone(),
             execute_tool_call: exec_tool_fn,
             on_usage,
             on_tool_call_count: on_tool_count,
@@ -3079,9 +3749,13 @@ impl Executor {
             // 若上次在子代理批次中途因 429 熔断或手动停止而中断，先原地续跑未完成子代理并补齐该轮工具结果，
             // 无需重复调用主代理或重跑已完成子代理。
             if let Some(mut pb) = initial_pending_batch {
-                if cancel.is_cancelled() {
+                if loop_cancel.is_cancelled() {
                     interrupted_pending_batch = Some(pb);
-                    return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                    return Err(if deadline_fired.load(Ordering::SeqCst) {
+                        collate_error("TIMEOUT", "core.timeout", &[])
+                    } else {
+                        collate_error("CANCELLED", "core.cancelled", &[])
+                    });
                 }
                 match coordinator.resume_batch(pb.subagent_batch).await {
                     Ok(sub_outcomes) => {
@@ -3195,12 +3869,51 @@ impl Executor {
                     .clone();
                 boundary_orch = coordinator.export_checkpoint();
 
-                if cancel.is_cancelled() {
-                    return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                if loop_cancel.is_cancelled() {
+                    return Err(if deadline_fired.load(Ordering::SeqCst) {
+                        collate_error("TIMEOUT", "core.timeout", &[])
+                    } else {
+                        collate_error("CANCELLED", "core.cancelled", &[])
+                    });
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    return Err(collate_error("TIMEOUT", "core.timeout", &[]));
                 }
                 flags.rounds += 1;
-                if tools_enabled && flags.rounds >= MAX_LEAD_SOFT_ROUNDS {
+                if tools_enabled && flags.rounds >= soft_round_limit {
                     flags.soft_round_limit_reached = true;
+                }
+                if depth == ReviewDepth::Fast
+                    && tools_enabled
+                    && flags.rounds == FAST_WRAP_UP_ROUND
+                    && !flags.wrap_up_prompted
+                {
+                    flags.wrap_up_prompted = true;
+                    let hint = if ai_locale == Locale::En {
+                        "Approaching fast-mode round limit. Finish verification and call submit_review_result now."
+                    } else {
+                        "即将达到快速档轮次上限，请立即收口并调用 submit_review_result 提交结构化审查结果。"
+                    };
+                    messages.push(ChatMessage::user(hint));
+                }
+                if persist_progress {
+                    let _ = self
+                        .core
+                        .call(
+                            "reviews.updateProgress",
+                            json!({
+                                "reviewId": created_review_id,
+                                "progress": {
+                                    "phase": "running",
+                                    "mode": depth.as_str(),
+                                    "round": flags.rounds,
+                                    "toolCalls": calls.load(Ordering::SeqCst),
+                                }
+                            }),
+                        )
+                        .await;
                 }
                 {
                     let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
@@ -3250,6 +3963,13 @@ impl Executor {
 
                 let round_tools = if allow_tools {
                     lead_tools.as_slice()
+                } else if depth == ReviewDepth::Fast
+                    && tools_enabled
+                    && !flags.leaked_markup_retried
+                    && !flags.findings_repair_retried
+                {
+                    // 快速档收口时仍保留 submit_review_result，确保模型能用结构化工具直接结束。
+                    submit_only_tools.as_slice()
                 } else {
                     &[]
                 };
@@ -3319,12 +4039,17 @@ impl Executor {
                     };
                     (wait_emit)(snap);
                 });
+                let remaining_timeout_ms = deadline.map(|dl| {
+                    dl.saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .max(1) as u64
+                });
                 let result = complete(
                     &profile.config,
                     &key,
                     &messages,
                     round_tools,
-                    &cancel,
+                    &loop_cancel,
                     |text| {
                         let restored = retried_429.swap(false, Ordering::SeqCst);
                         let now = now_ms();
@@ -3347,6 +4072,11 @@ impl Executor {
                         }
                     },
                     CompleteOptions {
+                        total_timeout_ms: remaining_timeout_ms,
+                        rate_limit_max_retries: (depth == ReviewDepth::Fast)
+                            .then_some(FAST_RATE_LIMIT_MAX_RETRIES),
+                        rate_limit_max_wait_ms: (depth == ReviewDepth::Fast)
+                            .then_some(FAST_RATE_LIMIT_MAX_WAIT_MS),
                         on_retry: Some(on_retry),
                         request_gate: Some(request_gate.clone()),
                         request_priority: RequestPriority::Lead,
@@ -3387,32 +4117,135 @@ impl Executor {
                 }
                 messages.push(result.message);
 
-                if tool_calls.is_empty() {
-                    let markdown = content_text.trim();
-                    if markdown.is_empty() {
-                        return Err(collate_error(
-                            "INCOMPLETE_OUTPUT",
-                            "executor.emptyReportOutput",
-                            &[],
-                        ));
-                    }
-                    if contains_leaked_tool_markup(markdown) {
-                        if !flags.leaked_markup_retried {
-                            flags.leaked_markup_retried = true;
-                            messages.push(ChatMessage::user(ai_t(
-                                "desktop",
-                                "reportAudit.leakedMarkupRetryPrompt",
-                                &[],
-                                ai_locale,
-                            )));
-                            continue;
+                let mut submitted_structured: Option<StructuredReview> = None;
+                let mut submit_parse_error: Option<String> = None;
+                if depth == ReviewDepth::Fast
+                    && let Some(submit_tc) = tool_calls
+                        .iter()
+                        .find(|tc| tc.function.name == "submit_review_result")
+                {
+                    match parse_structured_review_json(
+                        &submit_tc.function.arguments,
+                        &default_repo_name,
+                    ) {
+                        Ok(parsed) => {
+                            submitted_structured = Some(parsed);
                         }
-                        return Err(collate_error(
-                            "INCOMPLETE_OUTPUT",
-                            "executor.leakedToolMarkup",
-                            &[],
-                        ));
+                        Err(detail) => {
+                            submit_parse_error = Some(detail);
+                        }
                     }
+                }
+
+                if submitted_structured.is_some() || tool_calls.is_empty() {
+                    let (clean_markdown, structured) = if let Some(parsed) = submitted_structured {
+                        let rendered = render_structured_markdown(&parsed, ai_locale);
+                        (rendered, parsed)
+                    } else {
+                        let markdown = content_text.trim();
+                        if markdown.is_empty() {
+                            return Err(collate_error(
+                                "INCOMPLETE_OUTPUT",
+                                "executor.emptyReportOutput",
+                                &[],
+                            ));
+                        }
+                        if contains_leaked_tool_markup(markdown) {
+                            if !flags.leaked_markup_retried {
+                                flags.leaked_markup_retried = true;
+                                messages.push(ChatMessage::user(ai_t(
+                                    "desktop",
+                                    "reportAudit.leakedMarkupRetryPrompt",
+                                    &[],
+                                    ai_locale,
+                                )));
+                                continue;
+                            }
+                            return Err(collate_error(
+                                "INCOMPLETE_OUTPUT",
+                                "executor.leakedToolMarkup",
+                                &[],
+                            ));
+                        }
+                        let (stripped, extracted) =
+                            extract_trailing_findings_comment(markdown, &default_repo_name);
+                        match extracted {
+                            Some(Ok(parsed)) => {
+                                let body = if stripped.trim().is_empty() {
+                                    // 若修复重试时模型仅补充了尾块注释，优先保留上一轮 assistant 输出的正文报告。
+                                    let prior_body = if flags.findings_repair_retried {
+                                        messages
+                                            .iter()
+                                            .rev()
+                                            .skip(1)
+                                            .find(|m| m.role == "assistant")
+                                            .and_then(|m| m.content.as_deref())
+                                            .map(|c| {
+                                                let (s, _) = extract_trailing_findings_comment(
+                                                    c.trim(),
+                                                    &default_repo_name,
+                                                );
+                                                s
+                                            })
+                                            .filter(|s| !s.trim().is_empty())
+                                    } else {
+                                        None
+                                    };
+                                    prior_body.unwrap_or_else(|| {
+                                        render_structured_markdown(&parsed, ai_locale)
+                                    })
+                                } else {
+                                    stripped
+                                };
+                                (body, parsed)
+                            }
+                            Some(Err(detail)) => {
+                                if !flags.findings_repair_retried {
+                                    flags.findings_repair_retried = true;
+                                    let repair_prompt = if ai_locale == Locale::En {
+                                        format!(
+                                            "Your trailing collate-findings-v1 JSON block could not be parsed ({detail}). Reply with the review and a valid single-line `<!-- collate-findings-v1 {{\"summary\":\"...\",\"findings\":[...]}} -->` comment."
+                                        )
+                                    } else {
+                                        format!(
+                                            "你末尾的 collate-findings-v1 JSON 块解析失败（{detail}）。请重新输出完整报告并在末尾附上合法的单行 `<!-- collate-findings-v1 {{\"summary\":\"...\",\"findings\":[...]}} -->` 注释。"
+                                        )
+                                    };
+                                    messages.push(ChatMessage::user(repair_prompt));
+                                    continue;
+                                }
+                                let body = if stripped.trim().is_empty() {
+                                    markdown.to_string()
+                                } else {
+                                    stripped
+                                };
+                                (body, StructuredReview::parse_failed())
+                            }
+                            None => {
+                                if depth == ReviewDepth::Fast || headless_out.is_some() {
+                                    if !flags.findings_repair_retried {
+                                        flags.findings_repair_retried = true;
+                                        let prompt = if depth == ReviewDepth::Fast {
+                                            if ai_locale == Locale::En {
+                                                "Please finish by calling submit_review_result(summary, findings) or appending a valid `<!-- collate-findings-v1 {\"summary\":\"...\",\"findings\":[...]} -->` comment."
+                                            } else {
+                                                "请调用 submit_review_result(summary, findings) 结束审查，或在回复末尾附加合法的 `<!-- collate-findings-v1 {\"summary\":\"...\",\"findings\":[...]} -->` 注释。"
+                                            }
+                                        } else if ai_locale == Locale::En {
+                                            "Your report is missing the required trailing structured findings comment. Please append a valid single-line `<!-- collate-findings-v1 {\"summary\":\"...\",\"findings\":[...]} -->` comment summarizing all verified issues (or `\"findings\":[]` if none)."
+                                        } else {
+                                            "你的审查报告缺少必需的末尾结构化摘要注释。请在回复末尾另起一行附加合法的单行 `<!-- collate-findings-v1 {\"summary\":\"...\",\"findings\":[...]} -->` 注释，汇总所有已核实的问题（无问题则填 `\"findings\":[]`）。"
+                                        };
+                                        messages.push(ChatMessage::user(prompt));
+                                        continue;
+                                    }
+                                    (markdown.to_string(), StructuredReview::parse_failed())
+                                } else {
+                                    (markdown.to_string(), StructuredReview::default())
+                                }
+                            }
+                        }
+                    };
 
                     if cancel.is_cancelled() {
                         return Err(collate_error("CANCELLED", "core.cancelled", &[]));
@@ -3439,7 +4272,7 @@ impl Executor {
                             ai_locale,
                         ));
                     } else if flags.soft_round_limit_reached {
-                        let rounds_s = MAX_LEAD_SOFT_ROUNDS.to_string();
+                        let rounds_s = soft_round_limit.to_string();
                         final_limitations.push(ai_t(
                             "desktop",
                             "reportAudit.limitationRoundLimitReached",
@@ -3539,12 +4372,14 @@ impl Executor {
                         .collect::<Vec<_>>()
                         .join("\n");
                     let final_markdown =
-                        format!("{markdown}\n\n---\n\n## {audit_heading}\n\n{bullets}\n");
+                        format!("{clean_markdown}\n\n---\n\n## {audit_heading}\n\n{bullets}\n");
 
                     let mut metadata = Map::new();
                     metadata.insert("profileId".to_string(), json!(profile.id));
                     metadata.insert("profileVersion".to_string(), json!(profile.version));
                     metadata.insert("model".to_string(), json!(profile.config.model));
+                    metadata.insert("reviewDepth".to_string(), json!(depth.as_str()));
+                    metadata.insert("trigger".to_string(), json!(trigger));
                     let thinking_mode = profile.config.thinking.trim();
                     if !thinking_mode.is_empty() {
                         metadata.insert("thinking".to_string(), json!(thinking_mode));
@@ -3570,6 +4405,25 @@ impl Executor {
                     }
                     metadata.insert("reviewTarget".to_string(), review_target.clone());
                     metadata.insert("promptVersion".to_string(), json!("review-v4"));
+                    if !structured.findings.is_empty()
+                        || !structured.summary.is_empty()
+                        || depth == ReviewDepth::Fast
+                    {
+                        metadata.insert(
+                            "severityCounts".to_string(),
+                            serde_json::to_value(&structured.severity_counts).unwrap_or(Value::Null),
+                        );
+                        metadata.insert(
+                            "findings".to_string(),
+                            serde_json::to_value(&structured.findings).unwrap_or(Value::Null),
+                        );
+                        if !structured.summary.is_empty() {
+                            metadata.insert("summary".to_string(), json!(structured.summary));
+                        }
+                    }
+                    if structured.structured_parse_failed {
+                        metadata.insert("structuredParseFailed".to_string(), json!(true));
+                    }
                     if let Some(meta) = orchestration_meta {
                         metadata.insert(
                             "orchestration".to_string(),
@@ -3577,40 +4431,81 @@ impl Executor {
                         );
                     }
 
+                    let should_archive = match &save_policy {
+                        ReportSavePolicy::Always => true,
+                        ReportSavePolicy::Never => false,
+                        ReportSavePolicy::FailOnly {
+                            fail_on,
+                            min_confidence,
+                            touched_paths,
+                        } => !filter_blocking_findings(
+                            &structured.findings,
+                            *fail_on,
+                            *min_confidence,
+                            touched_paths.as_ref(),
+                        )
+                        .is_empty(),
+                    };
+
                     let final_cov = Coverage {
                         complete: coverage.complete,
                         provided: coverage.provided.clone(),
                         omitted: coverage.omitted.clone(),
                         limitations: final_limitations,
                     };
-                    let finished = self
-                        .core
-                        .call(
-                            "reviews.finish",
-                            json!({
-                                "reviewId": created_review_id,
-                                "expectedVersion": expected_version,
-                                "rawMarkdown": final_markdown,
-                                "coverage": final_cov,
-                                "metadata": Value::Object(metadata),
-                            }),
-                        )
-                        .await?;
-                    report_saved = true;
-                    self.remove_checkpoint(&task_id);
-                    {
-                        let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(s) = finished.get("state").and_then(Value::as_str) {
-                            t.state = s.to_string();
-                        }
-                        t.report_id = finished
+                    let saved_report_id = if should_archive {
+                        let finished = self
+                            .core
+                            .call(
+                                "reviews.finish",
+                                json!({
+                                    "reviewId": created_review_id,
+                                    "expectedVersion": expected_version,
+                                    "rawMarkdown": final_markdown,
+                                    "coverage": final_cov,
+                                    "metadata": Value::Object(metadata),
+                                    "trigger": trigger,
+                                }),
+                            )
+                            .await?;
+                        let rid = finished
                             .get("reportId")
                             .and_then(Value::as_str)
                             .map(String::from);
-                        t.elapsed_ms = Some(duration_ms);
-                        t.resumable = None;
-                        t.progress = Some(desktop_t("executor.archived"));
-                    }
+                        {
+                            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(s) = finished.get("state").and_then(Value::as_str) {
+                                t.state = s.to_string();
+                            }
+                            t.report_id = rid.clone();
+                            t.elapsed_ms = Some(duration_ms);
+                            t.resumable = None;
+                            t.progress = Some(desktop_t("executor.archived"));
+                        }
+                        rid
+                    } else {
+                        let _ = self
+                            .core
+                            .call(
+                                "reviews.completeWithoutReport",
+                                json!({
+                                    "reviewId": created_review_id,
+                                    "expectedVersion": expected_version,
+                                    "coverage": final_cov,
+                                }),
+                            )
+                            .await;
+                        {
+                            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                            t.state = "completed".to_string();
+                            t.elapsed_ms = Some(duration_ms);
+                            t.resumable = None;
+                        }
+                        None
+                    };
+
+                    report_saved = true;
+                    self.remove_checkpoint(&task_id);
                     let input_versions = if is_codebase {
                         json!({ "targets": repositories })
                     } else {
@@ -3629,6 +4524,21 @@ impl Executor {
                             }),
                         )
                         .await;
+                    if let Some(slot) = headless_out.as_ref() {
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(HeadlessReviewOutcome {
+                                review_id: created_review_id.clone(),
+                                report_id: saved_report_id,
+                                markdown: final_markdown,
+                                structured,
+                                profile_id: profile.id.clone(),
+                                model: profile.config.model.clone(),
+                                depth,
+                                usage: next_usage,
+                                tool_calls: total_calls_now,
+                                duration_ms,
+                            });
+                    }
                     self.emit_task_snapshot(&running);
                     return Ok(());
                 }
@@ -3647,8 +4557,12 @@ impl Executor {
                 let mut spawn_calls: Vec<ToolCall> = Vec::new();
 
                 for (i, tc) in tool_calls.iter().enumerate() {
-                    if cancel.is_cancelled() {
-                        return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                    if loop_cancel.is_cancelled() {
+                        return Err(if deadline_fired.load(Ordering::SeqCst) {
+                            collate_error("TIMEOUT", "core.timeout", &[])
+                        } else {
+                            collate_error("CANCELLED", "core.cancelled", &[])
+                        });
                     }
                     let exceeded =
                         effective_max_tool_calls.is_some_and(|lim| flags.lead_calls >= lim);
@@ -3688,6 +4602,20 @@ impl Executor {
                     {
                         let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
                         t.tool_calls = Some(total_now);
+                    }
+                    if tc.function.name == "submit_review_result" {
+                        round_invalid_calls += 1;
+                        let detail = submit_parse_error
+                            .as_deref()
+                            .unwrap_or("invalid submit_review_result payload");
+                        round_outcomes[i] = json!({
+                            "error": {
+                                "code": "INVALID_ARGUMENT",
+                                "message": format!("Invalid submit_review_result arguments ({detail}). Required fields: summary (string), findings (array of {{severity, confidence, path, title, evidence, fix}})."),
+                            }
+                        })
+                        .to_string();
+                        continue;
                     }
                     if tc.function.name == "spawn_subagent" {
                         spawn_indices.push(i);
@@ -3808,7 +4736,10 @@ impl Executor {
         }
         .await;
 
-        if let Err(err) = loop_result {
+        if let Err(mut err) = loop_result {
+            if deadline_fired.load(Ordering::SeqCst) && err.code == "CANCELLED" {
+                err = collate_error("TIMEOUT", "core.timeout", &[]);
+            }
             let total_elapsed_ms = prior_elapsed_ms
                 .saturating_add(segment_started_at.elapsed().as_millis() as u64)
                 .max(1);
@@ -3932,7 +4863,11 @@ impl Executor {
                     "runs.finish",
                     json!({
                         "runId": run_id,
-                        "state": if cancel.is_cancelled() { "cancelled" } else { "failed" },
+                        "state": if cancel.is_cancelled() && !deadline_fired.load(Ordering::SeqCst) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        },
                         "error": err,
                         "usage": final_usage,
                         "inputVersions": input_versions,
@@ -4111,7 +5046,10 @@ impl Executor {
                     "snapshot.captureBatch",
                     json!({
                         "workspaceId": workspace_id,
-                        "repositories": [{ "repoId": repo_id }],
+                        "repositories": [{
+                            "repoId": repo_id,
+                            "exclusions": profile.config.exclusions,
+                        }],
                     }),
                 )
                 .await?;
@@ -4836,6 +5774,79 @@ impl Executor {
         self.remove_auxiliary_token(&aux_id);
         res
     }
+}
+
+fn attach_exclusions_to_repo_specs(repositories: &[Value], exclusions: &[String]) -> Vec<Value> {
+    if exclusions.is_empty() {
+        return repositories.to_vec();
+    }
+    repositories
+        .iter()
+        .map(|spec| {
+            let Some(mut obj) = spec.as_object().cloned() else {
+                return spec.clone();
+            };
+            let mut merged: Vec<String> = obj
+                .get("exclusions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for pat in exclusions {
+                if !merged.contains(pat) {
+                    merged.push(pat.clone());
+                }
+            }
+            obj.insert("exclusions".to_string(), json!(merged));
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+async fn resolve_shared_batch_exclusions(core: &CoreHandle, profile_ids: &[String]) -> Vec<String> {
+    if let Ok(saved) = core
+        .call("settings.get", json!({ "key": "exclusions" }))
+        .await
+        && let Some(arr) = saved.as_array()
+        && arr.iter().all(Value::is_string)
+    {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+    }
+    let default_list = || -> Vec<String> {
+        DEFAULT_EXCLUSIONS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+    let Ok(profiles_val) = core.call("profiles.list", json!({})).await else {
+        return default_list();
+    };
+    let Ok(profiles) = serde_json::from_value::<Vec<ProfileRecord>>(profiles_val) else {
+        return default_list();
+    };
+    let mut iter = profile_ids.iter().map(|pid| {
+        profiles
+            .iter()
+            .find(|p| p.id == *pid)
+            .filter(|p| !p.config.exclusions.is_empty())
+            .map(|p| p.config.exclusions.clone())
+            .unwrap_or_else(default_list)
+    });
+    let Some(mut common) = iter.next() else {
+        return default_list();
+    };
+    for next in iter {
+        let next_set: HashSet<String> = next.into_iter().collect();
+        common.retain(|p| next_set.contains(p));
+    }
+    common
 }
 
 fn classify_review_targets(repositories: &[Value]) -> Result<ReviewMode, AppError> {
@@ -6737,10 +7748,68 @@ mod tests {
         assert!(!is_cacheable_tool_error("STORAGE_ERROR"));
     }
 
-    #[tokio::test]
-    async fn start_batch_and_retry_emit_expected_sound_cues() {
-        use crate::sound::{SoundCue, SoundService};
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum LifecycleRecord {
+        Batch {
+            batch_id: String,
+            count: usize,
+        },
+        Task {
+            task_id: String,
+            batch_id: Option<String>,
+        },
+        Finished {
+            task_id: String,
+            batch_id: Option<String>,
+            state: String,
+            suppress: bool,
+        },
+    }
 
+    #[derive(Default)]
+    struct RecordingLifecycleObserver {
+        events: Mutex<Vec<LifecycleRecord>>,
+    }
+
+    impl RecordingLifecycleObserver {
+        fn take(&self) -> Vec<LifecycleRecord> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    impl ReviewLifecycleObserver for RecordingLifecycleObserver {
+        fn register_batch(&self, batch_id: &str, task_ids: &[String]) {
+            self.events.lock().unwrap().push(LifecycleRecord::Batch {
+                batch_id: batch_id.to_string(),
+                count: task_ids.len(),
+            });
+        }
+
+        fn register_task(&self, task_id: &str, batch_id: Option<&str>) {
+            self.events.lock().unwrap().push(LifecycleRecord::Task {
+                task_id: task_id.to_string(),
+                batch_id: batch_id.map(str::to_string),
+            });
+        }
+
+        fn on_task_finished(
+            &self,
+            task_id: &str,
+            batch_id: Option<&str>,
+            state: &str,
+            suppress: bool,
+        ) {
+            self.events.lock().unwrap().push(LifecycleRecord::Finished {
+                task_id: task_id.to_string(),
+                batch_id: batch_id.map(str::to_string),
+                state: state.to_string(),
+                suppress,
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn start_batch_and_retry_notify_lifecycle_observer() {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().join("data");
         let repo_root = dir.path().join("ws");
@@ -6824,12 +7893,7 @@ mod tests {
             }
         });
 
-        let played = Arc::new(Mutex::new(Vec::<SoundCue>::new()));
-        let played_c = Arc::clone(&played);
-        let sound = Arc::new(SoundService::new_with_player(
-            true,
-            Arc::new(move |cue| played_c.lock().unwrap().push(cue)),
-        ));
+        let observer = Arc::new(RecordingLifecycleObserver::default());
         let skills = Arc::new(SkillStore::new(data_dir.clone()));
         let executor = Arc::new(
             Executor::new(
@@ -6839,11 +7903,11 @@ mod tests {
                 Arc::new(|_| {}),
                 Arc::new(|_| {}),
             )
-            .with_sound(Arc::clone(&sound)),
+            .with_lifecycle_observer(Arc::clone(&observer)),
         );
 
-        // 1. 多模型全部成功：只播放 1 次完成音。
-        let _ = executor
+        // 1. 多模型全部成功：注册批次并在全部完成后上报 2 次 completed。
+        let first = executor
             .start_batch(json!({
                 "workspaceId": ws_id,
                 "repositories": [{ "repoId": repo_id }],
@@ -6854,6 +7918,7 @@ mod tests {
                 ]
             }))
             .unwrap();
+        let first_batch_id = first[0]["batchId"].as_str().unwrap().to_string();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if !executor.has_active_tasks() {
@@ -6864,14 +7929,30 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(*played.lock().unwrap(), vec![SoundCue::Complete]);
-        played.lock().unwrap().clear();
+        let evs = observer.take();
+        assert!(matches!(
+            evs.first(),
+            Some(LifecycleRecord::Batch { batch_id, count: 2 }) if batch_id == &first_batch_id
+        ));
+        let completed_count = evs
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    LifecycleRecord::Finished {
+                        batch_id: Some(b),
+                        state,
+                        suppress: false,
+                        ..
+                    } if b == &first_batch_id && state == "completed"
+                )
+            })
+            .count();
+        assert_eq!(completed_count, 2);
 
-        // 等待超过防抖窗口，验证下一波次部分失败。
-        tokio::time::sleep(Duration::from_millis(320)).await;
         fail_b.store(true, Ordering::SeqCst);
 
-        // 2. 多模型 1 成功 + 1 失败：全部落定后仅播放 1 次失败音（策略 1.a）。
+        // 2. 多模型 1 成功 + 1 失败：上报 1 completed 与 1 failed。
         let partial = executor
             .start_batch(json!({
                 "workspaceId": ws_id,
@@ -6894,13 +7975,21 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(*played.lock().unwrap(), vec![SoundCue::Failed]);
-        played.lock().unwrap().clear();
+        let evs = observer.take();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            LifecycleRecord::Finished { batch_id: Some(b), state, suppress: false, .. }
+                if b == &batch_id && state == "completed"
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            LifecycleRecord::Finished { batch_id: Some(b), state, suppress: false, .. }
+                if b == &batch_id && state == "failed"
+        )));
 
-        // 3. 修复 model-b 后在同 batchId 重试单路：完成后播放 1 次完成音。
-        tokio::time::sleep(Duration::from_millis(320)).await;
+        // 3. 修复 model-b 后在同 batchId 重试单路：注册任务并上报 completed。
         fail_b.store(false, Ordering::SeqCst);
-        let _ = executor
+        let retry = executor
             .start(json!({
                 "workspaceId": ws_id,
                 "repositories": [{ "repoId": repo_id }],
@@ -6910,6 +7999,7 @@ mod tests {
                 "batchId": batch_id
             }))
             .unwrap();
+        let retry_tid = retry["taskId"].as_str().unwrap().to_string();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if !executor.has_active_tasks() {
@@ -6920,15 +8010,23 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(*played.lock().unwrap(), vec![SoundCue::Complete]);
+        let evs = observer.take();
+        assert!(evs.contains(&LifecycleRecord::Task {
+            task_id: retry_tid.clone(),
+            batch_id: Some(batch_id.clone()),
+        }));
+        assert!(evs.contains(&LifecycleRecord::Finished {
+            task_id: retry_tid,
+            batch_id: Some(batch_id),
+            state: "completed".to_string(),
+            suppress: false,
+        }));
 
         server.abort();
     }
 
     #[tokio::test]
-    async fn cancel_and_cancel_all_keep_sound_silent() {
-        use crate::sound::{SoundCue, SoundService};
-
+    async fn cancel_and_cancel_all_notify_lifecycle_observer() {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().join("data");
         let repo_root = dir.path().join("ws");
@@ -7018,12 +8116,7 @@ mod tests {
             }
         });
 
-        let played = Arc::new(Mutex::new(Vec::<SoundCue>::new()));
-        let played_c = Arc::clone(&played);
-        let sound = Arc::new(SoundService::new_with_player(
-            true,
-            Arc::new(move |cue| played_c.lock().unwrap().push(cue)),
-        ));
+        let observer = Arc::new(RecordingLifecycleObserver::default());
         let skills = Arc::new(SkillStore::new(data_dir.clone()));
         let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
         let re_c = Arc::clone(&review_events);
@@ -7037,7 +8130,7 @@ mod tests {
                 }),
                 Arc::new(|_| {}),
             )
-            .with_sound(Arc::clone(&sound)),
+            .with_lifecycle_observer(Arc::clone(&observer)),
         );
 
         let wait_hang_hits = |target: usize| {
@@ -7074,7 +8167,12 @@ mod tests {
         wait_hang_hits(1).await;
         executor.cancel(&single_tid).await;
         assert!(!executor.has_active_tasks());
-        assert!(played.lock().unwrap().is_empty());
+        let evs = observer.take();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            LifecycleRecord::Finished { task_id, state, suppress: false, .. }
+                if task_id == &single_tid && state == "cancelled"
+        )));
 
         // 2. 多模型批次中一路已完成后，手动取消最后剩余的一路：整批静默。
         let batch = executor
@@ -7107,9 +8205,19 @@ mod tests {
         .unwrap();
         executor.cancel(&hang_tid).await;
         assert!(!executor.has_active_tasks());
-        assert!(played.lock().unwrap().is_empty());
+        let evs = observer.take();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            LifecycleRecord::Finished { task_id, state, .. }
+                if task_id == &fast_tid && state == "completed"
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            LifecycleRecord::Finished { task_id, state, .. }
+                if task_id == &hang_tid && state == "cancelled"
+        )));
 
-        // 3. 退出应用触发 cancel_all：静默抑制不发声。
+        // 3. 退出应用触发 cancel_all：标记 suppress=true。
         let _ = executor
             .start(json!({
                 "workspaceId": ws_id,
@@ -7122,7 +8230,474 @@ mod tests {
         wait_hang_hits(3).await;
         executor.cancel_all().await;
         assert!(!executor.has_active_tasks());
-        assert!(played.lock().unwrap().is_empty());
+        let evs = observer.take();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, LifecycleRecord::Finished { suppress: true, .. }))
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headless_fast_mode_inlines_small_diffs_terminates_on_submit_and_honors_fail_only() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let _saved_prof = creds
+            .save(json!({
+                "name": "FastHeadless",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "fast-model",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+
+        let return_high_finding = Arc::new(AtomicBool::new(false));
+        let saw_inline_diff = Arc::new(AtomicBool::new(false));
+        let saw_submit_tool = Arc::new(AtomicBool::new(false));
+        let saw_subagent_tool = Arc::new(AtomicBool::new(false));
+
+        let ret_flag = Arc::clone(&return_high_finding);
+        let inline_flag = Arc::clone(&saw_inline_diff);
+        let submit_flag = Arc::clone(&saw_submit_tool);
+        let sub_flag = Arc::clone(&saw_subagent_tool);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let ret_f = Arc::clone(&ret_flag);
+                let inl_f = Arc::clone(&inline_flag);
+                let sub_f = Arc::clone(&submit_flag);
+                let sa_f = Arc::clone(&sub_flag);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body_idx = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let req_json: Value = serde_json::from_str(&req[body_idx..]).unwrap();
+                    if let Some(tools) = req_json["tools"].as_array() {
+                        if tools
+                            .iter()
+                            .any(|t| t["function"]["name"] == "submit_review_result")
+                        {
+                            sub_f.store(true, Ordering::SeqCst);
+                        }
+                        if tools
+                            .iter()
+                            .any(|t| t["function"]["name"] == "spawn_subagent")
+                        {
+                            sa_f.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    if let Some(user_msg) = req_json["messages"][1]["content"].as_str()
+                        && user_msg.contains("inlineDiffs")
+                    {
+                        inl_f.store(true, Ordering::SeqCst);
+                    }
+                    let args = if ret_f.load(Ordering::SeqCst) {
+                        json!({
+                            "summary": "Found critical auth bug",
+                            "findings": [{
+                                "severity": "high",
+                                "confidence": 92,
+                                "repo": "demo-repo",
+                                "path": "app.ts",
+                                "startLine": 1,
+                                "title": "Unchecked value",
+                                "evidence": "const x = 2",
+                                "impact": "wrong state",
+                                "fix": "validate input"
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "summary": "All clean",
+                            "findings": []
+                        })
+                    }
+                    .to_string();
+                    let payload = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_submit_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_review_result",
+                                        "arguments": args
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "total_tokens": 50 }
+                    })
+                    .to_string();
+                    let resp = sse_response(&[&payload]);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        // 1. Hook PASS（FailOnly）：不写入 reports 表，小 Diff 首轮内联，禁用子代理，submit_review_result 直接终止循环。
+        let pass_out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id.clone(),
+                repositories: vec![json!({ "repoId": repo_id })],
+                intent: String::new(),
+                profile_selector: Some("FastHeadless".into()),
+                model_override: None,
+                skill_id: None,
+                depth: ReviewDepth::Fast,
+                trigger: "hook".into(),
+                save_policy: ReportSavePolicy::FailOnly {
+                    fail_on: FailOnThreshold::High,
+                    min_confidence: 80,
+                    touched_paths: None,
+                },
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(10)),
+                persist_progress: false,
+                existing_review_id: None,
+                cancel: None,
+            })
+            .await
+            .unwrap();
+        assert!(pass_out.report_id.is_none());
+        assert!(pass_out.structured.findings.is_empty());
+        assert!(saw_inline_diff.load(Ordering::SeqCst));
+        assert!(saw_submit_tool.load(Ordering::SeqCst));
+        assert!(!saw_subagent_tool.load(Ordering::SeqCst));
+        // FailOnly PASS 必须在 SQLite 中收口为 completed（而非 cancelled），且不写入 reportId。
+        let pass_inspected = core
+            .call("reviews.inspect", json!({ "reviewId": pass_out.review_id }))
+            .await
+            .unwrap();
+        assert_eq!(pass_inspected["state"], "completed");
+        assert!(pass_inspected["reportId"].is_null());
+
+        // 2. Hook FAIL（FailOnly）：完整归档报告且 trigger == "hook"，带 severityCounts 与 findings。
+        return_high_finding.store(true, Ordering::SeqCst);
+        let fail_out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id.clone(),
+                repositories: vec![json!({ "repoId": repo_id })],
+                intent: String::new(),
+                profile_selector: None,
+                model_override: None,
+                skill_id: None,
+                depth: ReviewDepth::Fast,
+                trigger: "hook".into(),
+                save_policy: ReportSavePolicy::FailOnly {
+                    fail_on: FailOnThreshold::High,
+                    min_confidence: 80,
+                    touched_paths: None,
+                },
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(10)),
+                persist_progress: false,
+                existing_review_id: None,
+                cancel: None,
+            })
+            .await
+            .unwrap();
+        let report_id = fail_out.report_id.expect("expected archived hook report");
+        assert_eq!(fail_out.structured.findings.len(), 1);
+        assert_eq!(fail_out.structured.severity_counts.high, 1);
+
+        let stored = core
+            .call("reports.get", json!({ "reportId": report_id }))
+            .await
+            .unwrap();
+        assert_eq!(stored["trigger"], "hook");
+        assert_eq!(stored["metadata"]["severityCounts"]["high"], 1);
+        assert_eq!(stored["metadata"]["reviewDepth"], "fast");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headless_deep_mode_strips_trailing_findings_and_retries_malformed_json_once() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_root = dir.path().join("ws");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        init_staged_repo(&repo_root);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let ws = core
+            .call(
+                "workspace.open",
+                json!({ "path": repo_root.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = ws["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let _saved = creds
+            .save(json!({
+                "name": "DeepHeadless",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": base_url,
+                    "model": "deep-model",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+
+        let turn = Arc::new(AtomicUsize::new(0));
+        let turn_srv = Arc::clone(&turn);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let t = Arc::clone(&turn_srv);
+                tokio::spawn(async move {
+                    let _req = read_http_request(&mut sock).await;
+                    let n = t.fetch_add(1, Ordering::SeqCst);
+                    let content = if n == 0 {
+                        // 首轮畸形 JSON 尾块 -> 触发一次轻量修复重试。
+                        "# Deep Review\n\nBody text.\n\n<!-- collate-findings-v1 {broken json -->"
+                    } else {
+                        "# Deep Review\n\nClean body text.\n\n<!-- collate-findings-v1 {\"summary\":\"1 medium\",\"findings\":[{\"severity\":\"warning\",\"confidence\":85,\"path\":\"app.ts\",\"startLine\":1,\"title\":\"Minor edge case\",\"evidence\":\"const x\",\"impact\":\"edge\",\"fix\":\"handle\"}]} -->"
+                    };
+                    let payload = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": content },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "total_tokens": 40 }
+                    })
+                    .to_string();
+                    let resp = sse_response(&[&payload]);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        let out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id,
+                repositories: vec![json!({ "repoId": repo_id })],
+                intent: String::new(),
+                profile_selector: Some("DeepHeadless".into()),
+                model_override: None,
+                skill_id: None,
+                depth: ReviewDepth::Deep,
+                trigger: "cli".into(),
+                save_policy: ReportSavePolicy::Always,
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(15)),
+                persist_progress: true,
+                existing_review_id: None,
+                cancel: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(turn.load(Ordering::SeqCst), 2);
+        assert!(!out.markdown.contains("collate-findings-v1"));
+        assert!(out.markdown.contains("Clean body text."));
+        assert_eq!(out.structured.severity_counts.medium, 1);
+        assert_eq!(
+            out.structured.findings[0].severity,
+            crate::findings::Severity::Medium
+        );
+        let report_id = out.report_id.expect("expected saved report");
+        let stored = core
+            .call("reports.get", json!({ "reportId": report_id }))
+            .await
+            .unwrap();
+        assert_eq!(stored["trigger"], "cli");
+        assert_eq!(stored["metadata"]["severityCounts"]["medium"], 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headless_deep_review_retries_missing_trailer_and_marks_parse_failed_when_still_absent()
+    {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        init_staged_repo(&repo_dir);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        // 模拟模型两次都漏写 `<!-- collate-findings-v1 ... -->`（即使正文指出了 High 缺陷）。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let turn = Arc::new(AtomicUsize::new(0));
+        let turn_srv = Arc::clone(&turn);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let t = Arc::clone(&turn_srv);
+                tokio::spawn(async move {
+                    let _req = read_http_request(&mut sock).await;
+                    t.fetch_add(1, Ordering::SeqCst);
+                    let content =
+                        "# Deep Review\n\nFound a critical auth bypass in app.ts (no trailer).";
+                    let payload = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": content },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "total_tokens": 30 }
+                    })
+                    .to_string();
+                    let resp = sse_response(&[&payload]);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        creds
+            .save(json!({
+                "name": "DeepMissingTrailer",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": format!("http://{addr}/v1"),
+                    "model": "mock-deep-no-trailer",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        let out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id,
+                repositories: vec![json!({ "repoId": repo_id })],
+                intent: String::new(),
+                profile_selector: Some("DeepMissingTrailer".into()),
+                model_override: None,
+                skill_id: None,
+                depth: ReviewDepth::Deep,
+                trigger: "cli".into(),
+                save_policy: ReportSavePolicy::Never,
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(15)),
+                persist_progress: false,
+                existing_review_id: None,
+                cancel: None,
+            })
+            .await
+            .unwrap();
+        // 必须触发一次修复重试（共 2 轮），且仍缺失时必须标记 structured_parse_failed = true，绝不静默 PASS。
+        assert_eq!(turn.load(Ordering::SeqCst), 2);
+        assert!(out.structured.structured_parse_failed);
 
         server.abort();
     }

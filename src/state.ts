@@ -151,6 +151,7 @@ interface State {
   reports: Record<string, Report>;
   operations: Record<string, GitOperation>;
   skills: Skill[];
+  trustedRepoIds: string[];
   closing: boolean;
   busy: Record<string, boolean>;
   init: () => Promise<void>;
@@ -158,6 +159,9 @@ interface State {
   open: () => Promise<void>;
   activate: (id: string) => Promise<void>;
   forgetWorkspace: (id: string) => Promise<void>;
+  pinWorkspace: (id: string) => Promise<void>;
+  setWorkspaceTrust: (workspaceId: string, trusted: boolean) => Promise<void>;
+  syncTrustedRepos: () => Promise<void>;
   revealWorkspace: (id: string) => Promise<void>;
   applySettingsChanged: (
     key: 'shell' | 'exclusions' | 'consistencyMode' | 'capabilities',
@@ -415,6 +419,7 @@ export const useApp = create<State>((set, get) => ({
   multiModelEnabled: false,
   selectedModels: [],
   exclusions: [...DEFAULT_EXCLUSIONS],
+  trustedRepoIds: [],
   theme: initialTheme,
   accent: initialAccent,
   locale: 'system',
@@ -792,6 +797,10 @@ export const useApp = create<State>((set, get) => ({
         get().setError(error);
         return [] as Skill[];
       });
+      const trustedRecords = window.collate.trust?.list
+        ? await call(window.collate.trust.list({})).catch(() => [])
+        : [];
+      const trustedRepoIds = trustedRecords.map((item) => item.commonDirIdentity);
       const saved = (shell ?? {}) as Partial<
         Pick<
           State,
@@ -844,7 +853,11 @@ export const useApp = create<State>((set, get) => ({
             ? saved.lastClosedWorkspaceId
             : null) ??
           (saved.activeId && visibleWorkspaces.some((w) => w.id === saved.activeId) ? saved.activeId : null);
-        nextActiveId = preferred ?? visibleWorkspaces[0]?.id ?? '';
+        nextActiveId =
+          preferred ??
+          visibleWorkspaces.find((w) => w.origin !== 'cli')?.id ??
+          visibleWorkspaces[0]?.id ??
+          '';
       }
       const exclusions =
         Array.isArray(savedExclusions) && savedExclusions.every((v) => typeof v === 'string')
@@ -860,6 +873,7 @@ export const useApp = create<State>((set, get) => ({
         openedWorkspaces: openedWorkspaces ?? {},
         profiles,
         skills,
+        trustedRepoIds,
         exclusions,
         theme: nextTheme,
         accent: nextAccent,
@@ -1139,9 +1153,16 @@ export const useApp = create<State>((set, get) => ({
     set({ workspaces, openedWorkspaces: openedWorkspaces ?? {} });
     if (get().activeId === workspaceId) {
       const label = get().windowLabel;
-      const next = workspaces.find(
-        (w) => !w.forgotten && (!openedWorkspaces?.[w.id] || openedWorkspaces[w.id] === label),
-      );
+      const next =
+        workspaces.find(
+          (w) =>
+            !w.forgotten &&
+            w.origin !== 'cli' &&
+            (!openedWorkspaces?.[w.id] || openedWorkspaces[w.id] === label),
+        ) ??
+        workspaces.find(
+          (w) => !w.forgotten && (!openedWorkspaces?.[w.id] || openedWorkspaces[w.id] === label),
+        );
       if (next) {
         await get().activate(next.id);
       } else {
@@ -1150,6 +1171,27 @@ export const useApp = create<State>((set, get) => ({
       }
     }
     get().notify('success', i18n.t('workbench:workspace.forgottenToast'));
+  },
+  pinWorkspace: async (workspaceId) => {
+    await call(window.collate.workspace.pin({ workspaceId }));
+    const workspaces = await call(window.collate.workspace.list({}));
+    set({ workspaces });
+    get().notify('success', i18n.t('workbench:workspace.pinnedToast'));
+  },
+  syncTrustedRepos: async () => {
+    if (!window.collate.trust?.list) return;
+    const records = await call(window.collate.trust.list({}));
+    set({ trustedRepoIds: records.map((item) => item.commonDirIdentity) });
+  },
+  setWorkspaceTrust: async (workspaceId, trusted) => {
+    await call(window.collate.workspace.setTrust({ workspaceId, trusted }));
+    await get().syncTrustedRepos();
+    get().notify(
+      'success',
+      trusted
+        ? i18n.t('workbench:workspace.trustedEnabledToast')
+        : i18n.t('workbench:workspace.trustedDisabledToast'),
+    );
   },
   revealWorkspace: async (workspaceId) => {
     await call(window.collate.workspace.reveal({ workspaceId }));

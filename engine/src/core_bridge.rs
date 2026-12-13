@@ -1,6 +1,7 @@
 use collate_core::{
     error::AppError,
     service::{Service, SharedCoreState},
+    store::OpenMode,
 };
 use serde_json::Value;
 use std::{
@@ -47,12 +48,24 @@ impl Drop for PooledWorker {
 
 impl CoreHandle {
     pub fn open(root: &Path) -> Result<Self, AppError> {
-        let service = Service::open(root)?;
+        Self::open_with_mode(root, OpenMode::Desktop)
+    }
+
+    pub fn open_with_mode(root: &Path, mode: OpenMode) -> Result<Self, AppError> {
+        let service = Service::open_with_mode(root, mode)?;
         let shared = service.shared();
         Ok(Self {
             shared,
             pool: Arc::new(Mutex::new(vec![service])),
         })
+    }
+
+    pub fn session(&self) -> &str {
+        &self.shared.session
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.shared.root
     }
 
     pub fn git_executable(&self) -> Option<PathBuf> {

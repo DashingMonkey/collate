@@ -4,6 +4,7 @@ import type {
   AccentTheme,
   AppEvent,
   Capabilities,
+  CliInstallStatus,
   CodebaseTargetKind,
   ColorTheme,
   CommitDetail,
@@ -21,6 +22,7 @@ import type {
   RemoteModelInfo,
   Report,
   ReportSummary,
+  ReportTrigger,
   Repository,
   RepositoryStatus,
   RepositoryTree,
@@ -32,6 +34,7 @@ import type {
   SoundCue,
   StorageGcStats,
   Task,
+  TrustedRepositoryRecord,
   WindowBootMode,
   Workspace,
   WorkspaceActivationResult,
@@ -68,7 +71,13 @@ export interface ParamsMap {
   'workspace.opened': EmptyParams;
   'workspace.list': EmptyParams;
   'workspace.forget': WorkspaceParams;
+  'workspace.pin': WorkspaceParams;
+  'workspace.setTrust': WorkspaceParams & { trusted: boolean };
   'workspace.reveal': WorkspaceParams;
+  'trust.list': EmptyParams;
+  'cli.status': EmptyParams;
+  'cli.install': EmptyParams;
+  'cli.uninstall': EmptyParams;
   'repository.list': WorkspaceParams;
   'repository.discover': WorkspaceParams;
   'repository.tree': RepoParams & { source: 'working' | 'head'; targetKind?: CodebaseTargetKind };
@@ -123,7 +132,13 @@ export interface ParamsMap {
   'reviews.skip': WorkspaceParams & { repositories: RepoParams[] };
   'reviews.tasks': WorkspaceParams;
   'reviews.cancel': { taskId: string };
-  'reports.list': { workspaceId?: string; cursor?: string | null };
+  'reports.list': {
+    workspaceId?: string;
+    cursor?: string | null;
+    includeHook?: boolean;
+    trigger?: ReportTrigger;
+    limit?: number;
+  };
   'reports.get': { reportId: string };
   'reports.readFile': { reportId: string; repoId: string; path: string };
   'reports.delete': { reportId: string };
@@ -250,7 +265,13 @@ export interface Outputs {
   'workspace.opened': Record<string, string>;
   'workspace.list': Workspace[];
   'workspace.forget': null;
+  'workspace.pin': null;
+  'workspace.setTrust': { trusted: boolean; repoCount: number };
   'workspace.reveal': null;
+  'trust.list': TrustedRepositoryRecord[];
+  'cli.status': CliInstallStatus;
+  'cli.install': CliInstallStatus;
+  'cli.uninstall': CliInstallStatus;
   'repository.list': Repository[];
   'repository.discover': Discovery;
   'repository.tree': RepositoryTree;

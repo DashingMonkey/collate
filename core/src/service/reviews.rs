@@ -682,8 +682,8 @@ impl Service {
                     let t = now();
                     let rule = self.rule(None, "review")?;
                     self.store.db.execute(
-                        "INSERT INTO review_sessions (id,workspace_id,state,intent,executor_profile_id,prompt_version,review_rule_version_id,context_manifest_json,created_at,updated_at) VALUES (?1,?2,'running',?3,?4,'review-v3',?5,?6,?7,?7)",
-                        params![review, ws, string(p, "intent")?, profile, rule.id, context.to_string(), t],
+                        "INSERT INTO review_sessions (id,workspace_id,state,intent,executor_profile_id,prompt_version,review_rule_version_id,context_manifest_json,owner_session,created_at,updated_at) VALUES (?1,?2,'running',?3,?4,'review-v3',?5,?6,?7,?8,?8)",
+                        params![review, ws, string(p, "intent")?, profile, rule.id, context.to_string(), self.session(), t],
                     )?;
                     return Ok(json!({
                         "taskId": review,
@@ -698,47 +698,60 @@ impl Service {
                 }
                 let ids = strings(p, "snapshotIds")?;
                 let snaps = self.scoped_snapshots(ws, &ids)?;
-                let is_commit_review = snaps
+                let first_kind = snaps
+                    .first()
+                    .and_then(|s| s.target_kind.as_deref())
+                    .unwrap_or("staged");
+                if snaps
                     .iter()
-                    .all(|s| s.target_kind.as_deref() == Some("commit"));
-                if !is_commit_review
-                    && snaps
-                        .iter()
-                        .any(|s| s.target_kind.as_deref() == Some("commit"))
+                    .any(|s| s.target_kind.as_deref().unwrap_or("staged") != first_kind)
                 {
                     return Err(invalid_i18n(
                         "reviews.mixedSnapshotKinds",
-                        "单次审查不能混用暂存区与历史提交快照",
+                        "单次审查不能混用不同类型的快照",
                     ));
                 }
-                let review_mode = if is_commit_review { "commit" } else { "staged" };
+                let review_mode = match first_kind {
+                    "commit" => "commit",
+                    "working-tree" => "working-tree",
+                    "range" => "range",
+                    _ => "staged",
+                };
                 let git = self.git()?;
                 let mut context_repos = Vec::new();
                 for repo in self.repositories(ws)? {
-                    let (tree_oid, tree_source) = if let Some(snap) =
-                        snaps.iter().find(|s| s.repo_id == repo.id)
-                    {
-                        // 统一复用已冻结快照的 index_tree_oid（staged 与 commit 模式一致），
-                        // 避免二次 write-tree 带来冻结竞态或污染索引缓存。
-                        (Some(snap.index_tree_oid.clone()), "index")
-                    } else {
-                        // 工作空间内未纳入本次变更的兄弟仓库：优先只读解析 HEAD^{tree}（有引用且不写 .git），
-                        // 仅在尚无提交的空仓库时回落 write-tree，并如实记录 treeSource。
-                        let root = Git::paths(&self.store, &repo.id)?.root;
-                        if let Some(head_tree) = git.head(&root).and_then(|head| {
-                            git.text(
-                                &root,
-                                &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
-                            )
-                            .ok()
-                        }) {
-                            (Some(head_tree), "head")
+                    let (tree_oid, tree_source) =
+                        if let Some(snap) = snaps.iter().find(|s| s.repo_id == repo.id) {
+                            let src = if snap.target_kind.as_deref() == Some("working-tree")
+                                || (snap.target_kind.as_deref() == Some("range")
+                                    && snap
+                                        .limitations
+                                        .iter()
+                                        .any(|l| l == "range-includes-working-tree"))
+                            {
+                                "working"
+                            } else {
+                                "index"
+                            };
+                            (Some(snap.index_tree_oid.clone()), src)
                         } else {
-                            let index_lock = self.repo_index_lock(&repo.id);
-                            let _index_guard = index_lock.lock().unwrap_or_else(|e| e.into_inner());
-                            (git.tree(&root).ok(), "index")
-                        }
-                    };
+                            // 工作空间内未纳入本次变更的兄弟仓库：优先只读解析 HEAD^{tree}（有引用且不写 .git），
+                            // 仅在尚无提交的空仓库时回落 write-tree，并如实记录 treeSource。
+                            let root = Git::paths(&self.store, &repo.id)?.root;
+                            if let Some(head_tree) = git.head(&root).and_then(|head| {
+                                git.text(
+                                    &root,
+                                    &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+                                )
+                                .ok()
+                            }) {
+                                (Some(head_tree), "head")
+                            } else {
+                                let tree = self
+                                    .with_repo_index_lock(&repo.id, || Ok(git.tree(&root).ok()))?;
+                                (tree, "index")
+                            }
+                        };
                     context_repos.push(json!({
                         "repoId": repo.id,
                         "name": repo.display_name,
@@ -751,7 +764,7 @@ impl Service {
                 let t = now();
                 let rule = self.rule(None, "review")?;
                 let tx = self.store.begin_immediate()?;
-                tx.execute("INSERT INTO review_sessions (id,workspace_id,state,intent,executor_profile_id,prompt_version,review_rule_version_id,context_manifest_json,created_at,updated_at) VALUES (?1,?2,'running',?3,?4,'review-v2',?5,?6,?7,?7)",params![review,ws,string(p,"intent")?,profile,rule.id,context.to_string(),t])?;
+                tx.execute("INSERT INTO review_sessions (id,workspace_id,state,intent,executor_profile_id,prompt_version,review_rule_version_id,context_manifest_json,owner_session,created_at,updated_at) VALUES (?1,?2,'running',?3,?4,'review-v2',?5,?6,?7,?8,?8)",params![review,ws,string(p,"intent")?,profile,rule.id,context.to_string(),self.session(),t])?;
                 for (i, s) in snaps.iter().enumerate() {
                     let sort_order = i64::try_from(i)
                         .map_err(|e| AppError::new("INVALID_ARGUMENT", e.to_string()))?;
@@ -766,9 +779,43 @@ impl Service {
                 )
             }
             "reviews.inspect" => {
+                struct InspectRow {
+                    ws: String,
+                    state: String,
+                    version: u32,
+                    intent: String,
+                    context: String,
+                    error: Option<String>,
+                    created: String,
+                    owner_session: Option<String>,
+                    progress: Option<String>,
+                }
                 let review = string(p, "reviewId")?;
-                let (ws,state,version,intent,context,error,created):(String,String,u32,String,String,Option<String>,String)=self.store.db.query_row("SELECT workspace_id,state,version,intent,context_manifest_json,last_error_json,created_at FROM review_sessions WHERE id=?1",[review],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
-                let mut stmt=self.store.db.prepare("SELECT snapshot_id FROM review_snapshots WHERE review_id=?1 ORDER BY sort_order")?;
+                let row = self
+                    .store
+                    .db
+                    .query_row(
+                        "SELECT workspace_id,state,version,intent,context_manifest_json,last_error_json,created_at,owner_session,progress_json FROM review_sessions WHERE id=?1",
+                        [review],
+                        |r| {
+                            Ok(InspectRow {
+                                ws: r.get(0)?,
+                                state: r.get(1)?,
+                                version: r.get(2)?,
+                                intent: r.get(3)?,
+                                context: r.get(4)?,
+                                error: r.get(5)?,
+                                created: r.get(6)?,
+                                owner_session: r.get(7)?,
+                                progress: r.get(8)?,
+                            })
+                        },
+                    )
+                    .optional()?
+                    .ok_or_else(|| AppError::new("NOT_FOUND", "review session not found"))?;
+                let mut stmt = self.store.db.prepare(
+                    "SELECT snapshot_id FROM review_snapshots WHERE review_id=?1 ORDER BY sort_order",
+                )?;
                 let ids = stmt
                     .query_map([review], |r| r.get::<_, String>(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -779,9 +826,39 @@ impl Service {
                         r.get(0)
                     })
                     .optional()?;
-                Ok(
-                    json!({"taskId":review,"workspaceId":ws,"state":state,"version":version,"intent":intent,"context":serde_json::from_str::<Value>(&context)?,"error":error.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,"snapshotIds":ids,"reportId":report,"createdAt":created}),
-                )
+                let context_val: Value = serde_json::from_str(&row.context)?;
+                let repo_identities = self.review_repo_common_identities(review, &context_val)?;
+                Ok(json!({
+                    "taskId": review,
+                    "workspaceId": row.ws,
+                    "state": row.state,
+                    "version": row.version,
+                    "intent": row.intent,
+                    "context": context_val,
+                    "error": row.error.map(|s| serde_json::from_str::<Value>(&s)).transpose()?,
+                    "snapshotIds": ids,
+                    "repositoryIdentities": repo_identities,
+                    "reportId": report,
+                    "createdAt": row.created,
+                    "ownerSession": row.owner_session,
+                    "progress": row.progress.map(|s| serde_json::from_str::<Value>(&s)).transpose()?,
+                }))
+            }
+            "reviews.updateProgress" => {
+                let review = string(p, "reviewId")?;
+                let progress = &p["progress"];
+                if !progress.is_object() {
+                    return Err(invalid("progress"));
+                }
+                let encoded = progress.to_string();
+                if encoded.len() > 32 * 1024 {
+                    return Err(invalid("progress"));
+                }
+                self.store.db.execute(
+                    "UPDATE review_sessions SET progress_json=?1, updated_at=?2 WHERE id=?3 AND state IN ('queued','preparing','running','finalizing')",
+                    params![encoded, now(), review],
+                )?;
+                Ok(Value::Null)
             }
             "reviews.listTasks" => {
                 let mut stmt=self.store.db.prepare("SELECT id FROM review_sessions WHERE workspace_id=?1 ORDER BY created_at DESC LIMIT 30")?;
@@ -808,11 +885,36 @@ impl Service {
                 self.store.db.execute("UPDATE review_sessions SET state=?1,version=version+1,last_error_json=?2,updated_at=?3,finished_at=?3 WHERE id=?4 AND state IN ('queued','preparing','running','finalizing','cancel_requested')",params![state,error,now(),string(p,"reviewId")?])?;
                 self.review_method("reviews.inspect", p)
             }
+            "reviews.completeWithoutReport" => {
+                let review = string(p, "reviewId")?;
+                let task = self.review_method("reviews.inspect", &json!({"reviewId": review}))?;
+                if task["state"] == "completed" {
+                    return Ok(task);
+                }
+                let coverage_str = p
+                    .get("coverage")
+                    .filter(|v| v.is_object())
+                    .map(|v| v.to_string());
+                let expected_version = p.get("expectedVersion").and_then(Value::as_i64);
+                let t = now();
+                let updated = self.store.db.execute(
+                    "UPDATE review_sessions SET state='completed',version=version+1,coverage_json=COALESCE(?1,coverage_json),last_error_json=NULL,updated_at=?2,finished_at=?2 WHERE id=?3 AND state IN ('queued','preparing','running','finalizing') AND (?4 IS NULL OR version=?4)",
+                    params![coverage_str, t, review, expected_version],
+                )?;
+                if updated != 1 {
+                    return Err(AppError::i18n(
+                        "STATE_CHANGED",
+                        "reviews.stateChanged",
+                        "审查已取消、完成或状态发生改变",
+                    ));
+                }
+                self.review_method("reviews.inspect", &json!({"reviewId": review}))
+            }
             "reviews.resume" => {
                 let review = string(p, "reviewId")?;
                 let updated = self.store.db.execute(
-                    "UPDATE review_sessions SET state='running',version=version+1,last_error_json=NULL,updated_at=?1,finished_at=NULL WHERE id=?2 AND state IN ('failed','cancelled') AND NOT EXISTS(SELECT 1 FROM reports WHERE review_id=?2)",
-                    params![now(), review],
+                    "UPDATE review_sessions SET state='running',version=version+1,last_error_json=NULL,owner_session=?1,updated_at=?2,finished_at=NULL WHERE id=?3 AND state IN ('failed','cancelled') AND NOT EXISTS(SELECT 1 FROM reports WHERE review_id=?3)",
+                    params![self.session(), now(), review],
                 )?;
                 if updated != 1 {
                     return Err(AppError::i18n(
@@ -980,8 +1082,12 @@ impl Service {
                 let report = id();
                 let decision = id();
                 let t = now();
+                let trigger = optional_string(p, "trigger").unwrap_or("desktop");
+                if !["desktop", "cli", "mcp", "hook"].contains(&trigger) {
+                    return Err(invalid("trigger"));
+                }
                 tx.execute(
-                    "INSERT INTO reports VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO reports (id,review_id,raw_markdown,markdown_hash,coverage_json,metadata_json,trigger,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                     params![
                         report,
                         review,
@@ -989,6 +1095,7 @@ impl Service {
                         digest(markdown.as_bytes()),
                         coverage.to_string(),
                         p["metadata"].to_string(),
+                        trigger,
                         t
                     ],
                 )?;
@@ -1027,14 +1134,112 @@ impl Service {
             _ => Err(invalid("review method")),
         }
     }
+    /// 收集一次审查会话实际涉及的全部仓库 `common_dir_identity`：
+    /// - 有快照审查：取 `review_snapshots`（审查目标仓）∪ `context_evidence`（实际读取过上下文的仓库）；
+    /// - 无快照审查（codebase 模式）：取 `context.repositories` ∪ `context_evidence`。
+    ///
+    /// 对无法映射到 `repositories` 表的目标（如非 Git 目录审查）使用 `__NON_GIT__:<id>` 占位，确保单仓授权校验绝不会误放行。
+    fn review_repo_common_identities(
+        &self,
+        review_id: &str,
+        context_val: &Value,
+    ) -> Result<Vec<String>> {
+        let mut repo_ids = std::collections::BTreeSet::new();
+        {
+            let mut stmt = self
+                .store
+                .db
+                .prepare("SELECT DISTINCT repo_id FROM review_snapshots WHERE review_id=?1")?;
+            let rows = stmt.query_map([review_id], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                repo_ids.insert(row?);
+            }
+        }
+        // 仅当无快照（如 codebase 全仓审查）时才从 context.repositories 读取目标仓库；
+        // 有快照审查时 reviews.create 会把同工作空间的兄弟仓也列入 context.repositories 供按需上下文查阅，
+        // 若模型并未实际读取兄弟仓证据（context_evidence），不应把纯单仓报告误判为跨仓。
+        if repo_ids.is_empty()
+            && let Some(arr) = context_val.get("repositories").and_then(Value::as_array)
+        {
+            for entry in arr {
+                if let Some(rid) = entry.get("repoId").and_then(Value::as_str)
+                    && !rid.is_empty()
+                {
+                    repo_ids.insert(rid.to_string());
+                }
+            }
+        }
+        // 任何在审查过程中被模型实际读取过的上下文证据仓库同样计入归属边界，防止跨仓上下文泄露。
+        {
+            let mut stmt = self
+                .store
+                .db
+                .prepare("SELECT DISTINCT repo_id FROM context_evidence WHERE review_id=?1")?;
+            let rows = stmt.query_map([review_id], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                repo_ids.insert(row?);
+            }
+        }
+        let mut identities = std::collections::BTreeSet::new();
+        for repo_id in repo_ids {
+            let ident: Option<String> = self
+                .store
+                .db
+                .query_row(
+                    "SELECT common_dir_identity FROM repositories WHERE id=?1",
+                    [&repo_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            identities.insert(ident.unwrap_or_else(|| format!("__NON_GIT__:{repo_id}")));
+        }
+        Ok(identities.into_iter().collect())
+    }
+
     pub(super) fn report_method(&self, method: &str, p: &Value) -> Result<Value> {
         match method {
             "reports.list" => {
-                let mut stmt=self.store.db.prepare("SELECT r.id,r.review_id,r.created_at,r.coverage_json,r.metadata_json,s.workspace_id FROM reports r JOIN review_sessions s ON s.id=r.review_id WHERE (?1 IS NULL OR s.workspace_id=?1) AND (?2 IS NULL OR r.created_at || r.id < ?2) ORDER BY r.created_at DESC,r.id DESC LIMIT 101")?;
+                let include_hook = p
+                    .get("includeHook")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let trigger_filter = optional_string(p, "trigger")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(t) = trigger_filter
+                    && !matches!(t, "desktop" | "cli" | "mcp" | "hook")
+                {
+                    return Err(invalid("trigger"));
+                }
+                let common_dir_filter = optional_string(p, "commonDirIdentity")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let limit = p
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 100) as usize)
+                    .unwrap_or(100);
+                let sql_limit: i64 = if common_dir_filter.is_some() {
+                    -1
+                } else {
+                    (limit + 1) as i64
+                };
+                let mut stmt = self.store.db.prepare(
+                    "SELECT r.id,r.review_id,r.created_at,r.coverage_json,r.metadata_json,s.workspace_id,r.trigger,s.context_manifest_json \
+                     FROM reports r JOIN review_sessions s ON s.id=r.review_id \
+                     WHERE (?1 IS NULL OR s.workspace_id=?1) \
+                       AND (?2 IS NULL OR r.created_at || r.id < ?2) \
+                       AND (?3 OR r.trigger <> 'hook') \
+                       AND (?4 IS NULL OR r.trigger = ?4) \
+                     ORDER BY r.created_at DESC,r.id DESC LIMIT ?5",
+                )?;
                 let rows = stmt.query_map(
                     params![
                         optional_string(p, "workspaceId"),
-                        optional_string(p, "cursor")
+                        optional_string(p, "cursor"),
+                        include_hook,
+                        trigger_filter,
+                        sql_limit,
                     ],
                     |r| {
                         Ok((
@@ -1044,16 +1249,29 @@ impl Service {
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
                         ))
                     },
                 )?;
                 let mut reports = Vec::new();
                 for row in rows {
-                    let (id, review, time, coverage, metadata, ws) = row?;
-                    reports.push(json!({"id":id,"reviewId":review,"createdAt":time,"workspaceId":ws,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":serde_json::from_str::<Value>(&metadata)?}));
+                    let (id, review, time, coverage, metadata, ws, trigger, context_str) = row?;
+                    if let Some(required_ident) = common_dir_filter {
+                        let ctx_val: Value =
+                            serde_json::from_str(&context_str).unwrap_or(Value::Null);
+                        let idents = self.review_repo_common_identities(&review, &ctx_val)?;
+                        if idents.len() != 1 || idents[0] != required_ident {
+                            continue;
+                        }
+                    }
+                    reports.push(json!({"id":id,"reviewId":review,"createdAt":time,"workspaceId":ws,"trigger":trigger,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":serde_json::from_str::<Value>(&metadata)?}));
+                    if reports.len() > limit {
+                        break;
+                    }
                 }
-                let next = if reports.len() > 100 {
-                    reports.truncate(100);
+                let next = if reports.len() > limit {
+                    reports.truncate(limit);
                     reports.last().map(|r| {
                         format!(
                             "{}{}",
@@ -1067,8 +1285,16 @@ impl Service {
                 Ok(json!({"items":reports,"nextCursor":next}))
             }
             "reports.get" => {
-                let report = string(p, "reportId")?;
-                let (review,markdown,coverage,metadata,time):(String,String,String,String,String)=self.store.db.query_row("SELECT review_id,raw_markdown,coverage_json,metadata_json,created_at FROM reports WHERE id=?1",[report],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+                let lookup_id = string(p, "reportId")?;
+                let row: Option<(String,String,String,String,String,String,String)> = self.store.db.query_row(
+                    "SELECT id,review_id,raw_markdown,coverage_json,metadata_json,created_at,trigger FROM reports WHERE id=?1 OR review_id=?1 LIMIT 1",
+                    [lookup_id],
+                    |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
+                ).optional()?;
+                let (report, review, markdown, coverage, metadata, time, trigger) = row
+                    .ok_or_else(|| {
+                        AppError::i18n("NOT_FOUND", "storage.recordNotFound", "记录不存在")
+                    })?;
                 let task = self.review_method("reviews.inspect", &json!({"reviewId":review}))?;
                 let snaps = strings(&task, "snapshotIds")?
                     .iter()
@@ -1123,7 +1349,7 @@ impl Service {
                 } else {
                     None
                 };
-                let mut out = json!({"id":report,"reviewId":review,"rawMarkdown":markdown,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":metadata_val,"createdAt":time,"snapshots":snaps,"workspaceId":task["workspaceId"]});
+                let mut out = json!({"id":report,"reviewId":review,"rawMarkdown":markdown,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":metadata_val,"trigger":trigger,"createdAt":time,"snapshots":snaps,"workspaceId":task["workspaceId"],"repositoryIdentities":task["repositoryIdentities"]});
                 if let (Some(siblings), Some(obj)) = (batch_reports, out.as_object_mut()) {
                     obj.insert("batchReports".to_string(), Value::Array(siblings));
                 }
@@ -1231,11 +1457,11 @@ impl Service {
                 } else {
                     None
                 };
+                let review_mode_str = context["reviewMode"].as_str().unwrap_or("staged");
                 let use_tree = scope["source"].as_str() == Some("head")
-                    || matches!(
-                        context["reviewMode"].as_str(),
-                        Some("commit") | Some("staged")
-                    );
+                    || matches!(review_mode_str, "commit" | "staged")
+                    || (review_mode_str == "range"
+                        && scope["treeSource"].as_str() != Some("working"));
                 let preferred_source = if use_tree { "index" } else { "working" };
                 let path_key = self.store.token(repo_id, path_bytes)?;
                 let existing: Option<(String, String)> = self
@@ -1255,8 +1481,9 @@ impl Service {
                     content.blob_id = Some(hash);
                     return value(content);
                 }
-                if use_tree {
-                    // 优先从本次审查绑定的冻结快照内容库回读，即使后续 git gc 清理了悬空树对象仍可读。
+                if review_mode_str != "codebase" {
+                    // 优先从本次审查绑定的冻结快照内容库回读（涵盖 staged / commit / working-tree / range），
+                    // 即使后续工作区文件被修改或删除仍展示精确冻结版本。
                     let snap_blob: Option<(String, String)> = self
                         .store
                         .db
@@ -2071,7 +2298,7 @@ impl Service {
                 {
                     return Err(invalid_i18n("reviews.runOwnerNotFound", "任务归属不存在"));
                 }
-                self.store.db.execute("INSERT INTO executor_runs (id,task_id,owner_kind,owner_id,executor_profile_id,attempt_number,state,input_hash,profile_snapshot_json,created_at) VALUES (?1,?1,?2,?3,?4,1,'running',?5,?6,?7)",params![run,kind,owner,string(p,"profileId")?,string(p,"inputHash")?,p["profileSnapshot"].to_string(),now()])?;
+                self.store.db.execute("INSERT INTO executor_runs (id,task_id,owner_kind,owner_id,executor_profile_id,attempt_number,state,input_hash,profile_snapshot_json,owner_session,created_at) VALUES (?1,?1,?2,?3,?4,1,'running',?5,?6,?7,?8)",params![run,kind,owner,string(p,"profileId")?,string(p,"inputHash")?,p["profileSnapshot"].to_string(),self.session(),now()])?;
                 Ok(json!({"runId":run}))
             }
             "runs.finish" => {
@@ -2116,7 +2343,11 @@ impl Service {
 }
 
 fn effective_tree_source(scope: &Value) -> &'static str {
-    if scope["treeSource"].as_str() == Some("head") || scope["source"].as_str() == Some("head") {
+    if scope["treeSource"].as_str() == Some("working") {
+        "working"
+    } else if scope["treeSource"].as_str() == Some("head")
+        || scope["source"].as_str() == Some("head")
+    {
         "head"
     } else {
         "index"

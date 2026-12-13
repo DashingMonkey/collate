@@ -127,6 +127,7 @@ describe('dictionary parity, placeholders, pluralization and Rust error keys', (
       }
     }
     await walk(path.resolve('core/src'));
+    await walk(path.resolve('engine/src'));
     await walk(path.resolve('src-tauri/src'));
     const zhErrors = flattenKeys(i18nResources['zh-CN'].errors as unknown as Record<string, unknown>);
     const enErrors = flattenKeys(i18nResources.en.errors as unknown as Record<string, unknown>);

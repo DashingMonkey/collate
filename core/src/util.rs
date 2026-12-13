@@ -130,6 +130,9 @@ pub fn link_beneath_dir(dir: &cap_std::fs::Dir, bytes: &[u8]) -> Result<PathBuf>
     Ok(dir.read_link_contents(relative)?)
 }
 
+/// 全系统统一的默认隐私排除模式（防止 `.env*` / 私钥文件落盘或外发模型）。
+pub const DEFAULT_EXCLUSIONS: &[&str] = &[".env*", "*.pem", "*.key", "id_rsa", "id_ed25519"];
+
 /// 跨 Core 与桌面端共用的无正则通配符路径排除匹配器（忽略大小写）。
 /// 支持 `*`（单段内任意字符）、`?`（单段内单个字符）与 `**`（零层或多层目录），
 /// 并保留 `[...]` 字面语义以防路径中含方括号被误当字符类。

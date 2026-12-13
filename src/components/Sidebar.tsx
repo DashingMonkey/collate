@@ -1987,6 +1987,17 @@ function ReportTypeIcon({ kind }: { kind: ReportKind }) {
           <circle cx="8" cy="10" r="2.65" />
           <path d="M8 8.65V10l1.05.65" />
         </>
+      ) : kind === 'working-tree' ? (
+        <>
+          <path d="M5.4 10h5.2" />
+          <path d="M8 7.4v5.2" />
+        </>
+      ) : kind === 'range' ? (
+        <>
+          <circle cx="5.7" cy="10" r="1.25" />
+          <circle cx="10.3" cy="10" r="1.25" />
+          <path d="M6.95 10h2.1" />
+        </>
       ) : (
         <path d="M5.35 8.2h2.05l.65.8h2.6a.6.6 0 0 1 .6.6v2.15a.6.6 0 0 1-.6.6h-5.3a.6.6 0 0 1-.6-.6V8.8a.6.6 0 0 1 .6-.6Z" />
       )}
@@ -2144,6 +2155,7 @@ export function ReportHistory({
   runningReview?: {
     progress?: string;
     active: boolean;
+    external?: boolean;
     onOpen: () => void;
   } | null;
   refreshToken?: number;
@@ -2152,6 +2164,7 @@ export function ReportHistory({
   const [reports, setReports] = useState<ReportSummary[]>([]),
     [cursor, setCursor] = useState<string | null>(null),
     [loadingMore, setLoadingMore] = useState(false),
+    [includeHook, setIncludeHook] = useState(false),
     [selection, setSelection] = useState<{ ids: Set<string>; anchor: string | null }>({
       ids: new Set(),
       anchor: null,
@@ -2175,7 +2188,9 @@ export function ReportHistory({
     const seq = ++loadSeqRef.current;
     if (append) setLoadingMore(true);
     try {
-      const page = await call(window.collate.reports.list({ workspaceId, cursor: append ? cursor : null }));
+      const page = await call(
+        window.collate.reports.list({ workspaceId, cursor: append ? cursor : null, includeHook }),
+      );
       if (seq !== loadSeqRef.current) return;
       setReports((prev) => {
         if (!append) return page.items;
@@ -2193,7 +2208,7 @@ export function ReportHistory({
   useEffect(() => {
     const seq = ++loadSeqRef.current;
     setLoadingMore(false);
-    void call(window.collate.reports.list({ workspaceId }))
+    void call(window.collate.reports.list({ workspaceId, includeHook }))
       .then((p) => {
         if (seq === loadSeqRef.current) {
           setReports(p.items);
@@ -2206,7 +2221,7 @@ export function ReportHistory({
     return () => {
       loadSeqRef.current += 1;
     };
-  }, [workspaceId, revision, refreshToken]);
+  }, [workspaceId, revision, refreshToken, includeHook]);
 
   useEffect(() => {
     const valid = new Set(reports.map((r) => r.id));
@@ -2320,11 +2335,25 @@ export function ReportHistory({
           </button>
         </div>
       ) : (
-        reports.length > 1 && (
-          <div className="multi-select-hint">
-            {t('workbench:reportList.multiSelectHint', { mod: platform === 'darwin' ? '⌘' : 'Ctrl' })}
-          </div>
-        )
+        <div className="report-filter-bar">
+          {reports.length > 1 ? (
+            <span className="multi-select-hint">
+              {t('workbench:reportList.multiSelectHint', { mod: platform === 'darwin' ? '⌘' : 'Ctrl' })}
+            </span>
+          ) : (
+            <span className="spacer" />
+          )}
+          <button
+            type="button"
+            className={`tool-chip hook-filter-chip${includeHook ? ' active' : ''}`}
+            aria-pressed={includeHook}
+            onClick={() => setIncludeHook((v) => !v)}
+          >
+            {includeHook
+              ? t('workbench:reportList.hideHookReports')
+              : t('workbench:reportList.showHookReports')}
+          </button>
+        </div>
       )}
       {runningReview && (
         <div className={`report-history-item is-running ${runningReview.active ? 'active' : ''}`}>
@@ -2338,7 +2367,11 @@ export function ReportHistory({
           >
             <span className="report-history-running-title">
               <span className="pill-dot pulse" aria-hidden="true" />
-              <span>{t('workbench:reportList.runningTitle')}</span>
+              <span>
+                {runningReview.external
+                  ? t('workbench:reportList.runningExternalTitle')
+                  : t('workbench:reportList.runningTitle')}
+              </span>
             </span>
             <small className="report-history-meta report-history-running-progress">
               {runningReview.progress || t('workbench:reportList.runningFallback')}
@@ -2426,6 +2459,11 @@ export function ReportHistory({
               <span className="report-history-head">
                 <ReportTypeIcon kind={kind} />
                 <span className="report-history-title">{title}</span>
+                {report.trigger && report.trigger !== 'desktop' && (
+                  <span className={`report-trigger-tag is-${report.trigger}`}>
+                    {report.trigger.toUpperCase()}
+                  </span>
+                )}
                 <time className="report-history-time" title={dateTime(report.createdAt)}>
                   {shortDateTime(report.createdAt)}
                 </time>

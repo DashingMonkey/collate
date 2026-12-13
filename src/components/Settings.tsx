@@ -22,6 +22,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   Trash2,
   Volume2,
   X,
@@ -30,6 +31,7 @@ import {
 import { formatAppError, resolveAiLocale } from '../../shared/i18n';
 import type {
   AiLanguagePreference,
+  CliInstallStatus,
   LocalePreference,
   ModelSettings,
   Profile,
@@ -2155,7 +2157,8 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                         stats.plans +
                         stats.drafts +
                         stats.decisions +
-                        stats.sessions;
+                        stats.sessions +
+                        (stats.hookReports ?? 0);
                       if (cleaned === 0) {
                         store.notify('info', t('settings:application.gcEmpty'));
                       } else {
@@ -2175,6 +2178,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
                 </button>
               </div>
             </section>
+            <CliIntegrationCard busy={busy} run={run} />
             <section className="setting-card">
               <h3>Collate</h3>
               <p>
@@ -2225,6 +2229,166 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
         )}
       </ScrollArea>
     </Modal>
+  );
+}
+
+const CLI_QUICK_COMMANDS = [
+  { id: 'trust', command: 'collate trust' },
+  { id: 'claude', command: 'collate integrate claude-code' },
+  { id: 'cursor', command: 'collate integrate cursor' },
+  { id: 'codex', command: 'collate integrate codex' },
+  { id: 'doctor', command: 'collate doctor --ping' },
+] as const;
+
+function CliIntegrationCard({
+  busy,
+  run,
+}: {
+  busy: boolean;
+  run: (fn: () => Promise<void>) => Promise<void>;
+}) {
+  const { t } = useTranslation(['settings', 'common']);
+  const [status, setStatus] = useState<CliInstallStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const loadStatus = async () => {
+    setLoading(true);
+    try {
+      const next = await call(window.collate.cli.status({}));
+      setStatus(next);
+    } catch (e) {
+      useApp.getState().setError(e);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadStatus();
+  }, []);
+
+  const copyCommand = async (id: string, command: string) => {
+    try {
+      await call(window.collate.app.copy({ text: command }));
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+    } catch (e) {
+      useApp.getState().setError(e);
+    }
+  };
+
+  return (
+    <section className="setting-card cli-integration-card">
+      <div className="setting-card-title">
+        <h3>
+          <Terminal size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} />
+          {t('settings:application.cliTitle')}
+        </h3>
+        <InfoTip text={t('settings:application.cliHint')} />
+      </div>
+      <div className="cli-status-row">
+        {loading ? (
+          <span className="pill">{t('common:actions.loading')}</span>
+        ) : status ? (
+          <>
+            <span className={`pill ${status.installed ? 'accent' : ''}`}>
+              {status.installState === 'conflict'
+                ? t('settings:application.cliStatusConflict')
+                : status.installed
+                  ? t('settings:application.cliStatusInstalled')
+                  : t('settings:application.cliStatusNotInstalled')}
+            </span>
+            <span className="pill mono">v{status.version}</span>
+            {status.hosts.claudeCode && <span className="pill">Claude Code</span>}
+            {status.hosts.cursor && <span className="pill">Cursor</span>}
+            {status.hosts.codex && <span className="pill">Codex</span>}
+          </>
+        ) : null}
+      </div>
+      {status && (
+        <div className="cli-meta-lines">
+          <p className="cli-meta-path mono" title={status.installPath}>
+            {t('settings:application.cliInstallPathLabel')}: {status.installPath}
+          </p>
+          {status.installState === 'conflict' && (
+            <p className="cli-meta-warn">
+              {t('settings:application.cliPathConflictHint', { path: status.installPath })}
+            </p>
+          )}
+          {!status.bundledAvailable && (
+            <p className="cli-meta-warn">{t('settings:application.cliBundledMissing')}</p>
+          )}
+          {status.installed && !status.inPath && status.platform !== 'windows' && (
+            <p className="cli-meta-warn">
+              {t('settings:application.cliPathHint', { dir: status.pathEntry })}
+            </p>
+          )}
+        </div>
+      )}
+      <div className="form-actions">
+        <button
+          type="button"
+          className="btn primary"
+          disabled={busy || loading || !status?.bundledAvailable}
+          onClick={() =>
+            void run(async () => {
+              const next = await call(window.collate.cli.install({}));
+              setStatus(next);
+              useApp.getState().notify('success', t('settings:application.cliInstalledToast'));
+            })
+          }
+        >
+          {status?.installed
+            ? t('settings:application.cliReinstallAction')
+            : t('settings:application.cliInstallAction')}
+        </button>
+        {status?.installed && (
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || loading}
+            onClick={() =>
+              void run(async () => {
+                const next = await call(window.collate.cli.uninstall({}));
+                setStatus(next);
+                useApp.getState().notify('success', t('settings:application.cliUninstalledToast'));
+              })
+            }
+          >
+            {t('settings:application.cliUninstallAction')}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn ghost"
+          disabled={busy || loading}
+          onClick={() => void loadStatus()}
+        >
+          <RefreshCw size={13} />
+          {t('settings:application.cliRefreshAction')}
+        </button>
+      </div>
+      <div className="cli-commands">
+        <p className="cli-commands-title">{t('settings:application.cliQuickCommandsTitle')}</p>
+        <div className="cli-command-list">
+          {CLI_QUICK_COMMANDS.map((item) => (
+            <div className="cli-command-row" key={item.id}>
+              <code className="mono">{item.command}</code>
+              <button
+                type="button"
+                className="icon-btn xs"
+                title={t('common:actions.copy')}
+                aria-label={item.command}
+                onClick={() => void copyCommand(item.id, item.command)}
+              >
+                {copiedId === item.id ? <Check size={12} /> : <Copy size={12} />}
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
   );
 }
 

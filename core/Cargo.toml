@@ -15,6 +15,7 @@ regex = "1"
 tempfile = "3"
 ts-rs = { version = "11", features = ["serde-compat", "serde-json-impl"] }
 cap-std = "4.0.3"
+dirs = "7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

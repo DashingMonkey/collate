@@ -69,7 +69,9 @@
     "symlinkNotFollowed": "不跟随符号链接目录",
     "readInsideAuthorizedFailed": "无法在授权目录内读取文件：{{detail}}",
     "notRegularFile": "不是普通文件",
-    "fileExceedsReadLimit": "文件超过读取限制"
+    "fileExceedsReadLimit": "文件超过读取限制",
+    "dataDirUnavailable": "无法解析系统应用数据目录，请通过 COLLATE_DATA_DIR 显式指定",
+    "sessionLeaseBusy": "会话租约锁已被占用"
   },
   "git": {
     "unavailable": "Git 不可用",
@@ -118,6 +120,8 @@
     "historyCursorMismatch": "历史游标不属于此查询",
     "commitDetailParseFailed": "无法解析提交详情",
     "operationNotFound": "操作记录不存在",
+    "repoLockBusy": "仓库索引正被其他 Collate 进程占用，请稍后重试",
+    "notRepository": "所选路径不是有效的 Git 仓库",
     "operationIdUuid": "operationId 必须是 UUID",
     "operationIdReused": "operationId 已用于另一组参数",
     "snapshotRepoMismatch": "快照不属于此仓库",
@@ -167,6 +171,10 @@
     "repoNotInWorkspace": "仓库不属于当前工作空间",
     "mixedBatchModes": "单次批次不能混用暂存区与历史提交快照",
     "emptyCommit": "所选提交没有文件变更",
+    "emptyWorkingTree": "工作区没有可审查的未提交变更",
+    "emptyRange": "所选基准与当前状态之间没有文件变更",
+    "invalidBaseRef": "无效的对比基准引用",
+    "workingTreeMutated": "快照捕获期间工作区文件持续变化，请稍后重试",
     "stateChangedBeforeCapture": "捕获前仓库状态已改变，请刷新后重试",
     "indexConflictCapture": "暂存区存在冲突，请在外部工具解决",
     "emptyIndex": "仓库没有暂存改动",
@@ -371,5 +379,11 @@
     "depthLimit": "未继续扫描深层目录：{{path}}",
     "cannotReadDir": "无法读取目录：{{path}}",
     "cannotReadEntry": "无法读取目录条目：{{path}}"
+  },
+  "cli": {
+    "bundledNotFound": "未在桌面应用目录中找到内置的 collate 命令行程序",
+    "installPathConflict": "目标路径已存在非 Collate 软链文件，为避免误覆盖已取消操作",
+    "installFailed": "安装 collate 命令行工具失败",
+    "uninstallFailed": "卸载 collate 命令行工具失败"
   }
 }

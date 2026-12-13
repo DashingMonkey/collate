@@ -224,15 +224,7 @@ function CollateLogo({ size = 20, variant = 'app' }: { size?: number; variant?: 
       <circle cx="434" cy="434" r="224" fill="#ffffff" />
       <circle cx="434" cy="434" r="118" fill="#000000" />
       <path d="M 370 434 A 64 64 0 0 1 434 370" stroke="#e87a3d" strokeWidth="34" strokeLinecap="round" />
-      <line
-        x1="658"
-        y1="658"
-        x2="768"
-        y2="768"
-        stroke="#e87a3d"
-        strokeWidth="108"
-        strokeLinecap="round"
-      />
+      <line x1="658" y1="658" x2="768" y2="768" stroke="#e87a3d" strokeWidth="108" strokeLinecap="round" />
     </svg>
   );
 }
@@ -2045,6 +2037,7 @@ export default function App() {
   const tasks = useApp((s) => s.tasks[s.activeId] ?? EMPTY_TASKS);
   const sessionFailure = useApp((s) => s.sessionFailures[s.activeId] ?? null);
   const skills = useApp((s) => s.skills);
+  const trustedRepoIds = useApp((s) => s.trustedRepoIds);
   const closing = useApp((s) => s.closing);
   const busyReviewStart = useApp((s) => Boolean(s.busy.reviewStart));
   const hasBackgroundReview = useApp((s) =>
@@ -2057,6 +2050,12 @@ export default function App() {
   const gitAvailable = Boolean(capabilities?.git);
   const effectiveRepos = useMemo(() => (gitAvailable ? repositories : []), [gitAvailable, repositories]);
   const hasGitRepos = effectiveRepos.length > 0;
+  const activeWorkspaceTrusted = useMemo(
+    () =>
+      effectiveRepos.length > 0 &&
+      effectiveRepos.every((repo) => trustedRepoIds.includes(repo.commonDirectoryIdentity)),
+    [effectiveRepos, trustedRepoIds],
+  );
   const knownHasGitRepos =
     gitAvailable &&
     (reposLoading || !activeReposLoaded
@@ -3835,6 +3834,15 @@ export default function App() {
         if (!event.workspaceId || event.workspaceId === useApp.getState().activeId) {
           runRefresh('event');
           setFilesRefreshToken((n) => n + 1);
+          setReportRefreshToken((n) => n + 1);
+          void useApp
+            .getState()
+            .syncWorkspaces()
+            .catch(() => {});
+          void useApp
+            .getState()
+            .syncTrustedRepos()
+            .catch(() => {});
         }
       }
       if (event.topic === 'settings.changed') {
@@ -4640,7 +4648,7 @@ export default function App() {
     if (typeof targetTask.toolCalls === 'number' && targetTask.toolCalls > 0) {
       metricParts.push(t('common:counts.toolCallsFull', { count: targetTask.toolCalls }));
     }
-    const canResume = Boolean(targetTask.resumable);
+    const canResume = Boolean(targetTask.resumable && !targetTask.external);
     const isResuming = resumingTaskIds.has(targetTask.taskId);
     const handleSingleBack = () => {
       if (commitMode) setShowCommitReady(true);
@@ -5565,6 +5573,8 @@ export default function App() {
           openedWorkspaces={openedWorkspaces}
           windowLabel={windowLabel}
           platform={platform}
+          activeTrusted={activeWorkspaceTrusted}
+          canToggleTrust={hasGitRepos}
           onSelect={(v) => {
             const store = useApp.getState();
             void store.activate(v).catch(store.setError);
@@ -5576,6 +5586,14 @@ export default function App() {
           onForget={(id) => {
             const store = useApp.getState();
             void store.forgetWorkspace(id).catch(store.setError);
+          }}
+          onPin={(id) => {
+            const store = useApp.getState();
+            void store.pinWorkspace(id).catch(store.setError);
+          }}
+          onToggleTrust={(workspaceId, nextTrusted) => {
+            const store = useApp.getState();
+            void store.setWorkspaceTrust(workspaceId, nextTrusted).catch(store.setError);
           }}
           onReveal={(id) => {
             const store = useApp.getState();
@@ -6088,6 +6106,7 @@ export default function App() {
                               })
                             : (task?.progress ?? undefined),
                           active: !report && (!isSettledBatchTaskView || activeBatchTaskRunning),
+                          external: Boolean(task?.external),
                           onOpen: () => {
                             setSelectedReport(null);
                             setPreview(null);
@@ -6368,21 +6387,28 @@ export default function App() {
                     </>
                   ) : isSettledBatchTaskView && activeBatchTask ? (
                     activeBatchTaskRunning ? (
-                      <button
-                        type="button"
-                        className="btn review-button"
-                        disabled={activeBatchTask.state === 'cancel_requested'}
-                        onClick={() =>
-                          void call(window.collate.reviews.cancel({ taskId: activeBatchTask.taskId })).catch(
-                            useApp.getState().setError,
-                          )
-                        }
-                      >
-                        <Square size={11} />
-                        {activeBatchTask.state === 'cancel_requested'
-                          ? t('workbench:workbench.stopping')
-                          : t('workbench:workbench.stopThisModel')}
-                      </button>
+                      activeBatchTask.external ? (
+                        <span className="pill external-task-pill">
+                          <span className="pill-dot pulse" aria-hidden="true" />
+                          {t('workbench:workbench.externalProcessRunning')}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn review-button"
+                          disabled={activeBatchTask.state === 'cancel_requested'}
+                          onClick={() =>
+                            void call(
+                              window.collate.reviews.cancel({ taskId: activeBatchTask.taskId }),
+                            ).catch(useApp.getState().setError)
+                          }
+                        >
+                          <Square size={11} />
+                          {activeBatchTask.state === 'cancel_requested'
+                            ? t('workbench:workbench.stopping')
+                            : t('workbench:workbench.stopThisModel')}
+                        </button>
+                      )
                     ) : null
                   ) : (
                     <>
@@ -6427,6 +6453,11 @@ export default function App() {
                               ? t('workbench:workbench.stopping')
                               : t('workbench:workbench.stopAllReviews')}
                           </button>
+                        ) : task.external ? (
+                          <span className="pill external-task-pill">
+                            <span className="pill-dot pulse" aria-hidden="true" />
+                            {t('workbench:workbench.externalProcessRunning')}
+                          </span>
                         ) : (
                           <button
                             className="btn review-button"
@@ -6596,21 +6627,28 @@ export default function App() {
                             {focusedBatchTask.progress ?? t('workbench:workbench.runningProgressFallback')}
                           </span>
                           <span className="spacer" />
-                          <button
-                            type="button"
-                            className="btn small ghost"
-                            disabled={focusedBatchTask.state === 'cancel_requested'}
-                            onClick={() =>
-                              void call(
-                                window.collate.reviews.cancel({ taskId: focusedBatchTask.taskId }),
-                              ).catch(useApp.getState().setError)
-                            }
-                          >
-                            <Square size={11} />
-                            {focusedBatchTask.state === 'cancel_requested'
-                              ? t('workbench:workbench.stopping')
-                              : t('workbench:workbench.stopThisModel')}
-                          </button>
+                          {focusedBatchTask.external ? (
+                            <span className="pill external-task-pill">
+                              <span className="pill-dot pulse" aria-hidden="true" />
+                              {t('workbench:workbench.externalProcessRunning')}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn small ghost"
+                              disabled={focusedBatchTask.state === 'cancel_requested'}
+                              onClick={() =>
+                                void call(
+                                  window.collate.reviews.cancel({ taskId: focusedBatchTask.taskId }),
+                                ).catch(useApp.getState().setError)
+                              }
+                            >
+                              <Square size={11} />
+                              {focusedBatchTask.state === 'cancel_requested'
+                                ? t('workbench:workbench.stopping')
+                                : t('workbench:workbench.stopThisModel')}
+                            </button>
+                          )}
                         </div>
                         {renderRunningTaskBody(focusedBatchTask, focusedLiveUsage, activeReviewStartedAt)}
                       </>
