@@ -401,7 +401,7 @@ textarea:focus-visible,
 .diagram-lightbox:focus-visible {
   outline: none;
 }
-input:not([type='checkbox']):not([type='radio']),
+input:where(:not([type='checkbox']):not([type='radio'])),
 select {
   height: var(--ctrl-h);
   padding: 0 10px;

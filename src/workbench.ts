@@ -25,6 +25,7 @@ import type {
   Workspace,
 } from '../shared/types';
 import { isThinkingMode, profileModels } from '../shared/models';
+import { BUILTIN_DEPENDENCY_SECURITY_SKILL_ID } from '../shared/rules';
 
 export type { AccentTheme, ColorTheme };
 
@@ -688,6 +689,9 @@ export function reportDurationMs(report: { metadata?: Record<string, unknown> })
 
 /** 读取本次审查使用的 Skill 名称，未选自定义 Skill 时回退为内置默认审查名称。 */
 export function reportSkillName(report: { metadata?: Record<string, unknown> }, t?: TFunction): string {
+  if (report.metadata?.skillId === BUILTIN_DEPENDENCY_SECURITY_SKILL_ID) {
+    return t ? t('workbench:workbench.dependencySecuritySkill') : '依赖安全审查（内置）';
+  }
   const raw = report.metadata?.skillName;
   if (typeof raw === 'string' && raw.trim()) return raw.trim();
   return t ? t('workbench:workbench.defaultBuiltinSkill') : '默认审查（内置）';
@@ -963,7 +967,7 @@ export function resolveActiveReportId(
 
 /**
  * 核对本会话主动发起的审查任务集合：
- * 一次消费所有已进入终态（`completed` 且含 `reportId`，或 `failed` / `cancelled`）的任务并移出待观察集合，
+ * 一次消费所有已进入终态（`completed`、`failed` 或 `cancelled`；含零漏洞批处理去重后无独立报告的 `completed`）的任务并移出待观察集合，
  * 防止重复触发并免疫定时 refresh 与事件推送竞态。
  */
 export function consumeSettledSessionTasks(
@@ -982,11 +986,7 @@ export function consumeSettledSessionTasks(
         ? item.reviewId
         : null;
     if (!matchedId) continue;
-    if (
-      (item.state === 'completed' && item.reportId) ||
-      item.state === 'failed' ||
-      item.state === 'cancelled'
-    ) {
+    if (item.state === 'completed' || item.state === 'failed' || item.state === 'cancelled') {
       nextPending.delete(matchedId);
       settled.push(item);
     }
@@ -1048,6 +1048,8 @@ export function mergeTaskPreservingBatchMeta(
     model: incoming.model ?? previous?.model,
     snapshotIds: incoming.snapshotIds?.length ? incoming.snapshotIds : previous?.snapshotIds,
     reportId: incoming.reportId !== undefined ? incoming.reportId : previous?.reportId,
+    sharedReportId:
+      incoming.sharedReportId !== undefined ? incoming.sharedReportId : previous?.sharedReportId,
     error: incoming.error ?? (incoming.state === 'failed' ? previous?.error : undefined),
     orchestration: incoming.orchestration ?? previous?.orchestration,
     usage: incoming.usage ?? previous?.usage,
@@ -1101,6 +1103,7 @@ export function syncBatchTrackerTasks(
       prev.progress === merged.progress &&
       prev.preview === merged.preview &&
       prev.reportId === merged.reportId &&
+      prev.sharedReportId === merged.sharedReportId &&
       prev.error === merged.error &&
       prev.orchestration === merged.orchestration &&
       prev.usage === merged.usage &&
@@ -1346,9 +1349,15 @@ export function pruneDeletedBatchReports(
     }
     let nextTasksById: Record<string, Task> | null = null;
     for (const [tid, task] of Object.entries(batch.tasksById)) {
-      if (task.reportId && deletedReportIds.has(task.reportId)) {
+      const dropReport = Boolean(task.reportId && deletedReportIds.has(task.reportId));
+      const dropShared = Boolean(task.sharedReportId && deletedReportIds.has(task.sharedReportId));
+      if (dropReport || dropShared) {
         if (!nextTasksById) nextTasksById = { ...batch.tasksById };
-        nextTasksById[tid] = { ...task, reportId: null };
+        nextTasksById[tid] = {
+          ...task,
+          ...(dropReport ? { reportId: null } : {}),
+          ...(dropShared ? { sharedReportId: null } : {}),
+        };
         batchChanged = true;
       }
     }

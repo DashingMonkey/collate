@@ -395,5 +395,9 @@
     "installPathConflict": "Target path already exists and is not a Collate symlink; cancelled to avoid overwriting it",
     "installFailed": "Failed to install the `collate` CLI",
     "uninstallFailed": "Failed to uninstall the `collate` CLI"
+  },
+  "dependencyAudit": {
+    "osvFetchFailed": "Failed to query OSV.dev advisories. Dependency security review was aborted; please check your network and retry",
+    "lockfilesUnverified": "Dependency security audit incomplete: lockfiles were found but 0 public packages could be verified ({{failed}} failed to parse, {{skipped}} skipped); fix lockfile errors and retry"
   }
 }

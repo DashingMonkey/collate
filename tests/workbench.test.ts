@@ -55,6 +55,7 @@ import {
   isStaged,
   isUntracked,
   isWorktreeChanged,
+  mergeTaskPreservingBatchMeta,
   needsProfileSettings,
   nextPollDelayMs,
   nextSessionFailures,
@@ -103,6 +104,7 @@ import {
   splitDisplayPath,
   stepComposerHeight,
   stepDiffDrawerRatio,
+  syncBatchTrackerTasks,
   toggleDirectoryPrefix,
   toggleSelectedModel,
   touchReportKeepAlive,
@@ -1179,6 +1181,9 @@ describe('codebase review directory filtering and report file links', () => {
     ).toBe(42_000);
     expect(reportDurationMs({ metadata: {} })).toBeNull();
     expect(reportSkillName({ metadata: { skillName: '安全专项审查' } })).toBe('安全专项审查');
+    expect(reportSkillName({ metadata: { skillId: 'builtin:dependency-security' } })).toBe(
+      '依赖安全审查（内置）',
+    );
     expect(reportSkillName({ metadata: {} })).toBe('默认审查（内置）');
     expect(
       reportSubagentCount({
@@ -1430,6 +1435,9 @@ describe('workbench helpers localize labels cleanly when t is provided', () => {
       ),
     ).toBe('api, web');
     expect(reportSkillName({ metadata: {} }, en.t)).toBe('Default Review (Built-in)');
+    expect(reportSkillName({ metadata: { skillId: 'builtin:dependency-security' } }, en.t)).toBe(
+      'Dependency Security Review (Built-in)',
+    );
 
     expect(
       pushFailDetailText(
@@ -3291,5 +3299,88 @@ describe('Agent integration UI helpers: working-tree/range targets, 4-tier sever
     ]);
     expect(result.userWorkspaces.map((w) => w.id)).toEqual(['ws-user']);
     expect(result.cliWorkspaces.map((w) => w.id)).toEqual(['ws-cli']);
+  });
+
+  it('settles multi-model batch when zero-vuln deduplication completes sibling tasks without reportId', () => {
+    const tA: Task = {
+      taskId: 't-zero-a',
+      workspaceId: 'ws-1',
+      batchId: 'batch-zero',
+      profileId: 'p-1',
+      model: 'model-a',
+      state: 'running',
+    };
+    const tB: Task = {
+      taskId: 't-zero-b',
+      workspaceId: 'ws-1',
+      batchId: 'batch-zero',
+      profileId: 'p-2',
+      model: 'model-b',
+      state: 'running',
+    };
+
+    const doneA: Task = { ...tA, state: 'completed', reportId: 'rep-shared-0vuln' };
+    const doneB: Task = {
+      ...tB,
+      state: 'completed',
+      reportId: null,
+      sharedReportId: 'rep-shared-0vuln',
+    };
+
+    // Both the archiving task and the deduplicated reportless sibling must be consumed.
+    const consumed = consumeSettledSessionTasks(new Set(['t-zero-a', 't-zero-b']), [doneA, doneB]);
+    expect(consumed.settled.map((t) => [t.taskId, t.state, t.reportId, t.sharedReportId])).toEqual([
+      ['t-zero-a', 'completed', 'rep-shared-0vuln', undefined],
+      ['t-zero-b', 'completed', null, 'rep-shared-0vuln'],
+    ]);
+    expect(consumed.nextPending.size).toBe(0);
+
+    // Refreshing from SQLite without `sharedReportId` must preserve the group-scoped link.
+    const refreshedB = mergeTaskPreservingBatchMeta(
+      doneB,
+      { ...tB, state: 'completed', reportId: null },
+      'batch-zero',
+    );
+    expect(refreshedB.sharedReportId).toBe('rep-shared-0vuln');
+
+    // Batch tracker must transition to `settled` and open the shared archived report even if focused on tB.
+    const tracker = createSessionBatchTracker('batch-zero', 'ws-1', [tA, tB]);
+    const step1 = settleSessionBatchTask({
+      batch: tracker,
+      item: doneA,
+      workspaceTasks: [doneA, tB],
+      focusedTaskId: 't-zero-b',
+    });
+    expect(step1.kind).toBe('running');
+
+    const step2 = settleSessionBatchTask({
+      batch: step1.nextBatch,
+      item: doneB,
+      workspaceTasks: [doneA, doneB],
+      focusedTaskId: 't-zero-b',
+    });
+    expect(step2.kind).toBe('settled');
+    if (step2.kind === 'settled') {
+      expect(step2.targetReportId).toBe('rep-shared-0vuln');
+      expect(step2.completedCount).toBe(1);
+      expect(step2.incompleteTasks).toEqual([]);
+      expect(step2.retainBatch).toBe(false);
+    }
+
+    // Deleting the shared report must clear `sharedReportId` on deduplicated siblings as well.
+    const pruned = pruneDeletedBatchReports({ 'batch-zero': step2.nextBatch }, new Set(['rep-shared-0vuln']));
+    expect(pruned['batch-zero']?.tasksById['t-zero-a']?.reportId).toBeNull();
+    expect(pruned['batch-zero']?.tasksById['t-zero-b']?.sharedReportId).toBeNull();
+
+    // Updating only `sharedReportId` in syncBatchTrackerTasks must produce a new tracker snapshot.
+    const baseCompleted = syncBatchTrackerTasks(tracker, [{ ...tB, state: 'completed', reportId: null }]);
+    const withSharedId = syncBatchTrackerTasks(baseCompleted, [doneB]);
+    expect(withSharedId).not.toBe(baseCompleted);
+    expect(withSharedId.tasksById['t-zero-b']?.sharedReportId).toBe('rep-shared-0vuln');
+    // Re-syncing without `sharedReportId` preserves the link without spurious tracker replacement.
+    const withoutSharedField = syncBatchTrackerTasks(withSharedId, [
+      { ...tB, state: 'completed', reportId: null },
+    ]);
+    expect(withoutSharedField).toBe(withSharedId);
   });
 });

@@ -395,5 +395,9 @@
     "installPathConflict": "目标路径已存在非 Collate 软链文件，为避免误覆盖已取消操作",
     "installFailed": "安装 collate 命令行工具失败",
     "uninstallFailed": "卸载 collate 命令行工具失败"
+  },
+  "dependencyAudit": {
+    "osvFetchFailed": "无法连接 OSV.dev 漏洞库或响应异常，依赖安全审查已中止，请检查网络后重试",
+    "lockfilesUnverified": "依赖安全审查未完成：检测到锁文件但未能核验任何公开依赖包（{{failed}} 个解析失败，{{skipped}} 个被跳过），请检查锁文件格式或体积后重试"
   }
 }

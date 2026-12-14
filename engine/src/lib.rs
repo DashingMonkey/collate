@@ -1,6 +1,7 @@
 pub mod config;
 pub mod core_bridge;
 pub mod credentials;
+pub mod dependency_audit;
 pub mod executor;
 pub mod findings;
 pub mod i18n;

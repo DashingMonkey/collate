@@ -433,7 +433,9 @@ impl Service {
             | "reports.delete"
             | "reports.deleteBatch"
             | "reports.readFile" => self.report_method(method, &p),
-            "context.list" | "context.read" | "context.search" => self.context_method(method, &p),
+            "context.list" | "context.read" | "context.search" | "context.collectLockfiles" => {
+                self.context_method(method, &p)
+            }
             "storage.gc" => value(self.store.gc(GC_RETENTION_DAYS, GC_GRACE_SECONDS)?),
             "runs.create" | "runs.finish" | "runs.get" => self.run_method(method, &p),
             "commits.prepare" => self.prepare_commit(&p),
@@ -2354,6 +2356,7 @@ pub const METHODS: &[&str] = &[
     "context.list",
     "context.read",
     "context.search",
+    "context.collectLockfiles",
     "storage.gc",
     "runs.create",
     "runs.finish",

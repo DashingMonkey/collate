@@ -12,6 +12,7 @@ import {
   ExternalLink,
   FolderOpen,
   Github,
+  Globe,
   HelpCircle,
   Lock,
   Plus,
@@ -19,6 +20,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -203,6 +205,36 @@ function BuiltinDefaultCard({ template, onEdit }: { template: string; onEdit: ()
           <Edit3 size={12} />
           {t('skills.editBuiltinBtn')}
         </button>
+      </div>
+    </div>
+  );
+}
+
+function BuiltinDependencySecurityCard() {
+  const { t } = useTranslation('settings');
+  return (
+    <div className="skill skill-builtin" data-skill-card="builtin-dependency-security">
+      <div className="skill-top">
+        <span className="skill-ic">
+          <ShieldAlert size={15} />
+        </span>
+        <span className="skill-name">{t('skills.builtinDepSecurityName')}</span>
+        <span className="src">{t('skills.sources.builtin')}</span>
+        <span className="src">{t('skills.builtinDepSecurityBadge')}</span>
+        <span className="spacer" />
+        <button
+          className="switch on"
+          disabled
+          title={t('skills.builtinDepSecurityAlwaysEnabled')}
+          aria-label={t('skills.builtinDepSecurityAlwaysEnabledAria')}
+        >
+          <i />
+        </button>
+      </div>
+      <div className="skill-desc">{t('skills.builtinDepSecurityDesc')}</div>
+      <div className="skill-origin-row">
+        <Globe size={12} />
+        <span>{t('skills.builtinDepSecurityPrivacyNote')}</span>
       </div>
     </div>
   );
@@ -581,6 +613,10 @@ export function SkillsSettings({ onOpenGitSettings }: { onOpenGitSettings?: () =
   );
 
   const marketplaceItems = useMemo(() => marketplaceCatalog?.items ?? [], [marketplaceCatalog]);
+  const hasMultipleMarketplaceTiers = useMemo(
+    () => new Set(marketplaceItems.map((it) => it.tier)).size > 1,
+    [marketplaceItems],
+  );
   const availableTags = useMemo(() => extractMarketplaceTags(marketplaceItems), [marketplaceItems]);
 
   useEffect(() => {
@@ -588,16 +624,29 @@ export function SkillsSettings({ onOpenGitSettings }: { onOpenGitSettings?: () =
       setTagFilter(null);
     }
   }, [availableTags, tagFilter]);
+  useEffect(() => {
+    if (!hasMultipleMarketplaceTiers && tierFilter !== 'all') {
+      setTierFilter('all');
+    }
+  }, [hasMultipleMarketplaceTiers, tierFilter]);
   const filteredMarketplaceItems = useMemo(
     () =>
       filterMarketplaceItems(marketplaceItems, {
         query: searchQuery,
-        tier: tierFilter,
+        tier: hasMultipleMarketplaceTiers ? tierFilter : 'all',
         tag: tagFilter,
         locale: resolvedLocale,
         translateTag: translateMarketplaceTag,
       }),
-    [marketplaceItems, searchQuery, tierFilter, tagFilter, resolvedLocale, translateMarketplaceTag],
+    [
+      marketplaceItems,
+      searchQuery,
+      hasMultipleMarketplaceTiers,
+      tierFilter,
+      tagFilter,
+      resolvedLocale,
+      translateMarketplaceTag,
+    ],
   );
 
   const handleInstallMarketplaceItem = useCallback(
@@ -1371,6 +1420,7 @@ export function SkillsSettings({ onOpenGitSettings }: { onOpenGitSettings?: () =
                 openEditor({ kind: 'builtin' }, 'builtin');
               }}
             />
+            <BuiltinDependencySecurityCard />
             {skills.map((skill) => (
               <SkillCard
                 key={skill.id}
@@ -1470,29 +1520,31 @@ export function SkillsSettings({ onOpenGitSettings }: { onOpenGitSettings?: () =
                 )}
               </div>
 
-              <Segmented className="compact">
-                <button
-                  type="button"
-                  className={tierFilter === 'all' ? 'active' : ''}
-                  onClick={() => setTierFilter('all')}
-                >
-                  {t('settings:skills.marketplace.filterAll')}
-                </button>
-                <button
-                  type="button"
-                  className={tierFilter === 'official' ? 'active' : ''}
-                  onClick={() => setTierFilter('official')}
-                >
-                  {t('settings:skills.marketplace.filterOfficial')}
-                </button>
-                <button
-                  type="button"
-                  className={tierFilter === 'community' ? 'active' : ''}
-                  onClick={() => setTierFilter('community')}
-                >
-                  {t('settings:skills.marketplace.filterCommunity')}
-                </button>
-              </Segmented>
+              {hasMultipleMarketplaceTiers && (
+                <Segmented className="compact">
+                  <button
+                    type="button"
+                    className={tierFilter === 'all' ? 'active' : ''}
+                    onClick={() => setTierFilter('all')}
+                  >
+                    {t('settings:skills.marketplace.filterAll')}
+                  </button>
+                  <button
+                    type="button"
+                    className={tierFilter === 'official' ? 'active' : ''}
+                    onClick={() => setTierFilter('official')}
+                  >
+                    {t('settings:skills.marketplace.filterOfficial')}
+                  </button>
+                  <button
+                    type="button"
+                    className={tierFilter === 'community' ? 'active' : ''}
+                    onClick={() => setTierFilter('community')}
+                  >
+                    {t('settings:skills.marketplace.filterCommunity')}
+                  </button>
+                </Segmented>
+              )}
 
               <button
                 type="button"

@@ -1743,6 +1743,26 @@ impl SkillStore {
         &self,
         identifier: &str,
     ) -> Result<Option<(String, String, String)>, AppError> {
+        self.resolve_native_prompt_with_locales(
+            identifier,
+            crate::i18n::current_locale(),
+            crate::i18n::current_ai_locale(),
+        )
+    }
+
+    fn resolve_native_prompt_with_locales(
+        &self,
+        identifier: &str,
+        ui_locale: crate::i18n::Locale,
+        ai_locale: crate::i18n::Locale,
+    ) -> Result<Option<(String, String, String)>, AppError> {
+        if crate::dependency_audit::is_dependency_security_skill_id(identifier) {
+            return Ok(Some((
+                crate::dependency_audit::BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
+                crate::dependency_audit::dependency_security_skill_name(ui_locale).to_string(),
+                crate::dependency_audit::dependency_security_skill_prompt(ai_locale).to_string(),
+            )));
+        }
         let recs = self.read_registry_snapshot()?;
         let found = recs
             .iter()
@@ -3300,5 +3320,41 @@ mod tests {
         let err = copy_dir_recursive_limited(&src, &dst).unwrap_err();
         assert_eq!(err.code, "CONTENT_LIMIT");
         assert_eq!(err.i18n_key.as_deref(), Some("skills.dirCopyTooDeep"));
+    }
+
+    #[test]
+    fn resolve_native_prompt_splits_ui_locale_name_and_ai_locale_body_for_builtin_dep_security() {
+        let dir = tempdir().unwrap();
+        let store = SkillStore::new(dir.path().to_path_buf());
+
+        let (id, name, prompt) = store
+            .resolve_native_prompt_with_locales(
+                "builtin:dependency-security",
+                crate::i18n::Locale::ZhCn,
+                crate::i18n::Locale::En,
+            )
+            .unwrap()
+            .expect("builtin skill must resolve");
+        assert_eq!(
+            id,
+            crate::dependency_audit::BUILTIN_DEPENDENCY_SECURITY_SKILL_ID
+        );
+        assert_eq!(name, "依赖安全审查（内置）");
+        assert!(prompt.contains("Dependency Security Review"));
+
+        let (id2, name2, prompt2) = store
+            .resolve_native_prompt_with_locales(
+                "dependency-security",
+                crate::i18n::Locale::En,
+                crate::i18n::Locale::ZhCn,
+            )
+            .unwrap()
+            .expect("alias must resolve");
+        assert_eq!(
+            id2,
+            crate::dependency_audit::BUILTIN_DEPENDENCY_SECURITY_SKILL_ID
+        );
+        assert_eq!(name2, "Dependency Security Review (Built-in)");
+        assert!(prompt2.contains("依赖安全审查"));
     }
 }

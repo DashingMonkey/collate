@@ -1685,6 +1685,322 @@ impl Service {
                 "source": reported_source,
             }));
         }
+        if method == "context.collectLockfiles" {
+            const MAX_LOCKFILES_PER_REPO: usize = 32;
+            const MAX_LOCKFILE_BYTES: usize = 8 * 1024 * 1024;
+            const LOCKFILE_NAMES: &[&str] = &[
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "Cargo.lock",
+                "go.sum",
+                "requirements.txt",
+                "uv.lock",
+                "poetry.lock",
+            ];
+            const IGNORED_LOCKFILE_DIRS: &[&str] = &[
+                "node_modules",
+                "vendor",
+                ".venv",
+                "venv",
+                "target",
+                ".git",
+                "dist",
+                "build",
+                "__pycache__",
+            ];
+
+            fn is_supported_lockfile_path(raw: &[u8]) -> bool {
+                let Ok(s) = std::str::from_utf8(raw) else {
+                    return false;
+                };
+                let mut parts = s.split('/');
+                let Some(file_name) = parts.next_back() else {
+                    return false;
+                };
+                if !LOCKFILE_NAMES.contains(&file_name) {
+                    return false;
+                }
+                !parts.any(|dir| {
+                    let lower = dir.to_ascii_lowercase();
+                    IGNORED_LOCKFILE_DIRS.contains(&lower.as_str())
+                })
+            }
+
+            struct SnapshotLockfileDiff {
+                change_kind: String,
+                after_kind: String,
+                after_mode: String,
+                before_blob: Option<String>,
+                after_blob: Option<String>,
+            }
+            impl SnapshotLockfileDiff {
+                fn is_deleted(&self) -> bool {
+                    self.change_kind == "deleted" || self.after_kind == "absent"
+                }
+            }
+
+            let review_id = string(p, "reviewId")?;
+            // Look up snapshot_files BEFORE sorting/truncating so diff-touched lockfiles in deep
+            // monorepo subdirectories are always prioritized ahead of untouched shallow lockfiles,
+            // deleted lockfiles never fall back to post-capture disk files, and non-deleted diff
+            // entries (including omitted/symlink/gitlink lockfiles) remain visible even if removed
+            // from disk after capture or omitted by path truncation.
+            let mut snapshot_diff_blobs =
+                std::collections::HashMap::<Vec<u8>, SnapshotLockfileDiff>::new();
+            {
+                let mut stmt = self.store.db.prepare(
+                    "SELECT sf.raw_path, sf.change_kind, COALESCE(sf.after_kind, ''), \
+                            COALESCE(sf.after_mode, ''), sf.before_blob, sf.after_blob \
+                     FROM review_snapshots rs \
+                     JOIN snapshot_files sf ON sf.snapshot_id = rs.snapshot_id \
+                     WHERE rs.review_id = ?1 AND rs.repo_id = ?2",
+                )?;
+                let rows = stmt.query_map(params![review_id, repo], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (raw_path, change_kind, after_kind, after_mode, before_blob, after_blob) =
+                        row?;
+                    if is_supported_lockfile_path(&raw_path) {
+                        snapshot_diff_blobs.insert(
+                            raw_path,
+                            SnapshotLockfileDiff {
+                                change_kind,
+                                after_kind,
+                                after_mode,
+                                before_blob,
+                                after_blob,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let scope_prefixes = scope_dir_prefixes(&scope);
+            let (mut paths, paths_truncated) = self.context_paths(repo, &scope, source, None)?;
+            paths.retain(|item| {
+                safe_relative(item).is_ok()
+                    && is_supported_lockfile_path(item)
+                    && !excluded(&task, item)
+                    && !snapshot_diff_blobs
+                        .get(item)
+                        .is_some_and(SnapshotLockfileDiff::is_deleted)
+            });
+            let mut path_set: std::collections::HashSet<Vec<u8>> = paths.iter().cloned().collect();
+            for (raw_path, diff) in &snapshot_diff_blobs {
+                if !diff.is_deleted()
+                    && safe_relative(raw_path).is_ok()
+                    && !excluded(&task, raw_path)
+                    && (scope_prefixes.is_empty()
+                        || path_matches_prefixes(raw_path, &scope_prefixes))
+                    && path_set.insert(raw_path.clone())
+                {
+                    paths.push(raw_path.clone());
+                }
+            }
+            paths.sort_by(|a, b| {
+                let a_touched = snapshot_diff_blobs.contains_key(a);
+                let b_touched = snapshot_diff_blobs.contains_key(b);
+                b_touched
+                    .cmp(&a_touched)
+                    .then_with(|| a.len().cmp(&b.len()))
+                    .then_with(|| a.cmp(b))
+            });
+
+            let mut lockfile_cap_truncated = false;
+            if paths.len() > MAX_LOCKFILES_PER_REPO {
+                paths.truncate(MAX_LOCKFILES_PER_REPO);
+                lockfile_cap_truncated = true;
+            }
+
+            let root = self.resolve_scope_root(&scope, repo)?;
+            let mut tree_blobs: std::collections::HashMap<
+                usize,
+                std::result::Result<Vec<u8>, &'static str>,
+            > = std::collections::HashMap::new();
+            if source != "working" && !paths.is_empty() {
+                let non_diff_paths: Vec<Vec<u8>> = paths
+                    .iter()
+                    .filter(|p| !snapshot_diff_blobs.contains_key(*p))
+                    .cloned()
+                    .collect();
+                if !non_diff_paths.is_empty() {
+                    let tree_oid = string(&scope, "treeOid")?;
+                    let git = self.git()?;
+                    let tree_entries =
+                        git.tree_entries_all_for_paths(&root, tree_oid, &non_diff_paths)?;
+                    let mut batch_indices: Vec<usize> = Vec::new();
+                    let mut batch_items: Vec<(String, String)> = Vec::new();
+                    for (idx, path) in paths.iter().enumerate() {
+                        if snapshot_diff_blobs.contains_key(path) {
+                            continue;
+                        }
+                        if let Some((oid, mode, kind)) = tree_entries.get(path) {
+                            if kind != "blob" {
+                                tree_blobs.insert(idx, Err("not_regular"));
+                            } else if mode == "120000" {
+                                tree_blobs.insert(idx, Err("symlink"));
+                            } else {
+                                batch_indices.push(idx);
+                                batch_items.push((oid.clone(), mode.clone()));
+                            }
+                        } else {
+                            tree_blobs.insert(idx, Err("missing"));
+                        }
+                    }
+                    if !batch_items.is_empty() {
+                        match git.read_blobs_batch(&root, &batch_items, MAX_LOCKFILE_BYTES) {
+                            Ok(results) => {
+                                for (idx, res) in batch_indices.into_iter().zip(results) {
+                                    tree_blobs.insert(idx, res);
+                                }
+                            }
+                            Err(_) => {
+                                for idx in batch_indices {
+                                    tree_blobs.insert(idx, Err("read_failed"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let working_dir = if source == "working" && !paths.is_empty() {
+                Some(cap_std::fs::Dir::open_ambient_dir(
+                    &root,
+                    cap_std::ambient_authority(),
+                )?)
+            } else {
+                None
+            };
+
+            let mut lockfiles = Vec::new();
+            let mut skipped = Vec::new();
+            for (idx, path) in paths.iter().enumerate() {
+                let display_path = String::from_utf8_lossy(path).to_string();
+                let diff_info = snapshot_diff_blobs.get(path);
+                if diff_info.is_some_and(SnapshotLockfileDiff::is_deleted) {
+                    continue;
+                }
+                let touched_in_diff = diff_info.is_some();
+
+                let raw_bytes: std::result::Result<Vec<u8>, &'static str> =
+                    if let Some(diff) = diff_info {
+                        if diff.after_mode == "120000" {
+                            Err("symlink")
+                        } else if diff.after_kind == "gitlink" {
+                            Err("not_regular")
+                        } else if let Some(ref after_blob) = diff.after_blob {
+                            match self.store.read_blob(after_blob) {
+                                Ok(b) if b.len() <= MAX_LOCKFILE_BYTES => Ok(b),
+                                Ok(_) => Err("size_limit"),
+                                Err(_) => Err("read_failed"),
+                            }
+                        } else {
+                            Err("omitted")
+                        }
+                    } else if source != "working" {
+                        tree_blobs.remove(&idx).unwrap_or(Err("missing"))
+                    } else if let Some(ref dir) = working_dir {
+                        match safe_relative(path) {
+                            Ok(rel) => {
+                                let mut is_symlink = false;
+                                let mut prefix = std::path::PathBuf::new();
+                                for comp in rel.components() {
+                                    prefix.push(comp.as_os_str());
+                                    if dir
+                                        .symlink_metadata(&prefix)
+                                        .is_ok_and(|m| m.file_type().is_symlink())
+                                    {
+                                        is_symlink = true;
+                                        break;
+                                    }
+                                }
+                                if is_symlink {
+                                    Err("symlink")
+                                } else {
+                                    match read_beneath_dir(dir, path, MAX_LOCKFILE_BYTES) {
+                                        Ok(b) => Ok(b),
+                                        Err(e) if e.code == "CONTENT_LIMIT" => Err("size_limit"),
+                                        Err(e) if e.code == "UNSUPPORTED_CAPABILITY" => {
+                                            Err("not_regular")
+                                        }
+                                        Err(_) => Err("read_failed"),
+                                    }
+                                }
+                            }
+                            Err(_) => Err("unsafe_path"),
+                        }
+                    } else {
+                        Err("read_failed")
+                    };
+
+                let bytes = match raw_bytes {
+                    Ok(b) => b,
+                    Err(reason) => {
+                        skipped.push(json!({ "path": display_path, "reason": reason }));
+                        continue;
+                    }
+                };
+                if bytes.contains(&0) {
+                    skipped.push(json!({ "path": display_path, "reason": "binary" }));
+                    continue;
+                }
+                let Ok(content) = String::from_utf8(bytes) else {
+                    skipped.push(json!({ "path": display_path, "reason": "binary" }));
+                    continue;
+                };
+
+                let (previous_content, previous_unavailable): (
+                    Option<String>,
+                    Option<&'static str>,
+                ) = match diff_info {
+                    Some(SnapshotLockfileDiff {
+                        before_blob: Some(before_blob),
+                        ..
+                    }) => match self.store.read_blob(before_blob) {
+                        Ok(b) if b.len() > MAX_LOCKFILE_BYTES => (None, Some("size_limit")),
+                        Ok(b) if b.contains(&0) => (None, Some("binary")),
+                        Ok(b) => match String::from_utf8(b) {
+                            Ok(text) => (Some(text), None),
+                            Err(_) => (None, Some("binary")),
+                        },
+                        Err(_) => (None, Some("read_failed")),
+                    },
+                    Some(SnapshotLockfileDiff {
+                        change_kind,
+                        before_blob: None,
+                        ..
+                    }) if change_kind == "added" => (Some(String::new()), None),
+                    Some(_) => (None, Some("omitted")),
+                    None => (None, None),
+                };
+
+                lockfiles.push(json!({
+                    "path": display_path,
+                    "content": content,
+                    "touchedInDiff": touched_in_diff,
+                    "previousContent": previous_content,
+                    "previousUnavailable": previous_unavailable,
+                }));
+            }
+
+            return Ok(json!({
+                "source": reported_source,
+                "lockfiles": lockfiles,
+                "skipped": skipped,
+                "truncated": paths_truncated || lockfile_cap_truncated,
+                "pathsTruncated": paths_truncated,
+                "lockfileCapTruncated": lockfile_cap_truncated,
+            }));
+        }
         if method == "context.search" {
             let query = string(p, "query")?;
             if query.len() < 2 || query.len() > 200 {

@@ -53,6 +53,7 @@ import {
 } from 'lucide-react';
 import type { ParamsMap } from '../shared/api';
 import { formatAppError } from '../shared/i18n';
+import { BUILTIN_DEPENDENCY_SECURITY_SKILL_ID } from '../shared/rules';
 import type {
   ChangeEntry,
   CodebaseReviewSelection,
@@ -2683,7 +2684,10 @@ export default function App() {
     (runningTimer && primaryActiveTask && runningTimer.taskId === primaryActiveTask.taskId
       ? runningTimer.startedAt
       : null);
-  const selectedSkill = skills.find((s) => s.id === ui.skillId && s.enabled) ?? null;
+  const selectedSkill =
+    ui.skillId === BUILTIN_DEPENDENCY_SECURITY_SKILL_ID
+      ? { id: BUILTIN_DEPENDENCY_SECURITY_SKILL_ID, name: t('workbench:workbench.dependencySecuritySkill') }
+      : (skills.find((s) => s.id === ui.skillId && s.enabled) ?? null);
   const currentProfile = profiles.find((p) => p.id === profileId);
   const activeModel = useMemo(() => {
     if (!currentProfile) return '';
@@ -3249,9 +3253,17 @@ export default function App() {
         tasks: Object.fromEntries(
           Object.entries(s.tasks).map(([workspaceId, items]) => [
             workspaceId,
-            items.map((item) =>
-              item.reportId && dropped.has(item.reportId) ? { ...item, reportId: null } : item,
-            ),
+            items.map((item) => {
+              const dropReport = Boolean(item.reportId && dropped.has(item.reportId));
+              const dropShared = Boolean(item.sharedReportId && dropped.has(item.sharedReportId));
+              return dropReport || dropShared
+                ? {
+                    ...item,
+                    ...(dropReport ? { reportId: null } : {}),
+                    ...(dropShared ? { sharedReportId: null } : {}),
+                  }
+                : item;
+            }),
           ]),
         ),
       };
@@ -3773,9 +3785,11 @@ export default function App() {
             const nextTracker = syncBatchTrackerTasks(prevTracker, [{ ...updated, workspaceId }]);
             if (nextTracker !== prevTracker) {
               batchTrackersRef.current = { ...batchTrackersRef.current, [bid]: nextTracker };
+              const nextSnap = nextTracker.tasksById[updated.taskId];
               const metaChanged =
                 prevSnap?.state !== updated.state ||
                 prevSnap?.reportId !== updated.reportId ||
+                prevSnap?.sharedReportId !== nextSnap?.sharedReportId ||
                 prevSnap?.error !== updated.error ||
                 prevSnap?.elapsedMs !== updated.elapsedMs ||
                 prevSnap?.resumable !== updated.resumable ||
@@ -3807,7 +3821,7 @@ export default function App() {
               );
           if (matchedSessionId) {
             if (
-              (updated.state === 'completed' && updated.reportId) ||
+              updated.state === 'completed' ||
               updated.state === 'failed' ||
               updated.state === 'cancelled'
             ) {
@@ -6420,6 +6434,10 @@ export default function App() {
                         onChange={(v) => useApp.getState().setUi({ skillId: v })}
                         options={[
                           { value: '', label: t('workbench:workbench.defaultBuiltinSkill') },
+                          {
+                            value: BUILTIN_DEPENDENCY_SECURITY_SKILL_ID,
+                            label: t('workbench:workbench.dependencySecuritySkill'),
+                          },
                           ...skills.filter((s) => s.enabled).map((s) => ({ value: s.id, label: s.name })),
                         ]}
                       />
@@ -6591,7 +6609,11 @@ export default function App() {
                                 }`}
                               >
                                 {item.state === 'completed'
-                                  ? t('workbench:workbench.batchCardDone')
+                                  ? item.reportId
+                                    ? t('workbench:workbench.batchCardDone')
+                                    : item.sharedReportId
+                                      ? t('workbench:workbench.batchCardDoneShared')
+                                      : t('workbench:workbench.batchCardDoneNoReport')
                                   : item.state === 'failed'
                                     ? t(
                                         item.resumable
@@ -6660,6 +6682,50 @@ export default function App() {
                           <span className="spinner" />
                         </div>
                       )
+                    ) : focusedBatchTask.state === 'completed' ? (
+                      (() => {
+                        const sharedReportId = focusedBatchTask.sharedReportId ?? null;
+                        const isShared = Boolean(sharedReportId);
+                        const siblingWithReport = sharedReportId
+                          ? displayBatchTasks.find(
+                              (item) => item.state === 'completed' && item.reportId === sharedReportId,
+                            )
+                          : undefined;
+                        const completedTitle = t(
+                          isShared
+                            ? 'workbench:workbench.batchModelCompletedSharedTitle'
+                            : 'workbench:workbench.batchModelCompletedNoReportTitle',
+                        );
+                        const completedHint = t(
+                          isShared
+                            ? 'workbench:workbench.batchModelCompletedSharedHint'
+                            : 'workbench:workbench.batchModelCompletedNoReportHint',
+                        );
+                        return (
+                          <div className="batch-focus-state">
+                            <div className="batch-cancelled-card">
+                              <Check size={18} className="batch-ic ok" />
+                              <p className="batch-cancelled-title">
+                                {focusedBatchTask.model
+                                  ? `${focusedBatchTask.model} · ${completedTitle}`
+                                  : completedTitle}
+                              </p>
+                              <p className="report-empty-reason">{completedHint}</p>
+                              {siblingWithReport && (
+                                <div className="report-empty-actions">
+                                  <button
+                                    type="button"
+                                    className="btn primary small"
+                                    onClick={() => setFocusedBatchTaskId(siblingWithReport.taskId)}
+                                  >
+                                    {t('workbench:workbench.batchModelViewSharedReport')}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()
                     ) : (
                       <div className="batch-focus-state">{renderInterruptedTaskCard(focusedBatchTask)}</div>
                     )}

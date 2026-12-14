@@ -5315,3 +5315,550 @@ fn reports_list_filters_by_trigger_and_strict_single_repo_identity() {
     assert!(idents.contains(&ra_ident.as_str()));
     assert!(idents.contains(&rb_ident.as_str()));
 }
+
+#[test]
+fn context_collect_lockfiles_respects_frozen_scope_and_diff_blobs() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    // 1. Initial committed lockfile + ignored vendored lockfile inside node_modules.
+    fs::write(
+        f.repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"demo"}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(f.repo.join("node_modules/nested")).unwrap();
+    fs::write(
+        f.repo.join("node_modules/nested/package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{}}"#,
+    )
+    .unwrap();
+    git(
+        &f.repo,
+        &[
+            "add",
+            "package-lock.json",
+            "node_modules/nested/package-lock.json",
+        ],
+    );
+    git(&f.repo, &["commit", "-m", "chore: add lockfile"]);
+
+    // 2. Stage an updated lockfile, then mutate working tree WITHOUT staging to verify frozen boundary.
+    let staged_lock = r#"{"lockfileVersion":3,"packages":{"":{"name":"demo"},"node_modules/lodash":{"version":"4.17.20","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"}}}"#;
+    fs::write(f.repo.join("package-lock.json"), staged_lock).unwrap();
+    git(&f.repo, &["add", "package-lock.json"]);
+    fs::write(
+        f.repo.join("package-lock.json"),
+        "UNSTAGED_MUTATION_MUST_NOT_BE_READ",
+    )
+    .unwrap();
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({"workspaceId": f.ws, "repositories": [{"repoId": f.rid}]}),
+    );
+    let snap_id = snaps[0]["id"].as_str().unwrap().to_string();
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap_id],
+            "intent": "dep audit",
+            "profileId": profile,
+            "policy": {"exclusions": []},
+        }),
+    );
+    let review_id = review["reviewId"].as_str().unwrap();
+
+    let collected = f.call(
+        "context.collectLockfiles",
+        json!({"reviewId": review_id, "repoId": f.rid}),
+    );
+    let lockfiles = collected["lockfiles"].as_array().unwrap();
+    assert_eq!(lockfiles.len(), 1, "node_modules lockfile must be excluded");
+    assert_eq!(lockfiles[0]["path"], "package-lock.json");
+    assert_eq!(lockfiles[0]["content"], staged_lock);
+    assert_eq!(lockfiles[0]["touchedInDiff"], true);
+    assert_eq!(
+        lockfiles[0]["previousContent"],
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"demo"}}}"#
+    );
+}
+
+#[test]
+fn context_collect_lockfiles_prioritizes_diff_touched_and_batch_reads_tree_blobs() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    // 1. Seed 35 shallow lockfiles (> MAX_LOCKFILES_PER_REPO = 32) plus 1 deeply nested lockfile.
+    for i in 0..35 {
+        let dir = format!("p{i:02}");
+        fs::create_dir_all(f.repo.join(&dir)).unwrap();
+        fs::write(
+            f.repo.join(format!("{dir}/package-lock.json")),
+            format!(r#"{{"lockfileVersion":3,"packages":{{"":{{"name":"{dir}"}}}}}}"#),
+        )
+        .unwrap();
+    }
+    let deep_rel = "packages/deep/nested/service/package-lock.json";
+    fs::create_dir_all(f.repo.join("packages/deep/nested/service")).unwrap();
+    let deep_v1 = r#"{"lockfileVersion":3,"packages":{"":{"name":"deep"}}}"#;
+    fs::write(f.repo.join(deep_rel), deep_v1).unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "chore: seed monorepo lockfiles"]);
+
+    // 2. Modify and stage ONLY the deep lockfile so it must beat the 35 shallow untouched ones.
+    let deep_v2 = r#"{"lockfileVersion":3,"packages":{"":{"name":"deep"},"node_modules/lodash":{"version":"4.17.20","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"}}}"#;
+    fs::write(f.repo.join(deep_rel), deep_v2).unwrap();
+    git(&f.repo, &["add", deep_rel]);
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({"workspaceId": f.ws, "repositories": [{"repoId": f.rid}]}),
+    );
+    let snap_id = snaps[0]["id"].as_str().unwrap().to_string();
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap_id],
+            "intent": "monorepo dep audit",
+            "profileId": profile,
+            "policy": {"exclusions": []},
+        }),
+    );
+    let review_id = review["reviewId"].as_str().unwrap();
+
+    let collected = f.call(
+        "context.collectLockfiles",
+        json!({"reviewId": review_id, "repoId": f.rid}),
+    );
+    assert_eq!(collected["truncated"], true);
+    assert_eq!(collected["pathsTruncated"], false);
+    assert_eq!(collected["lockfileCapTruncated"], true);
+    let lockfiles = collected["lockfiles"].as_array().unwrap();
+    assert_eq!(lockfiles.len(), 32);
+    assert_eq!(lockfiles[0]["path"], deep_rel);
+    assert_eq!(lockfiles[0]["touchedInDiff"], true);
+    assert_eq!(lockfiles[0]["content"], deep_v2);
+    assert_eq!(lockfiles[0]["previousContent"], deep_v1);
+    // Remaining 31 untouched lockfiles are batch-read from Git tree via `read_blobs_batch`.
+    assert!(lockfiles[1..].iter().all(|lf| lf["touchedInDiff"] == false
+        && lf["content"].as_str().unwrap().contains("lockfileVersion")));
+}
+
+#[test]
+fn context_collect_lockfiles_respects_deleted_and_post_capture_removed_working_files() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    // 1. Commit an existing lockfile that will be deleted in the working-tree snapshot.
+    fs::create_dir_all(f.repo.join("deleted_pkg")).unwrap();
+    fs::write(
+        f.repo.join("deleted_pkg/requirements.txt"),
+        "flask==2.0.0\n",
+    )
+    .unwrap();
+    git(&f.repo, &["add", "deleted_pkg/requirements.txt"]);
+    git(
+        &f.repo,
+        &["commit", "-m", "chore: add initial requirements"],
+    );
+
+    // 2. Working tree deletes `deleted_pkg/requirements.txt` and adds `added_pkg/requirements.txt`.
+    fs::remove_file(f.repo.join("deleted_pkg/requirements.txt")).unwrap();
+    fs::create_dir_all(f.repo.join("added_pkg")).unwrap();
+    fs::write(
+        f.repo.join("added_pkg/requirements.txt"),
+        "requests==2.31.0\n",
+    )
+    .unwrap();
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{"repoId": f.rid, "targetKind": "working-tree"}],
+        }),
+    );
+    let snap_id = snaps[0]["id"].as_str().unwrap().to_string();
+
+    // 3. Mutate disk AFTER snapshot capture:
+    //    - Recreate the deleted lockfile (must NOT be read back from live disk).
+    //    - Delete the newly added lockfile (must STILL be collected from frozen snapshot after_blob).
+    fs::write(
+        f.repo.join("deleted_pkg/requirements.txt"),
+        "post-capture-ghost==9.9.9\n",
+    )
+    .unwrap();
+    fs::remove_file(f.repo.join("added_pkg/requirements.txt")).unwrap();
+
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap_id],
+            "intent": "working-tree frozen dep audit",
+            "profileId": profile,
+            "policy": {"exclusions": []},
+        }),
+    );
+    let review_id = review["reviewId"].as_str().unwrap();
+
+    let collected = f.call(
+        "context.collectLockfiles",
+        json!({"reviewId": review_id, "repoId": f.rid, "source": "working"}),
+    );
+    let lockfiles = collected["lockfiles"].as_array().unwrap();
+    assert_eq!(
+        lockfiles.len(),
+        1,
+        "deleted lockfile must be omitted and added frozen lockfile must be preserved: {lockfiles:?}"
+    );
+    assert_eq!(lockfiles[0]["path"], "added_pkg/requirements.txt");
+    assert_eq!(lockfiles[0]["content"], "requests==2.31.0\n");
+    assert_eq!(lockfiles[0]["touchedInDiff"], true);
+    assert_eq!(lockfiles[0]["previousContent"], "");
+    assert!(lockfiles[0]["previousUnavailable"].is_null());
+}
+
+#[test]
+fn context_collect_lockfiles_reports_previous_unavailable_for_binary_baseline() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    // Commit a binary (NUL-byte) requirements.txt and an untouched clean lockfile.
+    fs::create_dir_all(f.repo.join("bin_base")).unwrap();
+    fs::write(
+        f.repo.join("bin_base/requirements.txt"),
+        b"flask==1.0.0\x00binary-marker\n",
+    )
+    .unwrap();
+    fs::create_dir_all(f.repo.join("untouched")).unwrap();
+    fs::write(f.repo.join("untouched/requirements.txt"), "click==8.1.7\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(
+        &f.repo,
+        &["commit", "-m", "chore: seed binary baseline lockfile"],
+    );
+
+    // Overwrite `bin_base/requirements.txt` with valid UTF-8 text and stage it.
+    fs::write(
+        f.repo.join("bin_base/requirements.txt"),
+        "requests==2.32.3\n",
+    )
+    .unwrap();
+    git(&f.repo, &["add", "bin_base/requirements.txt"]);
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{"repoId": f.rid, "targetKind": "staged"}],
+        }),
+    );
+    let snap_id = snaps[0]["id"].as_str().unwrap().to_string();
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap_id],
+            "intent": "binary baseline diff audit",
+            "profileId": profile,
+            "policy": {"exclusions": []},
+        }),
+    );
+    let review_id = review["reviewId"].as_str().unwrap();
+
+    let collected = f.call(
+        "context.collectLockfiles",
+        json!({"reviewId": review_id, "repoId": f.rid}),
+    );
+    let lockfiles = collected["lockfiles"].as_array().unwrap();
+    let touched = lockfiles
+        .iter()
+        .find(|lf| lf["path"] == "bin_base/requirements.txt")
+        .expect("touched lockfile collected");
+    assert_eq!(touched["touchedInDiff"], true);
+    assert!(touched["previousContent"].is_null());
+    assert!(
+        matches!(
+            touched["previousUnavailable"].as_str(),
+            Some("binary" | "omitted")
+        ),
+        "must explicitly report previousUnavailable instead of silent None: {touched:?}"
+    );
+
+    let untouched = lockfiles
+        .iter()
+        .find(|lf| lf["path"] == "untouched/requirements.txt")
+        .expect("untouched lockfile collected");
+    assert_eq!(untouched["touchedInDiff"], false);
+    assert!(untouched["previousContent"].is_null());
+    assert!(untouched["previousUnavailable"].is_null());
+}
+
+#[test]
+fn context_collect_lockfiles_classifies_gitlink_and_isolates_corrupt_tree_blob() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    fs::create_dir_all(f.repo.join("good")).unwrap();
+    fs::write(f.repo.join("good/requirements.txt"), "requests==2.32.3\n").unwrap();
+    fs::create_dir_all(f.repo.join("bad")).unwrap();
+    // Make `bad/requirements.txt` large enough that a truncated loose object still exposes a valid
+    // Git object header to `cat-file --batch-check` while failing mid-stream in `cat-file --batch`.
+    let mut bad_content = String::new();
+    for i in 0..400 {
+        bad_content.push_str(&format!("flask-pkg-{i:04}==3.0.{i}\n"));
+    }
+    fs::write(f.repo.join("bad/requirements.txt"), &bad_content).unwrap();
+    git(
+        &f.repo,
+        &["add", "good/requirements.txt", "bad/requirements.txt"],
+    );
+
+    // Add a gitlink (submodule, mode 160000) whose path ends with a lockfile name.
+    let head_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+    let head_oid = head_oid.trim();
+    git(
+        &f.repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head_oid},submod/Cargo.lock"),
+        ],
+    );
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(f.repo.join("sym")).unwrap();
+        std::os::unix::fs::symlink(
+            "../good/requirements.txt",
+            f.repo.join("sym/requirements.txt"),
+        )
+        .unwrap();
+        git(&f.repo, &["add", "sym/requirements.txt"]);
+    }
+    git(&f.repo, &["commit", "-m", "chore: seed tree entries"]);
+
+    // Stage an unrelated change so staged snapshot reads untouched lockfiles from the frozen tree.
+    fs::write(f.repo.join("note.txt"), "hello\n").unwrap();
+    git(&f.repo, &["add", "note.txt"]);
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{"repoId": f.rid, "targetKind": "staged"}],
+        }),
+    );
+    let snap_id = snaps[0]["id"].as_str().unwrap().to_string();
+
+    // Truncate ONLY the loose Git blob for `bad/requirements.txt` after snapshot capture so
+    // `cat-file --batch-check` reads its header while `cat-file --batch` fails on that object.
+    let bad_oid = git(&f.repo, &["rev-parse", "HEAD:bad/requirements.txt"]);
+    let bad_oid = bad_oid.trim();
+    let bad_obj_path = f
+        .repo
+        .join(".git/objects")
+        .join(&bad_oid[..2])
+        .join(&bad_oid[2..]);
+    let orig_obj = fs::read(&bad_obj_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(mut perms) = fs::metadata(&bad_obj_path).map(|m| m.permissions()) {
+            perms.set_mode(0o600);
+            let _ = fs::set_permissions(&bad_obj_path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        if let Ok(mut perms) = fs::metadata(&bad_obj_path).map(|m| m.permissions()) {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&bad_obj_path, perms);
+        }
+    }
+    fs::write(&bad_obj_path, &orig_obj[..orig_obj.len() / 2]).unwrap();
+
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap_id],
+            "intent": "gitlink and corrupt blob isolation",
+            "profileId": profile,
+            "policy": {"exclusions": []},
+        }),
+    );
+    let review_id = review["reviewId"].as_str().unwrap();
+
+    let collected = f.call(
+        "context.collectLockfiles",
+        json!({"reviewId": review_id, "repoId": f.rid}),
+    );
+    let lockfiles = collected["lockfiles"].as_array().unwrap();
+    let skipped = collected["skipped"].as_array().unwrap();
+
+    // Healthy blob must still be read cleanly despite sibling corrupt object in the same batch.
+    assert!(
+        lockfiles.iter().any(
+            |lf| lf["path"] == "good/requirements.txt" && lf["content"] == "requests==2.32.3\n"
+        ),
+        "healthy lockfile must survive corrupt sibling in read_blobs_batch: lockfiles={lockfiles:?}, skipped={skipped:?}"
+    );
+    // Corrupt sibling isolated as `read_failed`.
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["path"] == "bad/requirements.txt" && s["reason"] == "read_failed"),
+        "corrupt blob must be isolated as read_failed: {skipped:?}"
+    );
+    // Gitlink must be classified as `not_regular` rather than `missing`.
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["path"] == "submod/Cargo.lock" && s["reason"] == "not_regular"),
+        "gitlink entry must be reported as not_regular, not missing: {skipped:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["path"] == "sym/requirements.txt" && s["reason"] == "symlink"),
+        "tree symlink must be reported as symlink: {skipped:?}"
+    );
+}
+
+#[test]
+fn context_collect_lockfiles_surfaces_diff_entries_without_after_blob() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    // Stage a gitlink (mode 160000, `after_kind == "gitlink"`, `after_blob == None`) WITHOUT
+    // creating any file on disk, so `context_paths(..., "working")` will not list it.
+    let head_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+    let head_oid = head_oid.trim();
+    git(
+        &f.repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head_oid},diff_submod/Cargo.lock"),
+        ],
+    );
+    fs::create_dir_all(f.repo.join("ok")).unwrap();
+    fs::write(f.repo.join("ok/requirements.txt"), "requests==2.32.3\n").unwrap();
+    git(&f.repo, &["add", "ok/requirements.txt"]);
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{"repoId": f.rid, "targetKind": "staged"}],
+        }),
+    );
+    let snap_id = snaps[0]["id"].as_str().unwrap().to_string();
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap_id],
+            "intent": "diff lockfile without after_blob",
+            "profileId": profile,
+            "policy": {"exclusions": []},
+        }),
+    );
+    let review_id = review["reviewId"].as_str().unwrap();
+
+    // Query with `source: "working"` where `diff_submod/Cargo.lock` does not exist on disk:
+    // it must still be unioned from `snapshot_diff_blobs` and surfaced in `skipped` as `not_regular`.
+    let collected = f.call(
+        "context.collectLockfiles",
+        json!({"reviewId": review_id, "repoId": f.rid, "source": "working"}),
+    );
+    assert_eq!(collected["pathsTruncated"], false);
+    assert_eq!(collected["lockfileCapTruncated"], false);
+    let skipped = collected["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["path"] == "diff_submod/Cargo.lock" && s["reason"] == "not_regular"),
+        "diff gitlink without after_blob must be reported in skipped, not silently dropped: {skipped:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn context_collect_lockfiles_working_mode_classifies_parent_dir_symlink() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    fs::create_dir_all(f.repo.join("linked_dir")).unwrap();
+    fs::write(
+        f.repo.join("linked_dir/requirements.txt"),
+        "requests==2.32.3\n",
+    )
+    .unwrap();
+    fs::create_dir_all(f.repo.join("real_dir")).unwrap();
+    fs::write(f.repo.join("real_dir/requirements.txt"), "flask==3.0.3\n").unwrap();
+    git(
+        &f.repo,
+        &[
+            "add",
+            "linked_dir/requirements.txt",
+            "real_dir/requirements.txt",
+        ],
+    );
+    git(&f.repo, &["commit", "-m", "chore: seed requirements"]);
+
+    // Replace `linked_dir` with a symlink pointing outside the repo, and verify
+    // working-mode collection classifies `linked_dir/requirements.txt` as `symlink`
+    // rather than `read_failed` while still reading `real_dir/requirements.txt`.
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("requirements.txt"), "secret==1.0.0\n").unwrap();
+    fs::remove_dir_all(f.repo.join("linked_dir")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), f.repo.join("linked_dir")).unwrap();
+
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "mode": "codebase",
+            "targets": [{"repoId": f.rid, "source": "working"}],
+            "intent": "parent dir symlink classification",
+            "profileId": profile,
+            "policy": {"exclusions": []},
+        }),
+    );
+    let review_id = review["reviewId"].as_str().unwrap();
+
+    let collected = f.call(
+        "context.collectLockfiles",
+        json!({"reviewId": review_id, "repoId": f.rid, "source": "working"}),
+    );
+    let lockfiles = collected["lockfiles"].as_array().unwrap();
+    let skipped = collected["skipped"].as_array().unwrap();
+
+    assert!(
+        lockfiles
+            .iter()
+            .any(|lf| lf["path"] == "real_dir/requirements.txt"),
+        "normal lockfile should still be collected: {lockfiles:?}"
+    );
+    assert!(
+        !lockfiles
+            .iter()
+            .any(|lf| lf["path"] == "linked_dir/requirements.txt"),
+        "symlink parent dir lockfile must not be read: {lockfiles:?}"
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["path"] == "linked_dir/requirements.txt" && s["reason"] == "symlink"),
+        "intermediate parent dir symlink must be classified as symlink: {skipped:?}"
+    );
+}

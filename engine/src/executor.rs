@@ -2,12 +2,21 @@ use crate::{
     config::ReviewDepth,
     core_bridge::CoreHandle,
     credentials::{ProfileCredentialService, ResolveKeyOverride, normalize_api_key},
+    dependency_audit::{
+        BUILTIN_DEPENDENCY_SECURITY_SKILL_ID, CollectedLockfile, DependencyAuditResult,
+        RepoLockfileBundle, SkippedLockfile, dependency_security_skill_name,
+        dependency_security_skill_prompt, dependency_security_skill_prompt_for_depth,
+        is_dependency_security_skill_id, render_dependency_vulnerability_table,
+        render_zero_vuln_report, run_dependency_audit,
+    },
     findings::{
         FailOnThreshold, StructuredReview, build_submit_review_result_tool,
         extract_trailing_findings_comment, filter_blocking_findings, parse_structured_review_json,
         render_structured_markdown,
     },
-    i18n::{Locale, ai_t, collate_error, current_ai_locale, desktop_t, desktop_t_params},
+    i18n::{
+        Locale, ai_t, collate_error, current_ai_locale, current_locale, desktop_t, desktop_t_params,
+    },
     orchestrator::{
         OrchestrationCheckpoint, PendingSubagentBatch, ReviewOrchestrationState,
         SubagentCoordinator, SubagentCoordinatorOptions, ToolExecutionOutcome,
@@ -45,7 +54,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -216,6 +225,8 @@ pub struct TaskSnapshot {
     pub snapshot_ids: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_report_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,11 +446,15 @@ struct ReviewCheckpoint {
     orchestration_state: Option<ReviewOrchestrationState>,
     pending_batch: Option<PendingTurnBatch>,
     flags: ReviewLoopFlags,
+    dependency_audit_meta: Option<Value>,
+    dependency_vuln_table: Option<String>,
 }
 
 impl ReviewCheckpoint {
     fn estimated_bytes(&self) -> usize {
-        let mut total = self.first_turn_json.len() + self.requirement.len();
+        let mut total = self.first_turn_json.len()
+            + self.requirement.len()
+            + self.dependency_vuln_table.as_ref().map_or(0, String::len);
         for msg in &self.messages {
             total += msg.content.as_ref().map_or(0, String::len);
             total += msg.reasoning_content.as_ref().map_or(0, String::len);
@@ -520,6 +535,177 @@ struct ReviewLoopInput {
     save_policy: ReportSavePolicy,
     deadline: Option<Instant>,
     persist_progress: bool,
+    headless_out: Option<Arc<Mutex<Option<HeadlessReviewOutcome>>>>,
+    dependency_audit_meta: Option<Value>,
+    dependency_vuln_table: Option<String>,
+}
+
+const ZERO_VULN_UNCLAIMED: u8 = 0;
+const ZERO_VULN_ARCHIVING: u8 = 1;
+const ZERO_VULN_ARCHIVED: u8 = 2;
+
+enum ZeroVulnArchiveDecision {
+    Claimed(ZeroVulnArchiveClaim),
+    AlreadyArchived(Option<String>),
+}
+
+struct ZeroVulnArchiveClaim {
+    group: Arc<SharedBatchDependencyAuditGroup>,
+    committed: bool,
+}
+
+impl ZeroVulnArchiveClaim {
+    fn mark_archived(mut self, report_id: Option<String>) {
+        self.committed = true;
+        *self
+            .group
+            .zero_vuln_report_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = report_id;
+        self.group
+            .zero_vuln_archive_state
+            .store(ZERO_VULN_ARCHIVED, Ordering::Release);
+        self.group.zero_vuln_notify.notify_waiters();
+    }
+}
+
+impl Drop for ZeroVulnArchiveClaim {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.group
+                .zero_vuln_archive_state
+                .store(ZERO_VULN_UNCLAIMED, Ordering::Release);
+            self.group.zero_vuln_notify.notify_waiters();
+        }
+    }
+}
+
+struct SharedBatchDependencyAuditGroup {
+    audit: OnceCell<Result<DependencyAuditResult, AppError>>,
+    zero_vuln_archive_state: AtomicU8,
+    zero_vuln_report_id: Mutex<Option<String>>,
+    zero_vuln_notify: Notify,
+}
+
+impl SharedBatchDependencyAuditGroup {
+    fn new() -> Self {
+        Self {
+            audit: OnceCell::new(),
+            zero_vuln_archive_state: AtomicU8::new(ZERO_VULN_UNCLAIMED),
+            zero_vuln_report_id: Mutex::new(None),
+            zero_vuln_notify: Notify::new(),
+        }
+    }
+
+    fn archived_report_id(&self) -> Option<String> {
+        self.zero_vuln_report_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    async fn try_claim_zero_vuln_archive(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+    ) -> Result<ZeroVulnArchiveDecision, AppError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+            }
+            let notified = self.zero_vuln_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            match self.zero_vuln_archive_state.compare_exchange(
+                ZERO_VULN_UNCLAIMED,
+                ZERO_VULN_ARCHIVING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(ZeroVulnArchiveDecision::Claimed(ZeroVulnArchiveClaim {
+                        group: Arc::clone(self),
+                        committed: false,
+                    }));
+                }
+                Err(ZERO_VULN_ARCHIVED) => {
+                    return Ok(ZeroVulnArchiveDecision::AlreadyArchived(
+                        self.archived_report_id(),
+                    ));
+                }
+                Err(_) => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                        }
+                        _ = notified.as_mut() => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SharedBatchDependencyAudit {
+    groups: Mutex<HashMap<Vec<String>, Arc<SharedBatchDependencyAuditGroup>>>,
+}
+
+impl SharedBatchDependencyAudit {
+    fn new() -> Self {
+        Self {
+            groups: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn group_for_exclusions(&self, exclusions: &[String]) -> Arc<SharedBatchDependencyAuditGroup> {
+        let mut key: Vec<String> = exclusions.to_vec();
+        key.sort();
+        key.dedup();
+        let mut map = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(SharedBatchDependencyAuditGroup::new())),
+        )
+    }
+}
+
+fn attach_dependency_summary_table(rendered: String, table: Option<&str>) -> String {
+    let Some(tbl) = table.filter(|t| !t.trim().is_empty()) else {
+        return rendered;
+    };
+    if rendered.contains("依赖漏洞汇总表") || rendered.contains("Dependency Vulnerability Summary")
+    {
+        return rendered;
+    }
+    for marker in ["\n## 发现明细\n", "\n## Findings\n"] {
+        if let Some(pos) = rendered.find(marker) {
+            let head = rendered[..pos].trim_end();
+            let tail = &rendered[pos + 1..];
+            return format!("{head}\n\n{}\n\n{tail}", tbl.trim_end());
+        }
+    }
+    format!("{}\n\n{}\n", rendered.trim_end(), tbl.trim_end())
+}
+
+struct ZeroVulnFinishInput {
+    task_id: String,
+    batch_id: Option<String>,
+    repositories: Vec<Value>,
+    snapshots: Vec<Snapshot>,
+    profile: ProfileRecord,
+    created_review_id: String,
+    expected_version: u64,
+    review_mode: ReviewMode,
+    ai_locale: Locale,
+    custom_skill: Option<(String, String, String)>,
+    coverage: Coverage,
+    review_target: Value,
+    dep_audit: DependencyAuditResult,
+    started_at: Instant,
+    depth: ReviewDepth,
+    trigger: String,
+    save_policy: ReportSavePolicy,
+    batch_audit_group: Option<Arc<SharedBatchDependencyAuditGroup>>,
     headless_out: Option<Arc<Mutex<Option<HeadlessReviewOutcome>>>>,
 }
 
@@ -1422,6 +1608,8 @@ pub struct Executor {
     early_cancelled_messages: Arc<Mutex<HashMap<String, Instant>>>,
     cancelling_all: Arc<AtomicBool>,
     lifecycle_observer: Option<Arc<dyn ReviewLifecycleObserver>>,
+    #[cfg(test)]
+    osv_base_url_override: Option<String>,
 }
 
 impl Executor {
@@ -1446,7 +1634,15 @@ impl Executor {
             early_cancelled_messages: Arc::new(Mutex::new(HashMap::new())),
             cancelling_all: Arc::new(AtomicBool::new(false)),
             lifecycle_observer: None,
+            #[cfg(test)]
+            osv_base_url_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_osv_base_url(mut self, base_url: String) -> Self {
+        self.osv_base_url_override = Some(base_url);
+        self
     }
 
     pub fn with_lifecycle_observer<T: ReviewLifecycleObserver + 'static>(
@@ -1918,6 +2114,7 @@ impl Executor {
         batch_id: Option<String>,
         prepared_snapshots: PreparedSnapshots,
         shared_diff_cache: SharedDiffCache,
+        batch_dep_audit: Option<Arc<SharedBatchDependencyAudit>>,
         review_mode: ReviewMode,
     ) -> Value {
         let initial_progress = match review_mode {
@@ -1937,6 +2134,7 @@ impl Executor {
             model: model.clone(),
             snapshot_ids: None,
             report_id: None,
+            shared_report_id: None,
             review_id: None,
             preview: Some(String::new()),
             progress: Some(initial_progress),
@@ -1978,6 +2176,7 @@ impl Executor {
                     batch_id,
                     prepared_snapshots,
                     shared_diff_cache,
+                    batch_dep_audit,
                     Arc::clone(&running_bg),
                 )
                 .await;
@@ -2059,6 +2258,7 @@ impl Executor {
             model: Some(cp.model.clone()),
             snapshot_ids,
             report_id: None,
+            shared_report_id: None,
             review_id: Some(cp.task_id.clone()),
             preview: Some(String::new()),
             progress: Some(desktop_t("executor.resumingReview")),
@@ -2218,6 +2418,7 @@ impl Executor {
             batch_id,
             prepared,
             diff_cache,
+            None,
             review_mode,
         );
         Ok(initial_json)
@@ -2290,6 +2491,15 @@ impl Executor {
             None
         };
         let shared_diff_cache: SharedDiffCache = Arc::new(Mutex::new(HashMap::new()));
+        let shared_batch_dep_audit = if targets.len() > 1
+            && skill_id
+                .as_deref()
+                .is_some_and(is_dependency_security_skill_id)
+        {
+            Some(Arc::new(SharedBatchDependencyAudit::new()))
+        } else {
+            None
+        };
 
         let shared_rx = if review_mode != ReviewMode::Codebase && targets.len() > 1 {
             let (tx, rx) = watch::channel::<Option<Result<Vec<Snapshot>, AppError>>>(None);
@@ -2354,6 +2564,7 @@ impl Executor {
                 batch_id.clone(),
                 prepared,
                 Arc::clone(&shared_diff_cache),
+                shared_batch_dep_audit.as_ref().map(Arc::clone),
                 review_mode,
             );
             created.push(task_json);
@@ -2465,6 +2676,450 @@ impl Executor {
         Ok((payload, coverage))
     }
 
+    async fn collect_and_run_dependency_audit(
+        &self,
+        review_id: &str,
+        repo_targets: &[(String, String, Option<String>)],
+        cancel: &CancellationToken,
+        deadline: Option<Instant>,
+        running: &Arc<RunningReview>,
+    ) -> Result<DependencyAuditResult, AppError> {
+        {
+            let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+            t.progress = Some(desktop_t("executor.scanningDependencies"));
+        }
+        self.emit_task_snapshot(running);
+
+        let audit_cancel = cancel.child_token();
+        let deadline_fired = Arc::new(AtomicBool::new(false));
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+        let _deadline_guard = AbortOnDrop(deadline.map(|dl| {
+            let tok = audit_cancel.clone();
+            let fired = Arc::clone(&deadline_fired);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                fired.store(true, Ordering::SeqCst);
+                tok.cancel();
+            })
+        }));
+
+        let mut bundles = Vec::with_capacity(repo_targets.len());
+        for (repo_id, repo_name, source_opt) in repo_targets {
+            if audit_cancel.is_cancelled() {
+                return Err(if deadline_fired.load(Ordering::SeqCst) {
+                    collate_error("TIMEOUT", "core.timeout", &[])
+                } else {
+                    collate_error("CANCELLED", "core.cancelled", &[])
+                });
+            }
+            let mut req = json!({
+                "reviewId": review_id,
+                "repoId": repo_id,
+            });
+            if let Some(src) = source_opt
+                && let Some(obj) = req.as_object_mut()
+            {
+                obj.insert("source".to_string(), json!(src));
+            }
+            let val = self.core.call("context.collectLockfiles", req).await?;
+            let lockfiles: Vec<CollectedLockfile> = val
+                .get("lockfiles")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let skipped: Vec<SkippedLockfile> = val
+                .get("skipped")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let paths_truncated = val
+                .get("pathsTruncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let lockfile_cap_truncated = val
+                .get("lockfileCapTruncated")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    !paths_truncated
+                        && val
+                            .get("truncated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                });
+            bundles.push(RepoLockfileBundle {
+                repo_id: repo_id.clone(),
+                repo_name: repo_name.clone(),
+                lockfiles,
+                skipped,
+                paths_truncated,
+                lockfile_cap_truncated,
+            });
+        }
+
+        #[cfg(test)]
+        let res = if let Some(ref base_url) = self.osv_base_url_override {
+            crate::dependency_audit::run_dependency_audit_with_base(
+                bundles,
+                env!("CARGO_PKG_VERSION"),
+                base_url,
+                &audit_cancel,
+            )
+            .await
+        } else {
+            run_dependency_audit(bundles, env!("CARGO_PKG_VERSION"), &audit_cancel).await
+        };
+        #[cfg(not(test))]
+        let res = run_dependency_audit(bundles, env!("CARGO_PKG_VERSION"), &audit_cancel).await;
+        match res {
+            Ok(audit) => Ok(audit),
+            Err(err) if err.code == "CANCELLED" && deadline_fired.load(Ordering::SeqCst) => {
+                Err(collate_error("TIMEOUT", "core.timeout", &[]))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn finish_zero_vuln_dependency_review(
+        &self,
+        input: ZeroVulnFinishInput,
+        running: Arc<RunningReview>,
+    ) -> Result<(), AppError> {
+        let ZeroVulnFinishInput {
+            task_id,
+            batch_id,
+            repositories,
+            snapshots,
+            profile,
+            created_review_id,
+            expected_version,
+            review_mode,
+            ai_locale,
+            custom_skill,
+            coverage,
+            review_target,
+            dep_audit,
+            started_at,
+            depth,
+            trigger,
+            save_policy,
+            batch_audit_group,
+            headless_out,
+        } = input;
+
+        if running.cancel.is_cancelled() {
+            return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+        }
+
+        let is_codebase = review_mode == ReviewMode::Codebase;
+        let (clean_markdown, structured) = render_zero_vuln_report(&dep_audit, ai_locale);
+
+        let mut final_limitations = coverage.limitations.clone();
+        if final_limitations.is_empty() {
+            final_limitations.push(ai_t(
+                "desktop",
+                "reportAudit.limitationNotTested",
+                &[],
+                ai_locale,
+            ));
+        }
+        let audit_heading = ai_t("desktop", "reportAudit.heading", &[], ai_locale);
+        let bullets = final_limitations
+            .iter()
+            .map(|s| format!("- {s}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let final_markdown =
+            format!("{clean_markdown}\n\n---\n\n## {audit_heading}\n\n{bullets}\n");
+
+        let run_val = self
+            .core
+            .call(
+                "runs.create",
+                json!({
+                    "kind": "review",
+                    "ownerId": created_review_id,
+                    "profileId": profile.id,
+                    "profileSnapshot": profile,
+                    "inputHash": sha256_hex(&final_markdown),
+                }),
+            )
+            .await?;
+        let run_id = run_val
+            .get("runId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+            .to_string();
+
+        let input_versions = if is_codebase {
+            json!({ "targets": repositories })
+        } else {
+            json!({ "snapshotIds": snapshots.iter().map(|s| &s.id).collect::<Vec<_>>() })
+        };
+
+        if running.cancel.is_cancelled() {
+            let err = collate_error("CANCELLED", "core.cancelled", &[]);
+            let _ = self
+                .core
+                .call(
+                    "runs.finish",
+                    json!({
+                        "runId": run_id,
+                        "state": "cancelled",
+                        "error": err,
+                        "usage": Map::<String, Value>::new(),
+                        "inputVersions": input_versions,
+                    }),
+                )
+                .await;
+            return Err(err);
+        }
+
+        let duration_ms = (started_at.elapsed().as_millis() as u64).max(1);
+        let mut metadata = Map::new();
+        metadata.insert("profileId".to_string(), json!(profile.id));
+        metadata.insert("profileVersion".to_string(), json!(profile.version));
+        metadata.insert("model".to_string(), json!(profile.config.model));
+        metadata.insert("reviewDepth".to_string(), json!(depth.as_str()));
+        metadata.insert("trigger".to_string(), json!(trigger));
+        if let Some(ref bid) = batch_id {
+            metadata.insert("batchId".to_string(), json!(bid));
+        }
+        if let Some((ref sid, ref skill_name, _)) = custom_skill {
+            metadata.insert("skillId".to_string(), json!(sid));
+            metadata.insert("skillName".to_string(), json!(skill_name));
+        }
+        metadata.insert(
+            "dependencyAudit".to_string(),
+            dep_audit.metadata_summary(true),
+        );
+        metadata.insert("usage".to_string(), Value::Object(Map::new()));
+        metadata.insert("toolCalls".to_string(), json!(0));
+        metadata.insert("durationMs".to_string(), json!(duration_ms));
+        metadata.insert("fetchedDiffCount".to_string(), json!(0));
+        metadata.insert("reviewTarget".to_string(), review_target);
+        metadata.insert("promptVersion".to_string(), json!("review-v4"));
+        metadata.insert(
+            "severityCounts".to_string(),
+            serde_json::to_value(&structured.severity_counts).unwrap_or(Value::Null),
+        );
+        metadata.insert(
+            "findings".to_string(),
+            serde_json::to_value(&structured.findings).unwrap_or(Value::Null),
+        );
+        if !structured.summary.is_empty() {
+            metadata.insert("summary".to_string(), json!(structured.summary));
+        }
+
+        let base_should_archive = match &save_policy {
+            ReportSavePolicy::Always => true,
+            ReportSavePolicy::Never => false,
+            ReportSavePolicy::FailOnly { .. } => false,
+        };
+        let (should_archive, archive_claim, shared_report_id) = if base_should_archive {
+            if let Some(ref group) = batch_audit_group {
+                match group.try_claim_zero_vuln_archive(&running.cancel).await {
+                    Ok(ZeroVulnArchiveDecision::Claimed(claim)) => (true, Some(claim), None),
+                    Ok(ZeroVulnArchiveDecision::AlreadyArchived(rid)) => (false, None, rid),
+                    Err(err) => {
+                        let _ = self
+                            .core
+                            .call(
+                                "runs.finish",
+                                json!({
+                                    "runId": run_id,
+                                    "state": "cancelled",
+                                    "error": err,
+                                    "usage": Map::<String, Value>::new(),
+                                    "inputVersions": input_versions,
+                                }),
+                            )
+                            .await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                (true, None, None)
+            }
+        } else {
+            (false, None, None)
+        };
+
+        if running.cancel.is_cancelled() {
+            drop(archive_claim);
+            let err = collate_error("CANCELLED", "core.cancelled", &[]);
+            let _ = self
+                .core
+                .call(
+                    "runs.finish",
+                    json!({
+                        "runId": run_id,
+                        "state": "cancelled",
+                        "error": err,
+                        "usage": Map::<String, Value>::new(),
+                        "inputVersions": input_versions,
+                    }),
+                )
+                .await;
+            return Err(err);
+        }
+
+        let final_cov = Coverage {
+            complete: coverage.complete,
+            provided: coverage.provided,
+            omitted: coverage.omitted,
+            limitations: final_limitations,
+        };
+        let saved_report_id = if should_archive {
+            let finished = match self
+                .core
+                .call(
+                    "reviews.finish",
+                    json!({
+                        "reviewId": created_review_id,
+                        "expectedVersion": expected_version,
+                        "rawMarkdown": final_markdown,
+                        "coverage": final_cov,
+                        "metadata": Value::Object(metadata),
+                        "trigger": trigger,
+                    }),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    drop(archive_claim);
+                    let _ = self
+                        .core
+                        .call(
+                            "runs.finish",
+                            json!({
+                                "runId": run_id,
+                                "state": if running.cancel.is_cancelled() {
+                                    "cancelled"
+                                } else {
+                                    "failed"
+                                },
+                                "error": err,
+                                "usage": Map::<String, Value>::new(),
+                                "inputVersions": input_versions,
+                            }),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
+            let rid = finished
+                .get("reportId")
+                .and_then(Value::as_str)
+                .map(String::from);
+            if let Some(claim) = archive_claim {
+                claim.mark_archived(rid.clone());
+            }
+            {
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(s) = finished.get("state").and_then(Value::as_str) {
+                    t.state = s.to_string();
+                }
+                t.report_id = rid.clone();
+                t.elapsed_ms = Some(duration_ms);
+                t.tool_calls = Some(0);
+                t.resumable = None;
+                t.progress = Some(desktop_t("executor.archived"));
+            }
+            rid
+        } else {
+            let finished = match self
+                .core
+                .call(
+                    "reviews.completeWithoutReport",
+                    json!({
+                        "reviewId": created_review_id,
+                        "expectedVersion": expected_version,
+                        "coverage": final_cov,
+                    }),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = self
+                        .core
+                        .call(
+                            "runs.finish",
+                            json!({
+                                "runId": run_id,
+                                "state": if running.cancel.is_cancelled() {
+                                    "cancelled"
+                                } else {
+                                    "failed"
+                                },
+                                "error": err,
+                                "usage": Map::<String, Value>::new(),
+                                "inputVersions": input_versions,
+                            }),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
+            {
+                let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                t.state = finished
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed")
+                    .to_string();
+                t.elapsed_ms = Some(duration_ms);
+                t.tool_calls = Some(0);
+                t.resumable = None;
+                if base_should_archive && batch_audit_group.is_some() {
+                    t.shared_report_id = shared_report_id;
+                    t.progress = Some(desktop_t("executor.zeroVulnSharedReport"));
+                }
+            }
+            None
+        };
+
+        self.remove_checkpoint(&task_id);
+        let _ = self
+            .core
+            .call(
+                "runs.finish",
+                json!({
+                    "runId": run_id,
+                    "state": "completed",
+                    "usage": Map::<String, Value>::new(),
+                    "inputVersions": input_versions,
+                    "output": final_markdown,
+                }),
+            )
+            .await;
+
+        if let Some(slot) = headless_out.as_ref() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(HeadlessReviewOutcome {
+                review_id: created_review_id,
+                report_id: saved_report_id,
+                markdown: final_markdown,
+                structured,
+                profile_id: profile.id,
+                model: profile.config.model,
+                depth,
+                usage: Map::new(),
+                tool_calls: 0,
+                duration_ms,
+            });
+        }
+        self.emit_task_snapshot(&running);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_review(
         &self,
@@ -2477,6 +3132,7 @@ impl Executor {
         batch_id: Option<String>,
         prepared_snapshots: PreparedSnapshots,
         shared_diff_cache: SharedDiffCache,
+        batch_dep_audit: Option<Arc<SharedBatchDependencyAudit>>,
         running: Arc<RunningReview>,
     ) -> Result<(), AppError> {
         let review_started_at = Instant::now();
@@ -2498,6 +3154,11 @@ impl Executor {
             .as_deref()
             .filter(|id| !id.is_empty() && *id != "builtin:multi-agent");
         let custom_skill = match custom_skill_id {
+            Some(sid) if is_dependency_security_skill_id(sid) => Some((
+                BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
+                dependency_security_skill_name(current_locale()).to_string(),
+                dependency_security_skill_prompt(ai_locale).to_string(),
+            )),
             Some(sid) => {
                 let (canonical_id, skill_name, skill_prompt) = self
                     .skills
@@ -2730,7 +3391,137 @@ impl Executor {
         let tools_enabled = effective_max_tool_calls != Some(0);
         let subagent_enabled = tools_enabled && profile.config.effective_max_concurrency() > 0;
 
-        let first_turn_json = if is_codebase {
+        let mut coverage = coverage;
+        let is_dep_security = custom_skill
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == BUILTIN_DEPENDENCY_SECURITY_SKILL_ID);
+        let mut dependency_audit_prompt: Option<Value> = None;
+        let mut dependency_audit_meta: Option<Value> = None;
+        let mut dependency_vuln_table: Option<String> = None;
+
+        let review_target = if is_codebase {
+            json!({
+                "kind": "codebase",
+                "items": codebase_manifest.iter().map(|m| json!({
+                    "repoId": m.repo_id,
+                    "repoName": m.name,
+                    "targetKind": m.target_kind,
+                    "commitOid": m.head_oid,
+                    "commitSubject": null,
+                    "fileCount": m.total_files,
+                    "source": m.source,
+                    "paths": m.paths,
+                })).collect::<Vec<_>>(),
+            })
+        } else {
+            json!({
+                "kind": review_mode.as_str(),
+                "items": snapshots.iter().map(|s| json!({
+                    "repoId": s.repo_id,
+                    "repoName": s.repository_display_name,
+                    "commitOid": s.commit_oid,
+                    "commitSubject": s.commit_subject,
+                    "fileCount": s.files.len(),
+                })).collect::<Vec<_>>(),
+            })
+        };
+
+        if is_dep_security {
+            let repo_targets: Vec<(String, String, Option<String>)> = if is_codebase {
+                codebase_manifest
+                    .iter()
+                    .map(|m| (m.repo_id.clone(), m.name.clone(), Some(m.source.clone())))
+                    .collect()
+            } else {
+                snapshots
+                    .iter()
+                    .map(|s| {
+                        let src = repo_sources.get(&s.repo_id).cloned();
+                        (s.repo_id.clone(), s.repository_display_name.clone(), src)
+                    })
+                    .collect()
+            };
+            let batch_audit_group = batch_dep_audit
+                .as_ref()
+                .map(|coord| coord.group_for_exclusions(&profile.config.exclusions));
+            let dep_audit = if let Some(ref group) = batch_audit_group {
+                {
+                    let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
+                    t.progress = Some(desktop_t("executor.scanningDependencies"));
+                }
+                self.emit_task_snapshot(&running);
+                let shared_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(collate_error("CANCELLED", "core.cancelled", &[]));
+                    }
+                    r = group.audit.get_or_try_init(|| async {
+                        match self
+                            .collect_and_run_dependency_audit(
+                                &created_review_id,
+                                &repo_targets,
+                                &cancel,
+                                None,
+                                &running,
+                            )
+                            .await
+                        {
+                            Ok(audit) => Ok(Ok(audit)),
+                            Err(err) if err.code == "CANCELLED" => Err(err),
+                            Err(err) => Ok(Err(err)),
+                        }
+                    }) => r.cloned(),
+                }?;
+                shared_res?
+            } else {
+                self.collect_and_run_dependency_audit(
+                    &created_review_id,
+                    &repo_targets,
+                    &cancel,
+                    None,
+                    &running,
+                )
+                .await?
+            };
+            for lim in dep_audit.audit_limitations(ai_locale) {
+                if !coverage.limitations.contains(&lim) {
+                    coverage.limitations.push(lim);
+                }
+            }
+            if dep_audit.vulnerabilities.is_empty() {
+                self.finish_zero_vuln_dependency_review(
+                    ZeroVulnFinishInput {
+                        task_id,
+                        batch_id,
+                        repositories,
+                        snapshots,
+                        profile,
+                        created_review_id,
+                        expected_version: created_version,
+                        review_mode,
+                        ai_locale,
+                        custom_skill,
+                        coverage,
+                        review_target,
+                        dep_audit,
+                        started_at: review_started_at,
+                        depth: ReviewDepth::Deep,
+                        trigger: "desktop".to_string(),
+                        save_policy: ReportSavePolicy::Always,
+                        batch_audit_group,
+                        headless_out: None,
+                    },
+                    running,
+                )
+                .await?;
+                return Ok(());
+            }
+            dependency_vuln_table =
+                Some(render_dependency_vulnerability_table(&dep_audit, ai_locale));
+            dependency_audit_prompt = Some(dep_audit.prompt_payload());
+            dependency_audit_meta = Some(dep_audit.metadata_summary(false));
+        }
+
+        let mut first_turn_val = if is_codebase {
             json!({
                 "task": review_user_task_label(ReviewMode::Codebase, ai_locale),
                 "mode": "codebase",
@@ -2738,7 +3529,6 @@ impl Executor {
                 "repositories": source_payload,
                 "verifiedFacts": [],
             })
-            .to_string()
         } else {
             json!({
                 "task": review_user_task_label(review_mode, ai_locale),
@@ -2748,8 +3538,13 @@ impl Executor {
                 "contextRepositories": created_val.get("context").cloned().unwrap_or(Value::Null),
                 "verifiedFacts": [],
             })
-            .to_string()
         };
+        if let Some(dep_payload) = dependency_audit_prompt
+            && let Some(obj) = first_turn_val.as_object_mut()
+        {
+            obj.insert("dependencyAudit".to_string(), dep_payload);
+        }
+        let first_turn_json = first_turn_val.to_string();
 
         let messages = vec![
             ChatMessage::system(review_system_prompt_for_depth(
@@ -2794,33 +3589,6 @@ impl Executor {
                 lead_tools.push(build_subagent_tool(ai_locale));
             }
         }
-
-        let review_target = if is_codebase {
-            json!({
-                "kind": "codebase",
-                "items": codebase_manifest.iter().map(|m| json!({
-                    "repoId": m.repo_id,
-                    "repoName": m.name,
-                    "targetKind": m.target_kind,
-                    "commitOid": m.head_oid,
-                    "commitSubject": null,
-                    "fileCount": m.total_files,
-                    "source": m.source,
-                    "paths": m.paths,
-                })).collect::<Vec<_>>(),
-            })
-        } else {
-            json!({
-                "kind": review_mode.as_str(),
-                "items": snapshots.iter().map(|s| json!({
-                    "repoId": s.repo_id,
-                    "repoName": s.repository_display_name,
-                    "commitOid": s.commit_oid,
-                    "commitSubject": s.commit_subject,
-                    "fileCount": s.files.len(),
-                })).collect::<Vec<_>>(),
-            })
-        };
 
         let limitations = coverage.limitations.clone();
         self.run_review_loop(
@@ -2870,6 +3638,8 @@ impl Executor {
                 deadline: None,
                 persist_progress: false,
                 headless_out: None,
+                dependency_audit_meta,
+                dependency_vuln_table,
             },
             running,
         )
@@ -2996,6 +3766,15 @@ impl Executor {
             .as_deref()
             .filter(|id| !id.is_empty() && *id != "builtin:multi-agent");
         let custom_skill = match custom_skill_id {
+            Some(sid) if is_dependency_security_skill_id(sid) => Some((
+                BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
+                dependency_security_skill_name(current_locale()).to_string(),
+                dependency_security_skill_prompt_for_depth(
+                    ai_locale,
+                    req.depth == ReviewDepth::Fast,
+                )
+                .to_string(),
+            )),
             Some(sid) => {
                 let (canonical_id, skill_name, skill_prompt) = self
                     .skills
@@ -3072,6 +3851,7 @@ impl Executor {
                 model: Some(profile.config.model.clone()),
                 snapshot_ids: Some(snap_ids),
                 report_id: None,
+                shared_report_id: None,
                 review_id: Some(created_review_id.clone()),
                 preview: Some(String::new()),
                 progress: None,
@@ -3103,6 +3883,143 @@ impl Executor {
                     }),
                 )
                 .await;
+        }
+
+        let mut repo_names = HashMap::new();
+        let mut repo_sources = HashMap::new();
+        for s in &snapshots {
+            repo_names.insert(s.repo_id.clone(), s.repository_display_name.clone());
+            if s.target_kind.as_deref() == Some("working-tree") {
+                repo_sources.insert(s.repo_id.clone(), "working".to_string());
+            } else if let Some(ctx_repos) = created_val
+                .pointer("/context/repositories")
+                .and_then(Value::as_array)
+                && let Some(entry) = ctx_repos
+                    .iter()
+                    .find(|r| r["repoId"].as_str() == Some(s.repo_id.as_str()))
+                && let Some(src) = entry.get("treeSource").and_then(Value::as_str)
+                && src == "working"
+            {
+                repo_sources.insert(s.repo_id.clone(), "working".to_string());
+            }
+        }
+
+        let mut coverage = coverage;
+        let review_target = json!({
+            "kind": review_mode.as_str(),
+            "items": snapshots.iter().map(|s| json!({
+                "repoId": s.repo_id,
+                "repoName": s.repository_display_name,
+                "commitOid": s.commit_oid,
+                "commitSubject": s.commit_subject,
+                "baseRef": s.base_ref,
+                "mergeBaseOid": s.merge_base_oid,
+                "fileCount": s.files.len(),
+            })).collect::<Vec<_>>(),
+        });
+
+        // 先执行依赖安全审计与 0 漏洞快速短路，避免在短路路径上白白构造 Fast 内联 Diff。
+        let headless_out: Arc<Mutex<Option<HeadlessReviewOutcome>>> = Arc::new(Mutex::new(None));
+        let is_dep_security = custom_skill
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == BUILTIN_DEPENDENCY_SECURITY_SKILL_ID);
+        let mut dependency_audit_prompt: Option<Value> = None;
+        let mut dependency_audit_meta: Option<Value> = None;
+        let mut dependency_vuln_table: Option<String> = None;
+        if is_dep_security {
+            let repo_targets: Vec<(String, String, Option<String>)> = snapshots
+                .iter()
+                .map(|s| {
+                    let src = repo_sources.get(&s.repo_id).cloned();
+                    (s.repo_id.clone(), s.repository_display_name.clone(), src)
+                })
+                .collect();
+            let dep_audit = match self
+                .collect_and_run_dependency_audit(
+                    &created_review_id,
+                    &repo_targets,
+                    &running.cancel,
+                    deadline,
+                    &running,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    self.finalize_failed_review(&running, err.clone()).await;
+                    return Err(err);
+                }
+            };
+            for lim in dep_audit.audit_limitations(ai_locale) {
+                if !coverage.limitations.contains(&lim) {
+                    coverage.limitations.push(lim);
+                }
+            }
+            if dep_audit.vulnerabilities.is_empty() {
+                if dep_audit.is_unverified_due_to_lockfile_errors() {
+                    let failed_s = dep_audit
+                        .lockfiles
+                        .iter()
+                        .filter(|lf| lf.parse_error.is_some())
+                        .count()
+                        .to_string();
+                    let skipped_s = dep_audit.skipped_lockfiles.len().to_string();
+                    let err = collate_error(
+                        "DEPENDENCY_AUDIT_INCOMPLETE",
+                        "dependencyAudit.lockfilesUnverified",
+                        &[
+                            ("failed", failed_s.as_str()),
+                            ("skipped", skipped_s.as_str()),
+                        ],
+                    );
+                    self.finalize_failed_review(&running, err.clone()).await;
+                    return Err(err);
+                }
+                let res = self
+                    .finish_zero_vuln_dependency_review(
+                        ZeroVulnFinishInput {
+                            task_id,
+                            batch_id: None,
+                            repositories: req.repositories,
+                            snapshots,
+                            profile,
+                            created_review_id,
+                            expected_version: created_version,
+                            review_mode,
+                            ai_locale,
+                            custom_skill,
+                            coverage,
+                            review_target,
+                            dep_audit,
+                            started_at: review_started_at,
+                            depth: req.depth,
+                            trigger: req.trigger,
+                            save_policy: req.save_policy,
+                            batch_audit_group: None,
+                            headless_out: Some(Arc::clone(&headless_out)),
+                        },
+                        Arc::clone(&running),
+                    )
+                    .await;
+                if let Err(err) = res {
+                    self.finalize_failed_review(&running, err.clone()).await;
+                    return Err(err);
+                }
+                let Some(outcome) = headless_out
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    let err = collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]);
+                    self.finalize_failed_review(&running, err.clone()).await;
+                    return Err(err);
+                };
+                return Ok(outcome);
+            }
+            dependency_vuln_table =
+                Some(render_dependency_vulnerability_table(&dep_audit, ai_locale));
+            dependency_audit_prompt = Some(dep_audit.prompt_payload());
+            dependency_audit_meta = Some(dep_audit.metadata_summary(false));
         }
 
         // `fast` 档位小 Diff 首轮直接内联（总文件 <= 8 且总补丁 <= 24 KiB），省去一轮 read_diff RTT。
@@ -3195,25 +4112,6 @@ impl Executor {
             }
         };
 
-        let mut repo_names = HashMap::new();
-        let mut repo_sources = HashMap::new();
-        for s in &snapshots {
-            repo_names.insert(s.repo_id.clone(), s.repository_display_name.clone());
-            if s.target_kind.as_deref() == Some("working-tree") {
-                repo_sources.insert(s.repo_id.clone(), "working".to_string());
-            } else if let Some(ctx_repos) = created_val
-                .pointer("/context/repositories")
-                .and_then(Value::as_array)
-                && let Some(entry) = ctx_repos
-                    .iter()
-                    .find(|r| r["repoId"].as_str() == Some(s.repo_id.as_str()))
-                && let Some(src) = entry.get("treeSource").and_then(Value::as_str)
-                && src == "working"
-            {
-                repo_sources.insert(s.repo_id.clone(), "working".to_string());
-            }
-        }
-
         let effective_max_tool_calls = compute_effective_tool_budget(profile.config.max_tool_calls);
         let tools_enabled = effective_max_tool_calls != Some(0);
         let subagent_enabled = req.depth == ReviewDepth::Deep
@@ -3233,6 +4131,11 @@ impl Executor {
             && let Some(obj) = first_turn_obj.as_object_mut()
         {
             obj.insert("inlineDiffs".to_string(), Value::Array(inline_diffs));
+        }
+        if let Some(dep_payload) = dependency_audit_prompt
+            && let Some(obj) = first_turn_obj.as_object_mut()
+        {
+            obj.insert("dependencyAudit".to_string(), dep_payload);
         }
         let first_turn_json = first_turn_obj.to_string();
 
@@ -3289,20 +4192,6 @@ impl Executor {
             }
         }
 
-        let review_target = json!({
-            "kind": review_mode.as_str(),
-            "items": snapshots.iter().map(|s| json!({
-                "repoId": s.repo_id,
-                "repoName": s.repository_display_name,
-                "commitOid": s.commit_oid,
-                "commitSubject": s.commit_subject,
-                "baseRef": s.base_ref,
-                "mergeBaseOid": s.merge_base_oid,
-                "fileCount": s.files.len(),
-            })).collect::<Vec<_>>(),
-        });
-
-        let headless_out: Arc<Mutex<Option<HeadlessReviewOutcome>>> = Arc::new(Mutex::new(None));
         let limitations = coverage.limitations.clone();
         let res = self
             .run_review_loop(
@@ -3352,6 +4241,8 @@ impl Executor {
                     deadline,
                     persist_progress: req.persist_progress,
                     headless_out: Some(Arc::clone(&headless_out)),
+                    dependency_audit_meta,
+                    dependency_vuln_table,
                 },
                 Arc::clone(&running),
             )
@@ -3516,6 +4407,8 @@ impl Executor {
                 deadline: None,
                 persist_progress: false,
                 headless_out: None,
+                dependency_audit_meta: cp.dependency_audit_meta,
+                dependency_vuln_table: cp.dependency_vuln_table,
             },
             running,
         )
@@ -3574,6 +4467,8 @@ impl Executor {
             deadline,
             persist_progress,
             headless_out,
+            dependency_audit_meta,
+            dependency_vuln_table,
         } = input;
 
         let default_repo_name = snapshots
@@ -4144,9 +5039,10 @@ impl Executor {
                 }
 
                 if submitted_structured.is_some() || tool_calls.is_empty() {
-                    let (clean_markdown, structured) = if let Some(parsed) = submitted_structured {
-                        let rendered = render_structured_markdown(&parsed, ai_locale);
-                        (rendered, parsed)
+                    let (raw_clean_markdown, structured) = if let Some(parsed) =
+                        submitted_structured
+                    {
+                        (render_structured_markdown(&parsed, ai_locale), parsed)
                     } else {
                         let markdown = content_text.trim();
                         if markdown.is_empty() {
@@ -4252,6 +5148,10 @@ impl Executor {
                             }
                         }
                     };
+                    let clean_markdown = attach_dependency_summary_table(
+                        raw_clean_markdown,
+                        dependency_vuln_table.as_deref(),
+                    );
 
                     if cancel.is_cancelled() {
                         return Err(collate_error("CANCELLED", "core.cancelled", &[]));
@@ -4396,6 +5296,9 @@ impl Executor {
                     if let Some((ref sid, ref skill_name, _)) = custom_skill {
                         metadata.insert("skillId".to_string(), json!(sid));
                         metadata.insert("skillName".to_string(), json!(skill_name));
+                    }
+                    if let Some(ref dep_meta) = dependency_audit_meta {
+                        metadata.insert("dependencyAudit".to_string(), dep_meta.clone());
                     }
                     metadata.insert("usage".to_string(), Value::Object(next_usage.clone()));
                     metadata.insert("toolCalls".to_string(), json!(total_calls_now));
@@ -4843,6 +5746,8 @@ impl Executor {
                     orchestration_state: orch_state.clone(),
                     pending_batch: interrupted_pending_batch,
                     flags: saved_flags,
+                    dependency_audit_meta,
+                    dependency_vuln_table,
                 });
                 let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
                 t.elapsed_ms = Some(total_elapsed_ms);
@@ -7619,6 +8524,8 @@ mod tests {
             orchestration_state: None,
             pending_batch: None,
             flags: ReviewLoopFlags::default(),
+            dependency_audit_meta: None,
+            dependency_vuln_table: None,
         };
 
         // 预先填满 MAX_RESUMABLE_CHECKPOINTS 个断点，其中 oldest-victim 最旧
@@ -7711,6 +8618,8 @@ mod tests {
             orchestration_state: None,
             pending_batch: None,
             flags: ReviewLoopFlags::default(),
+            dependency_audit_meta: None,
+            dependency_vuln_table: None,
         };
 
         let base = Instant::now();
@@ -8706,5 +9615,1511 @@ mod tests {
         assert!(out.structured.structured_parse_failed);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn dependency_security_zero_vuln_archives_in_codebase_and_omitted_diff_modes() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_repo = init_staged_repo(&repo_dir);
+        // Stage an extra file that will be omitted via exclusions in diff mode (`coverage.omitted` non-empty).
+        std::fs::write(git_repo.join("ignored.tmp"), "excluded diff file\n").unwrap();
+        git(&git_repo, &["add", "ignored.tmp"]);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        // Point profile at an unreachable port to prove the 0-vuln fast-path makes zero LLM calls.
+        let saved_profile = creds
+            .save(json!({
+                "name": "DepZeroVuln",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "model": "unused-zero-vuln-model",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_profile["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Arc::new(Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        ));
+
+        // 1. Diff mode with omitted file (`coverage.complete == false`, `coverage.omitted` non-empty) must archive cleanly.
+        let diff_out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id.clone(),
+                repositories: vec![json!({ "repoId": repo_id })],
+                intent: String::new(),
+                profile_selector: Some("DepZeroVuln".into()),
+                model_override: None,
+                skill_id: Some(BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string()),
+                depth: ReviewDepth::Deep,
+                trigger: "cli".into(),
+                save_policy: ReportSavePolicy::Always,
+                extra_exclusions: vec!["*.tmp".to_string()],
+                timeout: Some(Duration::from_secs(15)),
+                persist_progress: false,
+                existing_review_id: None,
+                cancel: None,
+            })
+            .await
+            .expect("diff 0-vuln review with omitted files must archive without completeCoverageMismatch");
+        let diff_report_id = diff_out.report_id.expect("diff report must be archived");
+        let diff_stored = core
+            .call("reports.get", json!({ "reportId": diff_report_id }))
+            .await
+            .unwrap();
+        assert_eq!(diff_stored["coverage"]["complete"], false);
+        assert_eq!(
+            diff_stored["metadata"]["dependencyAudit"]["shortCircuited"],
+            true
+        );
+
+        // 2. Codebase mode (`coverage.provided == []`, `coverage.complete == false`) must archive cleanly via Desktop `start`.
+        let started = executor
+            .start(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id, "targetKind": "repository", "source": "working", "paths": [] }],
+                "intent": "full repo dependency security audit",
+                "profileId": profile_id,
+                "skillId": BUILTIN_DEPENDENCY_SECURITY_SKILL_ID,
+            }))
+            .unwrap();
+        let cb_task_id = started["taskId"].as_str().unwrap().to_string();
+
+        let mut final_task = Value::Null;
+        for _ in 0..200 {
+            let tasks = executor.tasks(&ws_id).await.unwrap();
+            if let Some(t) = tasks.as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|t| t["taskId"].as_str() == Some(&cb_task_id))
+            }) {
+                let st = t["state"].as_str().unwrap_or("");
+                if matches!(st, "completed" | "failed" | "cancelled") {
+                    final_task = t.clone();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            final_task["state"], "completed",
+            "codebase 0-vuln dependency review failed: {final_task}"
+        );
+        let cb_report_id = final_task["reportId"]
+            .as_str()
+            .expect("codebase report must be archived");
+        let cb_stored = core
+            .call("reports.get", json!({ "reportId": cb_report_id }))
+            .await
+            .unwrap();
+        assert_eq!(cb_stored["coverage"]["complete"], false);
+        assert_eq!(
+            cb_stored["metadata"]["dependencyAudit"]["shortCircuited"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn dependency_security_start_batch_shares_osv_query_and_deduplicates_zero_vuln_report() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_repo = init_staged_repo(&repo_dir);
+        std::fs::write(
+            git_repo.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{"name":"demo"},"node_modules/lodash":{"version":"4.17.20","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"}}}"#,
+        )
+        .unwrap();
+        git(&git_repo, &["add", "package-lock.json"]);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        // Mock OSV server controlled by `return_vuln` toggle, counting `/v1/querybatch` calls.
+        let osv_batch_calls = Arc::new(AtomicUsize::new(0));
+        let return_vuln = Arc::new(AtomicBool::new(false));
+        let osv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let osv_addr = osv_listener.local_addr().unwrap();
+        let osv_calls_bg = Arc::clone(&osv_batch_calls);
+        let return_vuln_bg = Arc::clone(&return_vuln);
+        let osv_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = osv_listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&osv_calls_bg);
+                let has_vuln = Arc::clone(&return_vuln_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/v1/querybatch" {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        // Brief delay so sibling batch tasks definitely contend on the shared OnceCell.
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        if has_vuln.load(Ordering::SeqCst) {
+                            json!({ "results": [{ "vulns": [{ "id": "CVE-2021-23337" }] }] })
+                                .to_string()
+                        } else {
+                            json!({ "results": [{}] }).to_string()
+                        }
+                    } else if path == "/v1/vulns/CVE-2021-23337" {
+                        json!({
+                            "id": "CVE-2021-23337",
+                            "summary": "Command Injection in lodash",
+                            "database_specific": { "severity": "HIGH" },
+                            "affected": [{
+                                "package": { "ecosystem": "npm", "name": "lodash" },
+                                "ranges": [{ "events": [{ "introduced": "0" }, { "fixed": "4.17.21" }] }]
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Mock LLM server for the >0-vuln part of the test.
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_calls_bg = Arc::clone(&llm_calls);
+        let llm_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&llm_calls_bg);
+                tokio::spawn(async move {
+                    let _ = read_http_request(&mut sock).await;
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let content = "# 依赖安全审查\n\n确认 `lodash@4.17.20` 存在 CVE-2021-23337。\n\n<!-- collate-findings-v1 {\"summary\":\"发现 lodash 高危漏洞\",\"findings\":[{\"severity\":\"high\",\"confidence\":90,\"path\":\"package-lock.json\",\"title\":\"lodash CVE-2021-23337\",\"evidence\":\"lodash 4.17.20\",\"impact\":\"命令注入\",\"fix\":\"升级到 4.17.21\"}]} -->";
+                    let payload = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": content },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 30, "total_tokens": 80 }
+                    })
+                    .to_string();
+                    let resp = sse_response(&[&payload]);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let saved_profile = creds
+            .save(json!({
+                "name": "BatchDepProfile",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": format!("http://{llm_addr}/v1"),
+                    "model": "model-a",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved_profile["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Arc::new(
+            Executor::new(
+                core.clone(),
+                Arc::clone(&creds),
+                skills,
+                Arc::new(|_| {}),
+                Arc::new(|_| {}),
+            )
+            .with_osv_base_url(format!("http://{osv_addr}")),
+        );
+
+        // 1. 0-vuln batch with 2 models: OSV queried ONCE, LLM called 0 times, BOTH tasks complete, ONLY 1 report archived.
+        let created_zero = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "batch dep audit 0 vuln",
+                "skillId": BUILTIN_DEPENDENCY_SECURITY_SKILL_ID,
+                "targets": [
+                    { "profileId": profile_id, "model": "model-a" },
+                    { "profileId": profile_id, "model": "model-b" }
+                ]
+            }))
+            .unwrap();
+        let zero_ids: Vec<String> = created_zero
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["taskId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(zero_ids.len(), 2);
+
+        for _ in 0..200 {
+            let tasks = executor.tasks(&ws_id).await.unwrap();
+            let done = zero_ids.iter().all(|id| {
+                tasks.as_array().is_some_and(|arr| {
+                    arr.iter().any(|t| {
+                        t["taskId"].as_str() == Some(id.as_str())
+                            && t["state"].as_str() == Some("completed")
+                    })
+                })
+            });
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(osv_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(llm_calls.load(Ordering::SeqCst), 0);
+        let reports_after_zero = core
+            .call("reports.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        assert_eq!(
+            reports_after_zero["items"].as_array().unwrap().len(),
+            1,
+            "0-vuln multi-model batch must archive exactly 1 report instead of N duplicates"
+        );
+
+        // 2. >0-vuln batch with 2 models: OSV queried ONCE (+1 total), BOTH models run independently and archive 2 reports.
+        return_vuln.store(true, Ordering::SeqCst);
+        let created_vuln = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "batch dep audit with vuln",
+                "skillId": BUILTIN_DEPENDENCY_SECURITY_SKILL_ID,
+                "targets": [
+                    { "profileId": profile_id, "model": "model-a" },
+                    { "profileId": profile_id, "model": "model-b" }
+                ]
+            }))
+            .unwrap();
+        let vuln_ids: Vec<String> = created_vuln
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["taskId"].as_str().unwrap().to_string())
+            .collect();
+        for _ in 0..200 {
+            let tasks = executor.tasks(&ws_id).await.unwrap();
+            let done = vuln_ids.iter().all(|id| {
+                tasks.as_array().is_some_and(|arr| {
+                    arr.iter().any(|t| {
+                        t["taskId"].as_str() == Some(id.as_str())
+                            && t["state"].as_str() == Some("completed")
+                    })
+                })
+            });
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            osv_batch_calls.load(Ordering::SeqCst),
+            2,
+            "second batch must also share a single OSV querybatch request"
+        );
+        assert_eq!(llm_calls.load(Ordering::SeqCst), 2);
+        let reports_after_vuln = core
+            .call("reports.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        assert_eq!(
+            reports_after_vuln["items"].as_array().unwrap().len(),
+            3,
+            "1 report from 0-vuln batch + 2 model-specific reports from vuln batch"
+        );
+
+        osv_server.abort();
+        llm_server.abort();
+    }
+
+    #[tokio::test]
+    async fn dependency_security_headless_fast_mode_preserves_osv_summary_table_with_submit_tool() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_repo = init_staged_repo(&repo_dir);
+        std::fs::write(
+            git_repo.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{"name":"demo"},"node_modules/lodash":{"version":"4.17.20","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"}}}"#,
+        )
+        .unwrap();
+        git(&git_repo, &["add", "package-lock.json"]);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        // Mock OSV returning 1 high vulnerability on lodash@4.17.20.
+        let osv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let osv_addr = osv_listener.local_addr().unwrap();
+        let osv_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = osv_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/v1/querybatch" {
+                        json!({ "results": [{ "vulns": [{ "id": "CVE-2021-23337" }] }] })
+                            .to_string()
+                    } else if path == "/v1/vulns/CVE-2021-23337" {
+                        json!({
+                            "id": "CVE-2021-23337",
+                            "summary": "Command Injection in lodash",
+                            "database_specific": { "severity": "HIGH" },
+                            "affected": [{
+                                "package": { "ecosystem": "npm", "name": "lodash" },
+                                "ranges": [{ "events": [{ "introduced": "0" }, { "fixed": "4.17.21" }] }]
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let saw_fast_dep_prompt = Arc::new(AtomicBool::new(false));
+        let saw_flag_bg = Arc::clone(&saw_fast_dep_prompt);
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let saw = Arc::clone(&saw_flag_bg);
+                tokio::spawn(async move {
+                    let req_raw = read_http_request(&mut sock).await;
+                    let body_idx = req_raw.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let parsed: Value =
+                        serde_json::from_str(&req_raw[body_idx..]).unwrap_or(Value::Null);
+                    let sys = parsed["messages"][0]["content"].as_str().unwrap_or("");
+                    if sys.contains("submit_review_result") {
+                        saw.store(true, Ordering::SeqCst);
+                    }
+                    let submit_args = json!({
+                        "summary": "Verified reachable CVE-2021-23337 in lodash@4.17.20.",
+                        "findings": [{
+                            "severity": "high",
+                            "confidence": 92,
+                            "path": "package-lock.json",
+                            "title": "Confirmed Reachable: lodash@4.17.20 (CVE-2021-23337)",
+                            "evidence": "lodash 4.17.20 locked in package-lock.json",
+                            "impact": "Command injection via template API",
+                            "fix": "Upgrade lodash to >= 4.17.21"
+                        }]
+                    })
+                    .to_string();
+                    let payload = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_submit_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_review_result",
+                                        "arguments": submit_args
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 60, "completion_tokens": 40, "total_tokens": 100 }
+                    })
+                    .to_string();
+                    let resp = sse_response(&[&payload]);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        creds
+            .save(json!({
+                "name": "FastDepProfile",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": format!("http://{llm_addr}/v1"),
+                    "model": "mock-fast-dep",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 4,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )
+        .with_osv_base_url(format!("http://{osv_addr}"));
+
+        let out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id,
+                repositories: vec![json!({ "repoId": repo_id })],
+                intent: String::new(),
+                profile_selector: Some("FastDepProfile".into()),
+                model_override: None,
+                skill_id: Some(BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string()),
+                depth: ReviewDepth::Fast,
+                trigger: "hook".into(),
+                save_policy: ReportSavePolicy::Always,
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(15)),
+                persist_progress: false,
+                existing_review_id: None,
+                cancel: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(saw_fast_dep_prompt.load(Ordering::SeqCst));
+        assert_eq!(out.structured.findings.len(), 1);
+        assert!(
+            out.markdown.contains("CVE-2021-23337")
+                && out.markdown.contains("4.17.21")
+                && (out.markdown.contains("依赖漏洞汇总表")
+                    || out.markdown.contains("Dependency Vulnerability Summary")),
+            "Fast mode submit_review_result report must preserve authoritative OSV vulnerability summary table: {}",
+            out.markdown
+        );
+
+        osv_server.abort();
+        llm_server.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_batch_dependency_audit_groups_by_exclusions_and_hands_over_zero_vuln_claim() {
+        let coord = SharedBatchDependencyAudit::new();
+        let g1 = coord.group_for_exclusions(&["b/**".to_string(), "a/**".to_string()]);
+        let g2 = coord.group_for_exclusions(&[
+            "a/**".to_string(),
+            "b/**".to_string(),
+            "a/**".to_string(),
+        ]);
+        let g3 = coord.group_for_exclusions(&["c/**".to_string()]);
+        assert!(Arc::ptr_eq(&g1, &g2));
+        assert!(!Arc::ptr_eq(&g1, &g3));
+
+        // Holder A acquires claim; Waiter B waits; Cancelled Waiter D aborts cleanly.
+        let tok_a = CancellationToken::new();
+        let tok_b = CancellationToken::new();
+        let tok_d = CancellationToken::new();
+        let claim_a = match g1.try_claim_zero_vuln_archive(&tok_a).await.unwrap() {
+            ZeroVulnArchiveDecision::Claimed(c) => c,
+            ZeroVulnArchiveDecision::AlreadyArchived(_) => {
+                panic!("first caller must win archive claim")
+            }
+        };
+
+        let g_b = Arc::clone(&g1);
+        let tok_b_bg = tok_b.clone();
+        let waiter_b =
+            tokio::spawn(async move { g_b.try_claim_zero_vuln_archive(&tok_b_bg).await });
+
+        let g_d = Arc::clone(&g1);
+        let tok_d_bg = tok_d.clone();
+        let waiter_d =
+            tokio::spawn(async move { g_d.try_claim_zero_vuln_archive(&tok_d_bg).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tok_d.cancel();
+        let err_d = waiter_d
+            .await
+            .unwrap()
+            .err()
+            .expect("cancelled waiter must error");
+        assert_eq!(err_d.code, "CANCELLED");
+
+        // Drop Holder A without committing -> Waiter B must automatically take over!
+        drop(claim_a);
+        let claim_b = match waiter_b.await.unwrap().unwrap() {
+            ZeroVulnArchiveDecision::Claimed(c) => c,
+            ZeroVulnArchiveDecision::AlreadyArchived(_) => {
+                panic!("waiter must inherit archive claim after holder drops uncommitted")
+            }
+        };
+        claim_b.mark_archived(Some("rep-group-1".to_string()));
+
+        // Subsequent callers see ARCHIVED with the exact group's reportId and skip duplicate archiving.
+        let next = g1
+            .try_claim_zero_vuln_archive(&CancellationToken::new())
+            .await
+            .unwrap();
+        match next {
+            ZeroVulnArchiveDecision::AlreadyArchived(rid) => {
+                assert_eq!(rid.as_deref(), Some("rep-group-1"));
+            }
+            ZeroVulnArchiveDecision::Claimed(_) => {
+                panic!("subsequent caller must observe AlreadyArchived")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dependency_security_start_batch_isolates_distinct_profile_exclusions() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_repo = init_staged_repo(&repo_dir);
+        std::fs::create_dir_all(git_repo.join("svc_a")).unwrap();
+        std::fs::create_dir_all(git_repo.join("svc_b")).unwrap();
+        std::fs::write(
+            git_repo.join("svc_a/requirements.txt"),
+            "requests==2.32.3\n",
+        )
+        .unwrap();
+        std::fs::write(git_repo.join("svc_b/requirements.txt"), "flask==3.0.3\n").unwrap();
+        git(
+            &git_repo,
+            &["add", "svc_a/requirements.txt", "svc_b/requirements.txt"],
+        );
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let queried_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let osv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let osv_addr = osv_listener.local_addr().unwrap();
+        let bodies_bg = Arc::clone(&queried_bodies);
+        let osv_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = osv_listener.accept().await else {
+                    break;
+                };
+                let bodies = Arc::clone(&bodies_bg);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    bodies.lock().unwrap().push(body_str);
+                    let resp_body = json!({ "results": [{}] }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let profile_a = creds
+            .save(json!({
+                "name": "ExclProfileA",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "model": "model-a",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": ["svc_b/**"],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_b = creds
+            .save(json!({
+                "name": "ExclProfileB",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "model": "model-b",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": ["svc_a/**"],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let pid_a = profile_a["id"].as_str().unwrap().to_string();
+        let pid_b = profile_b["id"].as_str().unwrap().to_string();
+
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let review_events_cb = Arc::clone(&review_events);
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Arc::new(
+            Executor::new(
+                core.clone(),
+                Arc::clone(&creds),
+                skills,
+                Arc::new(move |v| review_events_cb.lock().unwrap().push(v)),
+                Arc::new(|_| {}),
+            )
+            .with_osv_base_url(format!("http://{osv_addr}")),
+        );
+
+        // Two targets share Profile A's exclusions (`svc_b/**`) and one uses Profile B (`svc_a/**`).
+        let created = executor
+            .start_batch(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "distinct exclusions batch audit",
+                "skillId": BUILTIN_DEPENDENCY_SECURITY_SKILL_ID,
+                "targets": [
+                    { "profileId": pid_a, "model": "model-a" },
+                    { "profileId": pid_a, "model": "model-a-2" },
+                    { "profileId": pid_b, "model": "model-b" }
+                ]
+            }))
+            .unwrap();
+        let task_ids: Vec<String> = created
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["taskId"].as_str().unwrap().to_string())
+            .collect();
+        for _ in 0..200 {
+            let done = {
+                let evs = review_events.lock().unwrap();
+                task_ids.iter().all(|id| {
+                    evs.iter().any(|e| {
+                        e["taskId"].as_str() == Some(id.as_str())
+                            && e["state"].as_str() == Some("completed")
+                    })
+                })
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let bodies = queried_bodies.lock().unwrap().clone();
+        assert_eq!(
+            bodies.len(),
+            2,
+            "profiles with different exclusions must not share a single OSV scan (while same-exclusion targets deduplicate): {bodies:?}"
+        );
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.contains("requests") && !b.contains("flask")),
+            "Profile A must scan only svc_a (requests): {bodies:?}"
+        );
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.contains("flask") && !b.contains("requests")),
+            "Profile B must scan only svc_b (flask): {bodies:?}"
+        );
+
+        let reports = core
+            .call("reports.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        assert_eq!(
+            reports["items"].as_array().unwrap().len(),
+            2,
+            "each distinct exclusion scope must archive its own 0-vuln report"
+        );
+
+        // Verify the deduplicated Profile A sibling carries `sharedReportId` pointing to Profile A's
+        // archived report, never Profile B's report.
+        let events = review_events.lock().unwrap().clone();
+        let final_for = |tid: &str| {
+            events
+                .iter()
+                .rev()
+                .find(|e| {
+                    e["taskId"].as_str() == Some(tid) && e["state"].as_str() == Some("completed")
+                })
+                .cloned()
+                .expect("completed event must exist")
+        };
+        let ev_a1 = final_for(&task_ids[0]);
+        let ev_a2 = final_for(&task_ids[1]);
+        let ev_b = final_for(&task_ids[2]);
+        let rep_b = ev_b["reportId"]
+            .as_str()
+            .expect("group B must archive its own report");
+        let (rep_a, shared_a) = match (ev_a1["reportId"].as_str(), ev_a2["reportId"].as_str()) {
+            (Some(r1), None) => (r1, ev_a2["sharedReportId"].as_str()),
+            (None, Some(r2)) => (r2, ev_a1["sharedReportId"].as_str()),
+            other => panic!("expected exactly one archived report in group A, got {other:?}"),
+        };
+        assert_eq!(
+            shared_a,
+            Some(rep_a),
+            "deduplicated sibling must reference its own exclusion group's reportId"
+        );
+        assert_ne!(rep_a, rep_b);
+
+        osv_server.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_dependency_vuln_table_in_archived_report() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let _git_repo = init_staged_repo(&repo_dir);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        // Mock LLM that returns a report without the vulnerability summary table, so we can
+        // verify `resume` re-attaches `dependency_vuln_table` from `ReviewCheckpoint`.
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_server = tokio::spawn(async move {
+            let (mut sock, _) = llm_listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let chunk = json!({
+                "choices": [{
+                    "delta": {
+                        "content": "## 审查结论\n\n已核实 lodash 仅作为传递依赖存在。\n\n## 发现明细\n\n- 传递依赖待升级。\n\n<!-- collate-findings-v1 {\"summary\":\"1 个传递依赖漏洞\",\"findings\":[]} -->"
+                    },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let body = sse_response(&[chunk.as_str()]);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let saved = creds
+            .save(json!({
+                "name": "ResumeDepTableProfile",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": format!("http://{llm_addr}/v1"),
+                    "model": "test-model",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved["id"].as_str().unwrap().to_string();
+
+        let snaps_val = core
+            .call(
+                "snapshot.captureBatch",
+                json!({
+                    "workspaceId": ws_id,
+                    "repositories": [{ "repoId": repo_id, "targetKind": "staged" }],
+                }),
+            )
+            .await
+            .unwrap();
+        let snaps: Vec<Snapshot> = serde_json::from_value(snaps_val).unwrap();
+        let snap_ids: Vec<String> = snaps.iter().map(|s| s.id.clone()).collect();
+        let created = core
+            .call(
+                "reviews.create",
+                json!({
+                    "workspaceId": ws_id,
+                    "snapshotIds": snap_ids,
+                    "intent": "resume dependency vuln table",
+                    "profileId": profile_id,
+                    "policy": { "exclusions": [] },
+                }),
+            )
+            .await
+            .unwrap();
+        let review_id = created["reviewId"].as_str().unwrap().to_string();
+        core.call(
+            "reviews.fail",
+            json!({
+                "reviewId": review_id,
+                "error": collate_error("RATE_LIMITED", "provider.rateLimited", &[]),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let review_events_cb = Arc::clone(&review_events);
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let executor = Arc::new(Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(move |v| review_events_cb.lock().unwrap().push(v)),
+            Arc::new(|_| {}),
+        ));
+
+        let expected_table = "## 依赖漏洞汇总表（OSV.dev 权威清单）\n\n| 包名 | 当前版本 | 漏洞编号 | 公告等级 | 本次变更引入 | 建议修复版本 | 所在锁文件 |\n| :--- | :--- | :--- | :---: | :---: | :--- | :--- |\n| `lodash` | `4.17.20` | `CVE-2021-23337` | HIGH | 是 | `4.17.21` | `repo:package-lock.json` |\n".to_string();
+        executor.save_checkpoint(ReviewCheckpoint {
+            saved_at: Instant::now(),
+            task_id: review_id.clone(),
+            workspace_id: ws_id.clone(),
+            batch_id: None,
+            profile_id: profile_id.clone(),
+            model: "test-model".to_string(),
+            repositories: vec![json!({ "repoId": repo_id })],
+            snapshots: snaps,
+            review_mode: ReviewMode::Staged,
+            ai_locale: Locale::ZhCn,
+            custom_skill: Some((
+                BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
+                dependency_security_skill_name(Locale::ZhCn).to_string(),
+                dependency_security_skill_prompt(Locale::ZhCn).to_string(),
+            )),
+            requirement: dependency_security_skill_prompt(Locale::ZhCn).to_string(),
+            first_turn_json: "{}".to_string(),
+            coverage: Coverage {
+                complete: false,
+                provided: Vec::new(),
+                omitted: Vec::new(),
+                limitations: Vec::new(),
+            },
+            review_target: json!({ "kind": "staged" }),
+            repo_names: HashMap::from([(repo_id.clone(), "repo".to_string())]),
+            repo_sources: HashMap::new(),
+            total_scope_files: 1,
+            total_excluded_files: 0,
+            active_tools: Vec::new(),
+            effective_max_tool_calls: Some(0),
+            tools_enabled: false,
+            diff_cache: Arc::new(Mutex::new(HashMap::new())),
+            context_cache: HashMap::new(),
+            messages: vec![
+                ChatMessage::system("system".to_string()),
+                ChatMessage::user("{}".to_string()),
+            ],
+            seen_tool_calls: HashSet::new(),
+            fetched_diffs: HashSet::new(),
+            read_files: HashMap::new(),
+            limitations: Vec::new(),
+            usage_total: Map::new(),
+            total_calls: 0,
+            elapsed_ms: 50,
+            orchestration: None,
+            orchestration_state: None,
+            pending_batch: None,
+            flags: ReviewLoopFlags::default(),
+            dependency_audit_meta: Some(
+                json!({ "vulnerabilityCount": 1, "shortCircuited": false }),
+            ),
+            dependency_vuln_table: Some(expected_table),
+        });
+
+        executor
+            .resume(json!({ "taskId": review_id }))
+            .await
+            .unwrap();
+
+        for _ in 0..200 {
+            let done = review_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["taskId"] == review_id && e["state"] == "completed");
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let done_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == review_id && e["state"] == "completed")
+            .cloned()
+            .expect("resumed review must complete");
+        let rep_id = done_ev["reportId"].as_str().unwrap();
+        let rep = core
+            .call("reports.get", json!({ "reportId": rep_id }))
+            .await
+            .unwrap();
+        let md = rep["rawMarkdown"].as_str().unwrap();
+        assert!(
+            md.contains("依赖漏洞汇总表（OSV.dev 权威清单）") && md.contains("CVE-2021-23337"),
+            "resumed report must retain dependency_vuln_table from checkpoint: {md}"
+        );
+        assert_eq!(
+            rep["metadata"]["dependencyAudit"]["vulnerabilityCount"],
+            json!(1)
+        );
+
+        llm_server.abort();
+    }
+
+    #[tokio::test]
+    async fn headless_dependency_audit_errors_when_all_lockfiles_fail_to_parse() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_repo = init_staged_repo(&repo_dir);
+        // Corrupt lockfile: 0 public packages extracted due to parse error.
+        std::fs::write(git_repo.join("package-lock.json"), "{ invalid json").unwrap();
+        git(&git_repo, &["add", "package-lock.json"]);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let saved = creds
+            .save(json!({
+                "name": "HeadlessBrokenLockProfile",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "model": "test-model",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved["id"].as_str().unwrap().to_string();
+
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let executor = Arc::new(
+            Executor::new(
+                core.clone(),
+                Arc::clone(&creds),
+                skills,
+                Arc::new(|_| {}),
+                Arc::new(|_| {}),
+            )
+            .with_osv_base_url("http://127.0.0.1:1".to_string()),
+        );
+
+        let err = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id,
+                repositories: vec![json!({ "repoId": repo_id, "targetKind": "staged" })],
+                intent: "hook gate broken lockfile".to_string(),
+                profile_selector: Some(profile_id),
+                model_override: None,
+                skill_id: Some(BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string()),
+                depth: ReviewDepth::Fast,
+                trigger: "hook".to_string(),
+                save_policy: ReportSavePolicy::FailOnly {
+                    fail_on: FailOnThreshold::High,
+                    min_confidence: 0,
+                    touched_paths: None,
+                },
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(10)),
+                persist_progress: false,
+                existing_review_id: None,
+                cancel: None,
+            })
+            .await
+            .expect_err(
+                "broken lockfile with 0 queried packages must not silently pass headless gate",
+            );
+        assert_eq!(err.code, "DEPENDENCY_AUDIT_INCOMPLETE");
+    }
+
+    #[tokio::test]
+    async fn desktop_dependency_review_attaches_authoritative_table_when_model_omits_it() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_repo = init_staged_repo(&repo_dir);
+        std::fs::write(
+            git_repo.join("package-lock.json"),
+            json!({
+                "lockfileVersion": 3,
+                "packages": {
+                    "": { "name": "demo" },
+                    "node_modules/lodash": {
+                        "version": "4.17.20",
+                        "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(&git_repo, &["add", "package-lock.json"]);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        // Mock OSV returning 1 vulnerability for lodash@4.17.20.
+        let osv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let osv_addr = osv_listener.local_addr().unwrap();
+        let osv_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = osv_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/v1/querybatch") {
+                        json!({ "results": [{ "vulns": [{ "id": "GHSA-desk-0001" }] }] })
+                            .to_string()
+                    } else {
+                        json!({
+                            "id": "GHSA-desk-0001",
+                            "aliases": ["CVE-2021-23337"],
+                            "summary": "Command injection in lodash",
+                            "database_specific": { "severity": "HIGH" },
+                            "affected": [{
+                                "package": { "ecosystem": "npm", "name": "lodash" },
+                                "ranges": [{ "type": "SEMVER", "events": [{ "fixed": "4.17.21" }] }]
+                            }]
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Mock LLM that omits the vulnerability summary table in Desktop Deep mode.
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_server = tokio::spawn(async move {
+            let (mut sock, _) = llm_listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let chunk = json!({
+                "choices": [{
+                    "delta": {
+                        "content": "## 审查结论\n\n核实 lodash 存在高危命令注入风险。\n\n## 发现明细\n\n- 升级 lodash 至 4.17.21。\n\n<!-- collate-findings-v1 {\"summary\":\"1 个高危依赖漏洞\",\"findings\":[]} -->"
+                    },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let body = sse_response(&[chunk.as_str()]);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let saved = creds
+            .save(json!({
+                "name": "DesktopDepTableProfile",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": format!("http://{llm_addr}/v1"),
+                    "model": "test-model",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved["id"].as_str().unwrap().to_string();
+
+        let review_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let review_events_cb = Arc::clone(&review_events);
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let executor = Arc::new(
+            Executor::new(
+                core.clone(),
+                Arc::clone(&creds),
+                skills,
+                Arc::new(move |v| review_events_cb.lock().unwrap().push(v)),
+                Arc::new(|_| {}),
+            )
+            .with_osv_base_url(format!("http://{osv_addr}")),
+        );
+
+        let started = executor
+            .start(json!({
+                "workspaceId": ws_id,
+                "repositories": [{ "repoId": repo_id }],
+                "intent": "desktop dependency review fallback table",
+                "profileId": profile_id,
+                "skillId": BUILTIN_DEPENDENCY_SECURITY_SKILL_ID,
+            }))
+            .unwrap();
+        let task_id = started["taskId"].as_str().unwrap().to_string();
+
+        for _ in 0..200 {
+            let done = review_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["taskId"] == task_id && e["state"] == "completed");
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let done_ev = review_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["taskId"] == task_id && e["state"] == "completed")
+            .cloned()
+            .expect("desktop dependency review must complete");
+        let rep_id = done_ev["reportId"].as_str().unwrap();
+        let rep = core
+            .call("reports.get", json!({ "reportId": rep_id }))
+            .await
+            .unwrap();
+        let md = rep["rawMarkdown"].as_str().unwrap();
+        assert!(
+            md.contains("CVE-2021-23337")
+                && md.contains("4.17.21")
+                && (md.contains("依赖漏洞汇总表")
+                    || md.contains("Dependency Vulnerability Summary")),
+            "Desktop dependency review must attach authoritative OSV table when model omits it: {md}"
+        );
+
+        osv_server.abort();
+        llm_server.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_vuln_complete_without_report_propagates_state_changed_error() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let _git_repo = init_staged_repo(&repo_dir);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        let saved = creds
+            .save(json!({
+                "name": "ZeroVulnNoReportConflictProfile",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "model": "test-model",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 0,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+        let profile_id = saved["id"].as_str().unwrap().to_string();
+
+        let created = core
+            .call(
+                "reviews.create",
+                json!({
+                    "workspaceId": ws_id,
+                    "repositories": [{ "repoId": repo_id }],
+                    "intent": "zero vuln completeWithoutReport conflict test",
+                }),
+            )
+            .await
+            .unwrap();
+        let review_id = created["reviewId"].as_str().unwrap().to_string();
+        let version = created["version"].as_u64().unwrap();
+
+        // Cancel the review in SQLite before completeWithoutReport runs, simulating a concurrent
+        // cancellation / version mismatch that makes reviews.completeWithoutReport return STATE_CHANGED.
+        core.call("reviews.cancel", json!({ "reviewId": review_id }))
+            .await
+            .unwrap();
+
+        let skills = Arc::new(SkillStore::new(data_dir));
+        let executor = Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+        let profile = executor.load_profile(&profile_id, None).await.unwrap();
+
+        let running = Arc::new(RunningReview {
+            task: Arc::new(Mutex::new(TaskSnapshot {
+                task_id: review_id.clone(),
+                workspace_id: ws_id.clone(),
+                state: "running".to_string(),
+                batch_id: None,
+                profile_id: Some(profile.id.clone()),
+                model: Some(profile.config.model.clone()),
+                snapshot_ids: None,
+                report_id: None,
+                shared_report_id: None,
+                review_id: Some(review_id.clone()),
+                preview: None,
+                progress: None,
+                error: None,
+                usage: None,
+                tool_calls: None,
+                elapsed_ms: None,
+                resumable: None,
+                orchestration: None,
+            })),
+            cancel: CancellationToken::new(),
+            done_flag: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(Notify::new()),
+            review_id: Arc::new(Mutex::new(Some(review_id.clone()))),
+        });
+
+        let dep_audit = DependencyAuditResult {
+            lockfiles: Vec::new(),
+            skipped_lockfiles: Vec::new(),
+            ecosystem_counts: std::collections::BTreeMap::new(),
+            total_packages: 0,
+            queried_packages: 0,
+            skipped_private_packages: 0,
+            skipped_unpinned_packages: 0,
+            truncated_packages: false,
+            truncated_advisories: false,
+            truncated_advisory_count: 0,
+            failed_advisory_detail_count: 0,
+            pagination_truncated: false,
+            truncated_paths: false,
+            truncated_lockfiles: false,
+            vulnerabilities: Vec::new(),
+            elapsed_ms: 1,
+        };
+
+        let err = executor
+            .finish_zero_vuln_dependency_review(
+                ZeroVulnFinishInput {
+                    task_id: review_id.clone(),
+                    batch_id: None,
+                    repositories: vec![json!({ "repoId": repo_id })],
+                    snapshots: Vec::new(),
+                    profile,
+                    created_review_id: review_id.clone(),
+                    expected_version: version,
+                    review_mode: ReviewMode::Staged,
+                    ai_locale: Locale::En,
+                    custom_skill: None,
+                    coverage: Coverage {
+                        complete: false,
+                        provided: Vec::new(),
+                        omitted: Vec::new(),
+                        limitations: Vec::new(),
+                    },
+                    review_target: Value::Null,
+                    dep_audit,
+                    started_at: Instant::now(),
+                    depth: ReviewDepth::Fast,
+                    trigger: "desktop".to_string(),
+                    save_policy: ReportSavePolicy::Never,
+                    batch_audit_group: None,
+                    headless_out: None,
+                },
+                Arc::clone(&running),
+            )
+            .await
+            .expect_err("reviews.completeWithoutReport failure must propagate instead of silently succeeding");
+        assert_eq!(err.code, "STATE_CHANGED");
+        assert_ne!(
+            running.task.lock().unwrap().state,
+            "completed",
+            "in-memory task state must not be marked completed when DB update failed"
+        );
+        let inspected = core
+            .call("reviews.inspect", json!({ "reviewId": review_id }))
+            .await
+            .unwrap();
+        assert_eq!(inspected["state"].as_str(), Some("cancelled"));
     }
 }

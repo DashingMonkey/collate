@@ -995,6 +995,321 @@ impl Git {
             Ok(preview(&bytes, Some(oid.into()), mode))
         }
     }
+    /// Batch-read raw blob bytes up to `max_bytes` directly from Git object store via
+    /// `git cat-file --batch-check` + `git cat-file --batch`, strictly rejecting symlinks/submodules
+    /// and isolating single-object read failures so healthy blobs in the batch still succeed.
+    /// Results align by index with `items` (`(oid, mode)`).
+    pub fn read_blobs_batch(
+        &self,
+        root: &Path,
+        items: &[(String, String)],
+        max_bytes: usize,
+    ) -> Result<Vec<std::result::Result<Vec<u8>, &'static str>>> {
+        let effective_limit = max_bytes.min(MAX_BLOB);
+        let mut unique: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes_by_oid: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut error_by_oid: HashMap<String, &'static str> = HashMap::new();
+
+        for (oid, mode) in items {
+            if mode == "000000"
+                || oid.bytes().all(|c| c == b'0')
+                || mode == "120000"
+                || mode == "160000"
+                || mode == "040000"
+            {
+                continue;
+            }
+            if valid_oid(oid).is_err() {
+                error_by_oid.insert(oid.clone(), "read_failed");
+                continue;
+            }
+            if seen.insert(oid.clone()) {
+                unique.push(oid.clone());
+            }
+        }
+
+        if !unique.is_empty() {
+            let mut sizes: HashMap<String, usize> = HashMap::new();
+            self.batch_check_group_isolated(
+                root,
+                &unique,
+                effective_limit,
+                &mut sizes,
+                &mut error_by_oid,
+            );
+
+            let readable: Vec<String> = unique
+                .into_iter()
+                .filter(|oid| sizes.contains_key(oid))
+                .collect();
+            const CHUNK_BYTES: usize = 24 * 1024 * 1024;
+            const CHUNK_OBJS: usize = 1000;
+            let mut start = 0;
+            while start < readable.len() {
+                let (mut end, mut acc) = (start, 0usize);
+                while end < readable.len() && end - start < CHUNK_OBJS {
+                    let Some(&size) = sizes.get(&readable[end]) else {
+                        break;
+                    };
+                    if end > start && acc + size > CHUNK_BYTES {
+                        break;
+                    }
+                    acc += size;
+                    end += 1;
+                }
+                let group = &readable[start..end];
+                if group.is_empty() {
+                    break;
+                }
+                self.read_blob_group_isolated(
+                    root,
+                    group,
+                    effective_limit,
+                    &mut bytes_by_oid,
+                    &mut error_by_oid,
+                );
+                start = end;
+            }
+        }
+
+        let mut results = Vec::with_capacity(items.len());
+        for (oid, mode) in items {
+            if mode == "000000" || oid.bytes().all(|c| c == b'0') {
+                results.push(Err("missing"));
+            } else if mode == "120000" {
+                results.push(Err("symlink"));
+            } else if mode == "160000" || mode == "040000" {
+                results.push(Err("not_regular"));
+            } else if let Some(bytes) = bytes_by_oid.get(oid) {
+                results.push(Ok(bytes.clone()));
+            } else if let Some(&reason) = error_by_oid.get(oid) {
+                results.push(Err(reason));
+            } else {
+                results.push(Err("read_failed"));
+            }
+        }
+        Ok(results)
+    }
+
+    fn batch_check_group_isolated(
+        &self,
+        root: &Path,
+        group: &[String],
+        effective_limit: usize,
+        sizes: &mut HashMap<String, usize>,
+        error_by_oid: &mut HashMap<String, &'static str>,
+    ) {
+        if group.is_empty() {
+            return;
+        }
+        let input = group.join("\n") + "\n";
+        let ok_out = self
+            .run(
+                root,
+                &["cat-file", "--batch-check"],
+                Some(input.as_bytes()),
+                false,
+            )
+            .ok()
+            .filter(|out| out.success);
+        let Some(out) = ok_out else {
+            if group.len() == 1 {
+                error_by_oid.insert(group[0].clone(), "read_failed");
+            } else {
+                let mid = group.len() / 2;
+                self.batch_check_group_isolated(
+                    root,
+                    &group[..mid],
+                    effective_limit,
+                    sizes,
+                    error_by_oid,
+                );
+                self.batch_check_group_isolated(
+                    root,
+                    &group[mid..],
+                    effective_limit,
+                    sizes,
+                    error_by_oid,
+                );
+            }
+            return;
+        };
+        let mut parsed_count = 0usize;
+        let mut group_sizes = HashMap::new();
+        let mut group_errors = HashMap::new();
+        for line in out.stdout.split(|c| *c == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            parsed_count += 1;
+            let text = String::from_utf8_lossy(line);
+            let mut parts = text.split(' ');
+            let oid = parts.next().unwrap_or_default();
+            let kind = parts.next().unwrap_or_default();
+            if kind == "missing" {
+                group_errors.insert(oid.to_string(), "missing");
+                continue;
+            }
+            if kind != "blob" {
+                group_errors.insert(oid.to_string(), "not_regular");
+                continue;
+            }
+            let Ok(size) = parts.next().unwrap_or_default().parse::<usize>() else {
+                group_errors.insert(oid.to_string(), "read_failed");
+                continue;
+            };
+            if size > effective_limit {
+                group_errors.insert(oid.to_string(), "size_limit");
+                continue;
+            }
+            group_sizes.insert(oid.to_string(), size);
+        }
+        if parsed_count != group.len() {
+            if group.len() == 1 {
+                error_by_oid.insert(group[0].clone(), "read_failed");
+            } else {
+                let mid = group.len() / 2;
+                self.batch_check_group_isolated(
+                    root,
+                    &group[..mid],
+                    effective_limit,
+                    sizes,
+                    error_by_oid,
+                );
+                self.batch_check_group_isolated(
+                    root,
+                    &group[mid..],
+                    effective_limit,
+                    sizes,
+                    error_by_oid,
+                );
+            }
+            return;
+        }
+        sizes.extend(group_sizes);
+        error_by_oid.extend(group_errors);
+    }
+
+    fn read_blob_chunk_raw(
+        &self,
+        root: &Path,
+        group: &[String],
+        effective_limit: usize,
+    ) -> Result<BlobChunkOutcome> {
+        let input = group.join("\n") + "\n";
+        let out = self.run(
+            root,
+            &["cat-file", "--batch"],
+            Some(input.as_bytes()),
+            false,
+        )?;
+        if !out.success {
+            return Err(git_error(&out.stderr));
+        }
+        let mut chunk_bytes = HashMap::with_capacity(group.len());
+        let mut chunk_errors = HashMap::new();
+        let mut cursor = 0usize;
+        for oid in group {
+            let nl = out.stdout[cursor..]
+                .iter()
+                .position(|c| *c == b'\n')
+                .map(|p| cursor + p)
+                .ok_or_else(|| {
+                    AppError::i18n(
+                        "GIT_PARSE_ERROR",
+                        "git.batchOutputTruncated",
+                        "batch 输出截断",
+                    )
+                })?;
+            let header = String::from_utf8_lossy(&out.stdout[cursor..nl]);
+            let mut parts = header.split(' ');
+            let h_oid = parts.next().unwrap_or_default();
+            let h_type = parts.next().unwrap_or_default();
+            if h_oid == oid && h_type == "missing" {
+                chunk_errors.insert(oid.clone(), "missing");
+                cursor = nl + 1;
+                continue;
+            }
+            let h_size: usize = parts.next().unwrap_or_default().parse().map_err(|_| {
+                AppError::i18n("GIT_PARSE_ERROR", "git.invalidObjectSize", "无效对象大小")
+            })?;
+            if h_oid != oid {
+                return Err(AppError::i18n(
+                    "SNAPSHOT_INCOMPLETE",
+                    "git.batchObjectMismatch",
+                    "batch 对象不匹配",
+                ));
+            }
+            let body = nl + 1;
+            let end_body = body.checked_add(h_size).ok_or_else(|| {
+                AppError::i18n(
+                    "GIT_PARSE_ERROR",
+                    "git.batchContentTruncated",
+                    "batch 内容截断",
+                )
+            })?;
+            if end_body >= out.stdout.len() || out.stdout[end_body] != b'\n' {
+                return Err(AppError::i18n(
+                    "GIT_PARSE_ERROR",
+                    "git.batchContentTruncated",
+                    "batch 内容截断",
+                ));
+            }
+            if h_type != "blob" {
+                chunk_errors.insert(oid.clone(), "not_regular");
+            } else if h_size > effective_limit {
+                chunk_errors.insert(oid.clone(), "size_limit");
+            } else {
+                chunk_bytes.insert(oid.clone(), out.stdout[body..end_body].to_vec());
+            }
+            cursor = end_body + 1;
+        }
+        Ok(BlobChunkOutcome {
+            bytes: chunk_bytes,
+            errors: chunk_errors,
+        })
+    }
+
+    fn read_blob_group_isolated(
+        &self,
+        root: &Path,
+        group: &[String],
+        effective_limit: usize,
+        bytes_by_oid: &mut HashMap<String, Vec<u8>>,
+        error_by_oid: &mut HashMap<String, &'static str>,
+    ) {
+        if group.is_empty() {
+            return;
+        }
+        match self.read_blob_chunk_raw(root, group, effective_limit) {
+            Ok(outcome) => {
+                bytes_by_oid.extend(outcome.bytes);
+                error_by_oid.extend(outcome.errors);
+            }
+            Err(_) => {
+                if group.len() == 1 {
+                    error_by_oid.insert(group[0].clone(), "read_failed");
+                } else {
+                    let mid = group.len() / 2;
+                    self.read_blob_group_isolated(
+                        root,
+                        &group[..mid],
+                        effective_limit,
+                        bytes_by_oid,
+                        error_by_oid,
+                    );
+                    self.read_blob_group_isolated(
+                        root,
+                        &group[mid..],
+                        effective_limit,
+                        bytes_by_oid,
+                        error_by_oid,
+                    );
+                }
+            }
+        }
+    }
     /// Fetch many blobs through `git cat-file --batch` instead of two processes per
     /// object. Items are (oid, mode); results align by index and match `object(persist=true)`.
     pub fn objects_batch(
@@ -1184,6 +1499,33 @@ impl Git {
         }
         let bytes = self.bytes(root, &args)?;
         Ok(parse_ls_tree_z(&bytes))
+    }
+    /// 读取指定路径集合的提交树条目并保留非 blob 类型（gitlink/commit、tree 目录等），
+    /// 以便调用方精确区分 `not_regular`、`symlink` 与 `missing`。
+    pub fn tree_entries_all_for_paths(
+        &self,
+        root: &Path,
+        tree: &str,
+        paths: &[Vec<u8>],
+    ) -> Result<HashMap<Vec<u8>, (String, String, String)>> {
+        valid_oid(tree)?;
+        if paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut args: Vec<OsString> = vec![
+            "ls-tree".into(),
+            "-r".into(),
+            "-t".into(),
+            "-z".into(),
+            tree.into(),
+            "--".into(),
+        ];
+        for path in paths {
+            safe_relative(path)?;
+            args.push(os(path));
+        }
+        let bytes = self.bytes(root, &args)?;
+        Ok(parse_ls_tree_z_all(&bytes))
     }
     /// 在冻结提交树上通过 `git grep -l -I -z -F -i` 多线程检索包含字面量 `query` 的文件路径列表。
     /// 只返回路径名不输出行内容，避免超常见关键词触发 32 MiB stdout 上限，也不受 500 文件截断限制。
@@ -1720,7 +2062,19 @@ impl Git {
     }
 }
 
+struct BlobChunkOutcome {
+    bytes: HashMap<String, Vec<u8>>,
+    errors: HashMap<String, &'static str>,
+}
+
 fn parse_ls_tree_z(bytes: &[u8]) -> HashMap<Vec<u8>, (String, String)> {
+    parse_ls_tree_z_all(bytes)
+        .into_iter()
+        .filter_map(|(path, (oid, mode, kind))| (kind == "blob").then_some((path, (oid, mode))))
+        .collect()
+}
+
+fn parse_ls_tree_z_all(bytes: &[u8]) -> HashMap<Vec<u8>, (String, String, String)> {
     let mut map = HashMap::new();
     for record in bytes.split(|c| *c == 0) {
         if record.is_empty() {
@@ -1734,12 +2088,12 @@ fn parse_ls_tree_z(bytes: &[u8]) -> HashMap<Vec<u8>, (String, String)> {
         let mode = fields.next().unwrap_or_default();
         let kind = fields.next().unwrap_or_default();
         let oid = fields.next().unwrap_or_default();
-        if kind != "blob" || mode.is_empty() || oid.is_empty() {
+        if kind.is_empty() || mode.is_empty() || oid.is_empty() {
             continue;
         }
         map.insert(
             record[tab + 1..].to_vec(),
-            (oid.to_string(), mode.to_string()),
+            (oid.to_string(), mode.to_string(), kind.to_string()),
         );
     }
     map

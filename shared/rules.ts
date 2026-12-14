@@ -1,5 +1,8 @@
 import type { ResolvedLocale } from './i18n';
 
+/** 内置「依赖安全审查」稳定标识（与 Rust `engine/src/dependency_audit/mod.rs` 严格一致）。 */
+export const BUILTIN_DEPENDENCY_SECURITY_SKILL_ID = 'builtin:dependency-security';
+
 /**
  * 内置默认提交规则（中文版，参考 dsh-git-panel，包含完整格式规范与输出示例）。
  * 注意：必须与 core/src/service/persistence.rs 中的 DEFAULT_MESSAGE_RULE_PROMPT 逐字一致，

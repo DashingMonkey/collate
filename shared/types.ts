@@ -226,6 +226,7 @@ export interface Task {
   model?: string;
   version?: number;
   reportId?: string | null;
+  sharedReportId?: string | null;
   reviewId?: string;
   preview?: string;
   progress?: string;
