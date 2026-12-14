@@ -508,10 +508,15 @@ impl Service {
         Ok(json!({"workspaceId":ws,"discovery":discovery.as_ref().ok(),"error":discovery.err()}))
     }
 
-    /// 按仓库路径解析归属工作空间与仓库 ID（供无头 CLI / Hook / MCP 使用）：
-    /// 1. 通过 Git 识别仓库根、`worktree_identity` 与 `common_dir_identity`；
-    /// 2. 优先匹配已关联的活跃用户工作空间（`origin='user' AND forgotten_at IS NULL`，多条按 `updated_at DESC` 取最新）；
-    /// 3. 否则以仓库根目录计算 `root_identity`，新建或恢复为 `origin='cli'` 隐式工作空间（绝不把已遗忘目录复活回主侧栏）。
+    /// 按目录或仓库路径解析归属工作空间与仓库列表（供无头 CLI / Hook / MCP 使用，支持单仓、多仓父目录与无 Git 文件夹）：
+    /// 1. 若路径位于 Git 仓库内：
+    ///    - 优先匹配已包含该仓库（或在其两层发现深度内）的活跃用户工作空间（`origin='user' AND forgotten_at IS NULL`，按 `updated_at DESC` 取最新）；
+    ///    - 其次复用已包含该仓库的活跃 `origin='cli'` 工作空间（避免多仓工作空间下再拆出碎片工作空间）；
+    ///    - 否则以仓库根目录原子新建/恢复 `origin='cli'` 工作空间（绝不把已遗忘目录复活回主侧栏）。
+    /// 2. 若路径不是 Git 仓库（多仓父目录或无 Git 普通文件夹）：
+    ///    - 优先精确命中同根活跃工作空间并轻量同步其子仓库；
+    ///    - 若自身不含子 `.git` 仓库且落在已有活跃用户工作空间内，归属到最深匹配的用户工作空间并返回相对 `subpath`；
+    ///    - 否则以该目录原子新建/恢复 `origin='cli'` 工作空间并自动发现其中 0 / 1 / N 个 Git 仓库。
     fn resolve_workspace_for_path(&self, path: &str) -> Result<Value> {
         let raw_input = Path::new(path);
         let probe = if raw_input.is_file() {
@@ -520,52 +525,214 @@ impl Service {
             raw_input
         };
         let canonical_probe = probe.canonicalize()?;
-        let git = self.git()?;
-        let (paths, _format) = git.identity(&canonical_probe)?;
-        let worktree_identity = digest(&raw(paths.root.as_os_str()));
-        let common_dir_identity = digest(&raw(paths.common_dir.as_os_str()));
+        if !canonical_probe.is_dir() {
+            return Err(invalid_i18n("workspace.selectDirectory", "请选择目录"));
+        }
 
-        let matched_user_ws: Option<(String, String)> = self
+        let git_identity = self.git_optional().and_then(|git| {
+            git.identity(&canonical_probe)
+                .ok()
+                .map(|(paths, _)| (git, paths))
+        });
+
+        if let Some((git, paths)) = git_identity {
+            let worktree_identity = digest(&raw(paths.root.as_os_str()));
+            let common_dir_identity = digest(&raw(paths.common_dir.as_os_str()));
+
+            // 1. 优先命中活跃用户工作空间（已登记或处于其两层自动发现范围内，按 updated_at DESC 取最新）。
+            if let Some((ws_id, repo_id)) = self.find_active_workspace_for_git_repo(
+                "user",
+                &git,
+                &paths.root,
+                &worktree_identity,
+            )? {
+                return self.build_resolved_workspace_payload(
+                    &ws_id,
+                    "user",
+                    false,
+                    Some((repo_id, paths.root, worktree_identity, common_dir_identity)),
+                    None,
+                );
+            }
+
+            // 2. 若已存在包含该仓库的活跃 CLI 工作空间（如此前按多仓父目录创建），直接归并复用。
+            if let Some((ws_id, repo_id)) = self.find_active_workspace_for_git_repo(
+                "cli",
+                &git,
+                &paths.root,
+                &worktree_identity,
+            )? {
+                return self.build_resolved_workspace_payload(
+                    &ws_id,
+                    "cli",
+                    false,
+                    Some((repo_id, paths.root, worktree_identity, common_dir_identity)),
+                    None,
+                );
+            }
+
+            // 3. 兜底以仓库根目录原子新建/恢复 `origin='cli'` 工作空间。
+            let (ws_id, origin, created) = self.upsert_cli_workspace(&paths.root)?;
+            let repo_id = self
+                .register_repository(&ws_id, &git, &paths.root, &paths.root, 0)?
+                .ok_or_else(|| {
+                    AppError::i18n(
+                        "NOT_A_REPOSITORY",
+                        "git.notRepository",
+                        "所选路径不是有效的 Git 仓库",
+                    )
+                })?;
+            return self.build_resolved_workspace_payload(
+                &ws_id,
+                &origin,
+                created,
+                Some((repo_id, paths.root, worktree_identity, common_dir_identity)),
+                None,
+            );
+        }
+
+        // 非 Git 路径：可能是多仓父目录，或无 Git 普通文件夹。
+        let root_raw = raw(canonical_probe.as_os_str());
+        let root_identity = digest(&root_raw);
+
+        // 1. 精确命中活跃工作空间根路径。
+        let exact_active: Option<(String, String)> = self
             .store
             .db
             .query_row(
-                "SELECT w.id, r.id \
-                 FROM repositories r \
-                 JOIN workspace_repositories wr ON wr.repo_id = r.id \
-                 JOIN workspaces w ON w.id = wr.workspace_id \
-                 WHERE r.worktree_identity = ?1 \
-                   AND w.origin = 'user' \
-                   AND w.forgotten_at IS NULL \
-                 ORDER BY w.updated_at DESC, w.id DESC \
-                 LIMIT 1",
-                [&worktree_identity],
+                "SELECT id, origin FROM workspaces WHERE root_identity=?1 AND forgotten_at IS NULL LIMIT 1",
+                [&root_identity],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-
-        if let Some((ws_id, repo_id)) = matched_user_ws {
-            return Ok(json!({
-                "workspaceId": ws_id,
-                "repoId": repo_id,
-                "origin": "user",
-                "created": false,
-                "repoRoot": display_path(&paths.root),
-                "worktreeIdentity": worktree_identity,
-                "commonDirIdentity": common_dir_identity,
-            }));
+        if let Some((ws_id, origin)) = exact_active {
+            return self.build_resolved_workspace_payload(&ws_id, &origin, false, None, None);
         }
 
-        let root_raw = raw(paths.root.as_os_str());
+        // 2. 若自身不直接包含子 `.git` 仓库，检查是否属于某个活跃用户工作空间下的普通子目录。
+        if !directory_has_child_git_repo(&canonical_probe) {
+            let mut stmt = self.store.db.prepare(
+                "SELECT id, root_path_bytes FROM workspaces \
+                 WHERE origin='user' AND forgotten_at IS NULL \
+                 ORDER BY updated_at DESC, id DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut best: Option<(usize, String, String)> = None;
+            for (ws_id, root_bytes) in rows {
+                let Ok(ws_root) = PathBuf::from(os(&root_bytes)).canonicalize() else {
+                    continue;
+                };
+                if canonical_probe == ws_root || !canonical_probe.starts_with(&ws_root) {
+                    continue;
+                }
+                let Ok(rel) = canonical_probe.strip_prefix(&ws_root) else {
+                    continue;
+                };
+                let subpath = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string();
+                if subpath.is_empty() {
+                    continue;
+                }
+                let depth = ws_root.components().count();
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_depth, _, _)| depth > *best_depth)
+                {
+                    best = Some((depth, ws_id, subpath));
+                }
+            }
+            if let Some((_, ws_id, subpath)) = best {
+                return self.build_resolved_workspace_payload(
+                    &ws_id,
+                    "user",
+                    false,
+                    None,
+                    Some(subpath),
+                );
+            }
+        }
+
+        // 3. 原子新建/恢复以该目录为根的 `origin='cli'` 工作空间（支持 0 仓文件夹与多仓父目录）。
+        let (ws_id, origin, created) = self.upsert_cli_workspace(&canonical_probe)?;
+        self.build_resolved_workspace_payload(&ws_id, &origin, created, None, None)
+    }
+
+    fn find_active_workspace_for_git_repo(
+        &self,
+        origin_filter: &str,
+        git: &Git,
+        repo_root: &Path,
+        worktree_identity: &str,
+    ) -> Result<Option<(String, String)>> {
+        let mut stmt = self.store.db.prepare(
+            "SELECT w.id, w.root_path_bytes, \
+                    (SELECT r.id FROM repositories r \
+                     JOIN workspace_repositories wr ON wr.repo_id = r.id \
+                     WHERE wr.workspace_id = w.id AND r.worktree_identity = ?1 \
+                     LIMIT 1) AS matched_repo_id \
+             FROM workspaces w \
+             WHERE w.origin = ?2 AND w.forgotten_at IS NULL \
+             ORDER BY w.updated_at DESC, w.id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![worktree_identity, origin_filter], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        for (ws_id, root_bytes, matched_repo_id) in rows {
+            if let Some(repo_id) = matched_repo_id {
+                return Ok(Some((ws_id, repo_id)));
+            }
+            let Ok(ws_root) = PathBuf::from(os(&root_bytes)).canonicalize() else {
+                continue;
+            };
+            if repo_root.starts_with(&ws_root) && within_default_scan_depth(&ws_root, repo_root) {
+                let next_order: usize = self
+                    .store
+                    .db
+                    .query_row(
+                        "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM workspace_repositories WHERE workspace_id=?1",
+                        [&ws_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                if let Ok(Some(repo_id)) =
+                    self.register_repository(&ws_id, git, &ws_root, repo_root, next_order)
+                {
+                    return Ok(Some((ws_id, repo_id)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn upsert_cli_workspace(&self, root: &Path) -> Result<(String, String, bool)> {
+        let root_raw = raw(root.as_os_str());
         let root_identity = digest(&root_raw);
         let t = now();
-        let name = paths
-            .root
+        let name = root
             .file_name()
-            .unwrap_or(paths.root.as_os_str())
+            .unwrap_or(root.as_os_str())
             .to_string_lossy()
             .into_owned();
         let new_ws = id();
-        // 使用单条原子 UPSERT，避免多进程（Hook + MCP / 并发 CLI）同时首次解析同一仓库时撞 UNIQUE(root_identity)。
+        // 使用单条原子 UPSERT，避免多进程（Hook + MCP / 并发 CLI）同时首次解析同一目录时撞 UNIQUE(root_identity)。
         let (ws_id, origin): (String, String) = self.store.db.query_row(
             "INSERT INTO workspaces (id,display_name,root_display_path,root_path_bytes,root_identity,origin,created_at,updated_at) \
              VALUES (?1,?2,?3,?4,?5,'cli',?6,?6) \
@@ -577,28 +744,66 @@ impl Service {
                availability='available', \
                updated_at=excluded.updated_at \
              RETURNING id, origin",
-            params![&new_ws, &name, display_path(&paths.root), &root_raw, &root_identity, &t],
+            params![&new_ws, &name, display_path(root), &root_raw, &root_identity, &t],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let created = ws_id == new_ws;
+        Ok((ws_id, origin, created))
+    }
 
-        let repo_id = self
-            .register_repository(&ws_id, &git, &paths.root, &paths.root, 0)?
-            .ok_or_else(|| {
-                AppError::i18n(
-                    "NOT_A_REPOSITORY",
-                    "git.notRepository",
-                    "所选路径不是有效的 Git 仓库",
-                )
-            })?;
+    fn build_resolved_workspace_payload(
+        &self,
+        ws_id: &str,
+        origin: &str,
+        created: bool,
+        focused_repo: Option<(String, PathBuf, String, String)>,
+        subpath: Option<String>,
+    ) -> Result<Value> {
+        let ws_root = self.workspace_root(ws_id)?;
+        let ws_name = self.workspace_display_name(ws_id)?;
+        let repos = self.repositories(ws_id)?;
+        let kind = if focused_repo.is_some() {
+            "repository"
+        } else if subpath.is_some() || repos.is_empty() {
+            "folder"
+        } else if repos.len() > 1 {
+            "multi-repo"
+        } else {
+            "workspace"
+        };
+        let repos_json: Vec<Value> = repos
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "displayName": r.display_name,
+                    "rootDisplayPath": r.root_display_path,
+                    "commonDirIdentity": r.common_directory_identity,
+                })
+            })
+            .collect();
+        let (repo_id, repo_root, worktree_identity, common_dir_identity) = match focused_repo {
+            Some((rid, rroot, wt, cd)) => (
+                json!(rid),
+                json!(display_path(&rroot)),
+                json!(wt),
+                json!(cd),
+            ),
+            None => (Value::Null, Value::Null, Value::Null, Value::Null),
+        };
         Ok(json!({
             "workspaceId": ws_id,
-            "repoId": repo_id,
+            "workspaceRoot": display_path(&ws_root),
+            "workspaceName": ws_name,
             "origin": origin,
             "created": created,
-            "repoRoot": display_path(&paths.root),
+            "kind": kind,
+            "repoId": repo_id,
+            "repoRoot": repo_root,
             "worktreeIdentity": worktree_identity,
             "commonDirIdentity": common_dir_identity,
+            "subpath": subpath,
+            "repositories": repos_json,
         }))
     }
 
@@ -2219,7 +2424,7 @@ fn path_has_heavy_cache_dir(full_path: &Path, rel_path: &Path) -> bool {
         && fs::symlink_metadata(full_path).is_ok_and(|meta| meta.is_dir())
 }
 
-fn should_skip_scan_dir(name: &std::ffi::OsStr) -> bool {
+pub fn should_skip_scan_dir(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
     text.starts_with('.')
         || SKIP_SCAN_DIRS
@@ -2236,6 +2441,25 @@ fn within_default_scan_depth(ws_root: &Path, repo_root: &Path) -> bool {
         && repo_root
             .file_name()
             .is_some_and(|name| !should_skip_scan_dir(name))
+}
+
+/// 快速判断目录的直接子目录中是否存在 `.git` 仓库（用于识别多仓父工作空间，避免误并入上层目录）。
+fn directory_has_child_git_repo(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if !ty.is_dir() || ty.is_symlink() || should_skip_scan_dir(&entry.file_name()) {
+            continue;
+        }
+        if entry.path().join(".git").exists() {
+            return true;
+        }
+    }
+    false
 }
 
 /// 仅当路径明确不存在或类型失效时返回 true；权限拒绝或临时 I/O 错误返回 false，避免误删。

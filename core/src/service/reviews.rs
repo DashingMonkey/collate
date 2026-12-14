@@ -828,6 +828,8 @@ impl Service {
                     .optional()?;
                 let context_val: Value = serde_json::from_str(&row.context)?;
                 let repo_identities = self.review_repo_common_identities(review, &context_val)?;
+                let workspace_scope_paths =
+                    self.review_workspace_scope_paths(review, &row.ws, &context_val)?;
                 Ok(json!({
                     "taskId": review,
                     "workspaceId": row.ws,
@@ -838,6 +840,7 @@ impl Service {
                     "error": row.error.map(|s| serde_json::from_str::<Value>(&s)).transpose()?,
                     "snapshotIds": ids,
                     "repositoryIdentities": repo_identities,
+                    "workspaceScopePaths": workspace_scope_paths,
                     "reportId": report,
                     "createdAt": row.created,
                     "ownerSession": row.owner_session,
@@ -1134,16 +1137,14 @@ impl Service {
             _ => Err(invalid("review method")),
         }
     }
-    /// 收集一次审查会话实际涉及的全部仓库 `common_dir_identity`：
+    /// 收集一次审查会话实际涉及的全部 `repo_id`：
     /// - 有快照审查：取 `review_snapshots`（审查目标仓）∪ `context_evidence`（实际读取过上下文的仓库）；
     /// - 无快照审查（codebase 模式）：取 `context.repositories` ∪ `context_evidence`。
-    ///
-    /// 对无法映射到 `repositories` 表的目标（如非 Git 目录审查）使用 `__NON_GIT__:<id>` 占位，确保单仓授权校验绝不会误放行。
-    fn review_repo_common_identities(
+    fn review_involved_repo_ids(
         &self,
         review_id: &str,
         context_val: &Value,
-    ) -> Result<Vec<String>> {
+    ) -> Result<std::collections::BTreeSet<String>> {
         let mut repo_ids = std::collections::BTreeSet::new();
         {
             let mut stmt = self
@@ -1180,6 +1181,17 @@ impl Service {
                 repo_ids.insert(row?);
             }
         }
+        Ok(repo_ids)
+    }
+
+    /// 收集一次审查会话实际涉及的全部仓库 `common_dir_identity`。
+    /// 对无法映射到 `repositories` 表的目标（如非 Git 目录审查）使用 `__NON_GIT__:<id>` 占位，确保单仓授权校验绝不会误放行。
+    fn review_repo_common_identities(
+        &self,
+        review_id: &str,
+        context_val: &Value,
+    ) -> Result<Vec<String>> {
+        let repo_ids = self.review_involved_repo_ids(review_id, context_val)?;
         let mut identities = std::collections::BTreeSet::new();
         for repo_id in repo_ids {
             let ident: Option<String> = self
@@ -1194,6 +1206,110 @@ impl Service {
             identities.insert(ident.unwrap_or_else(|| format!("__NON_GIT__:{repo_id}")));
         }
         Ok(identities.into_iter().collect())
+    }
+
+    /// 计算审查会话相对于所属工作空间根目录的严格范围路径集合（用于 MCP 子目录级授权隔离）：
+    /// - 普通文件夹审查（`targetKind == "workspace"`）：要求 `paths` 非空且并入实际读取的 `context_evidence` 路径；
+    /// - Git 仓库审查：将每个涉及仓库的物理根目录映射为相对工作空间根的路径；
+    /// - 若覆盖整个工作空间（`paths` 为空、仓库根等于工作空间根）、涉及工作空间外仓库或无法确定边界，返回 `Ok(None)`（fail-closed）。
+    fn review_workspace_scope_paths(
+        &self,
+        review_id: &str,
+        ws_id: &str,
+        context_val: &Value,
+    ) -> Result<Option<Vec<String>>> {
+        let repo_ids = self.review_involved_repo_ids(review_id, context_val)?;
+        if repo_ids.is_empty() {
+            return Ok(None);
+        }
+        let Ok(ws_root) = self.workspace_root(ws_id) else {
+            return Ok(None);
+        };
+        let ws_root_canon = ws_root.canonicalize().ok();
+        let context_repos = context_val.get("repositories").and_then(Value::as_array);
+        let mut scope_paths = std::collections::BTreeSet::new();
+
+        for repo_id in repo_ids {
+            let ws_scope = if repo_id == ws_id {
+                context_repos.and_then(|arr| {
+                    arr.iter().find(|entry| {
+                        entry.get("repoId").and_then(Value::as_str) == Some(ws_id)
+                            && entry.get("targetKind").and_then(Value::as_str) == Some("workspace")
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(scope) = ws_scope {
+                let prefixes = scope_dir_prefixes(scope);
+                if prefixes.is_empty() {
+                    return Ok(None);
+                }
+                for prefix in prefixes {
+                    let norm = prefix.replace('\\', "/").trim_matches('/').to_string();
+                    if norm.is_empty() {
+                        return Ok(None);
+                    }
+                    scope_paths.insert(norm);
+                }
+                let mut stmt = self.store.db.prepare(
+                    "SELECT DISTINCT path_key FROM context_evidence WHERE review_id=?1 AND repo_id=?2",
+                )?;
+                let keys = stmt
+                    .query_map(params![review_id, ws_id], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for path_key in keys {
+                    let Ok(raw_path) = self.store.path(ws_id, &path_key) else {
+                        return Ok(None);
+                    };
+                    let norm = String::from_utf8_lossy(&raw_path)
+                        .replace('\\', "/")
+                        .trim_matches('/')
+                        .to_string();
+                    if norm.is_empty() {
+                        return Ok(None);
+                    }
+                    scope_paths.insert(norm);
+                }
+            } else {
+                let Ok(repo_paths) = Git::paths(&self.store, &repo_id) else {
+                    return Ok(None);
+                };
+                let rel_opt = repo_paths
+                    .root
+                    .canonicalize()
+                    .ok()
+                    .and_then(|rc| {
+                        ws_root_canon
+                            .as_ref()
+                            .and_then(|wc| rc.strip_prefix(wc).ok().map(PathBuf::from))
+                    })
+                    .or_else(|| {
+                        repo_paths
+                            .root
+                            .strip_prefix(&ws_root)
+                            .ok()
+                            .map(PathBuf::from)
+                    });
+                let Some(rel) = rel_opt else {
+                    return Ok(None);
+                };
+                let norm = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string();
+                if norm.is_empty() {
+                    return Ok(None);
+                }
+                scope_paths.insert(norm);
+            }
+        }
+        if scope_paths.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(scope_paths.into_iter().collect()))
+        }
     }
 
     pub(super) fn report_method(&self, method: &str, p: &Value) -> Result<Value> {
@@ -1214,16 +1330,20 @@ impl Service {
                 let common_dir_filter = optional_string(p, "commonDirIdentity")
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let workspace_subpath_filter = optional_string(p, "workspaceSubpath")
+                    .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
+                    .filter(|s| !s.is_empty());
                 let limit = p
                     .get("limit")
                     .and_then(Value::as_u64)
                     .map(|n| n.clamp(1, 100) as usize)
                     .unwrap_or(100);
-                let sql_limit: i64 = if common_dir_filter.is_some() {
-                    -1
-                } else {
-                    (limit + 1) as i64
-                };
+                let sql_limit: i64 =
+                    if common_dir_filter.is_some() || workspace_subpath_filter.is_some() {
+                        -1
+                    } else {
+                        (limit + 1) as i64
+                    };
                 let mut stmt = self.store.db.prepare(
                     "SELECT r.id,r.review_id,r.created_at,r.coverage_json,r.metadata_json,s.workspace_id,r.trigger,s.context_manifest_json \
                      FROM reports r JOIN review_sessions s ON s.id=r.review_id \
@@ -1257,12 +1377,27 @@ impl Service {
                 let mut reports = Vec::new();
                 for row in rows {
                     let (id, review, time, coverage, metadata, ws, trigger, context_str) = row?;
-                    if let Some(required_ident) = common_dir_filter {
+                    if common_dir_filter.is_some() || workspace_subpath_filter.is_some() {
                         let ctx_val: Value =
                             serde_json::from_str(&context_str).unwrap_or(Value::Null);
-                        let idents = self.review_repo_common_identities(&review, &ctx_val)?;
-                        if idents.len() != 1 || idents[0] != required_ident {
-                            continue;
+                        if let Some(required_ident) = common_dir_filter {
+                            let idents = self.review_repo_common_identities(&review, &ctx_val)?;
+                            if idents.len() != 1 || idents[0] != required_ident {
+                                continue;
+                            }
+                        }
+                        if let Some(ref required_subpath) = workspace_subpath_filter {
+                            let scope_paths =
+                                self.review_workspace_scope_paths(&review, &ws, &ctx_val)?;
+                            let within = scope_paths.as_ref().is_some_and(|paths| {
+                                !paths.is_empty()
+                                    && paths
+                                        .iter()
+                                        .all(|p| rel_matches_excluded_subdir(p, required_subpath))
+                            });
+                            if !within {
+                                continue;
+                            }
                         }
                     }
                     reports.push(json!({"id":id,"reviewId":review,"createdAt":time,"workspaceId":ws,"trigger":trigger,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":serde_json::from_str::<Value>(&metadata)?}));
@@ -1349,7 +1484,7 @@ impl Service {
                 } else {
                     None
                 };
-                let mut out = json!({"id":report,"reviewId":review,"rawMarkdown":markdown,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":metadata_val,"trigger":trigger,"createdAt":time,"snapshots":snaps,"workspaceId":task["workspaceId"],"repositoryIdentities":task["repositoryIdentities"]});
+                let mut out = json!({"id":report,"reviewId":review,"rawMarkdown":markdown,"coverage":serde_json::from_str::<Value>(&coverage)?,"metadata":metadata_val,"trigger":trigger,"createdAt":time,"snapshots":snaps,"workspaceId":task["workspaceId"],"repositoryIdentities":task["repositoryIdentities"],"workspaceScopePaths":task["workspaceScopePaths"]});
                 if let (Some(siblings), Some(obj)) = (batch_reports, out.as_object_mut()) {
                     obj.insert("batchReports".to_string(), Value::Array(siblings));
                 }

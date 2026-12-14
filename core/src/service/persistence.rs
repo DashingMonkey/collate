@@ -153,11 +153,13 @@ impl Service {
             .as_array()
             .filter(|a| !a.is_empty() && a.len() <= 100)
             .ok_or_else(|| invalid("repositories"))?;
+        let skip_empty = p.get("skipEmpty").and_then(Value::as_bool).unwrap_or(false);
         let git = self.git()?;
         let mut snapshots = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut total = 0usize;
         let mut batch_kind: Option<String> = None;
+        let mut last_empty_err: Option<AppError> = None;
         for input in requested {
             let repo = string(input, "repoId")?;
             if !seen.insert(repo) {
@@ -208,15 +210,20 @@ impl Service {
                     .get("includeUntracked")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let snap = self.capture_working_tree_snapshot(
+                match self.capture_working_tree_snapshot(
                     &git,
                     descriptor,
                     include_untracked,
                     only_paths.as_ref(),
                     &exclusions,
                     &mut total,
-                )?;
-                snapshots.push(snap);
+                ) {
+                    Ok(snap) => snapshots.push(snap),
+                    Err(e) if skip_empty && is_empty_snapshot_error(&e) => {
+                        last_empty_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
                 continue;
             }
             if resolved_kind == "range" {
@@ -230,7 +237,7 @@ impl Service {
                     .get("includeUntracked")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let snap = self.capture_range_snapshot(
+                match self.capture_range_snapshot(
                     &git,
                     descriptor,
                     base_ref,
@@ -239,48 +246,52 @@ impl Service {
                     only_paths.as_ref(),
                     &exclusions,
                     &mut total,
-                )?;
-                snapshots.push(snap);
+                ) {
+                    Ok(snap) => snapshots.push(snap),
+                    Err(e) if skip_empty && is_empty_snapshot_error(&e) => {
+                        last_empty_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
                 continue;
             }
 
             let is_commit = resolved_kind == "commit";
             let paths = git.validate_identity(&self.store, repo)?;
-            let (head_oid, tree, branch_ref, changes, commit_oid, commit_subject, expected_check) =
-                if is_commit {
-                    let raw_commit = requested_commit.ok_or_else(|| invalid("commitOid"))?;
-                    valid_oid(raw_commit)?;
-                    let verified_commit = git.text(
-                        &paths.root,
-                        &["rev-parse", "--verify", &format!("{raw_commit}^{{commit}}")],
-                    )?;
-                    let commit_tree = git.text(
-                        &paths.root,
-                        &[
-                            "rev-parse",
-                            "--verify",
-                            &format!("{verified_commit}^{{tree}}"),
-                        ],
-                    )?;
-                    let parent = match git.optional(
-                        &paths.root,
-                        &["rev-parse", "--verify", &format!("{verified_commit}^1")],
-                    ) {
-                        Some(p) => p,
-                        None => git.empty_tree(&paths.root)?,
-                    };
-                    let subject = git
-                        .optional(&paths.root, &["log", "-1", "--format=%s", &verified_commit])
-                        .unwrap_or_default();
-                    let changes = git.changes(&paths.root, &parent, &verified_commit)?;
-                    if changes.is_empty() {
-                        return Err(AppError::i18n(
-                            "EMPTY_COMMIT",
-                            "snapshot.emptyCommit",
-                            "所选提交没有文件变更",
-                        ));
-                    }
-                    (
+            let captured = if is_commit {
+                let raw_commit = requested_commit.ok_or_else(|| invalid("commitOid"))?;
+                valid_oid(raw_commit)?;
+                let verified_commit = git.text(
+                    &paths.root,
+                    &["rev-parse", "--verify", &format!("{raw_commit}^{{commit}}")],
+                )?;
+                let commit_tree = git.text(
+                    &paths.root,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        &format!("{verified_commit}^{{tree}}"),
+                    ],
+                )?;
+                let parent = match git.optional(
+                    &paths.root,
+                    &["rev-parse", "--verify", &format!("{verified_commit}^1")],
+                ) {
+                    Some(p) => p,
+                    None => git.empty_tree(&paths.root)?,
+                };
+                let subject = git
+                    .optional(&paths.root, &["log", "-1", "--format=%s", &verified_commit])
+                    .unwrap_or_default();
+                let changes = git.changes(&paths.root, &parent, &verified_commit)?;
+                if changes.is_empty() {
+                    Err(AppError::i18n(
+                        "EMPTY_COMMIT",
+                        "snapshot.emptyCommit",
+                        "所选提交没有文件变更",
+                    ))
+                } else {
+                    Ok((
                         Some(verified_commit.clone()),
                         commit_tree,
                         None,
@@ -288,39 +299,49 @@ impl Service {
                         Some(verified_commit),
                         Some(subject),
                         None,
-                    )
-                } else {
-                    self.with_repo_index_lock(repo, || {
-                        let status = git.status(&self.store, repo, self.session(), 0)?;
-                        let tree = status.expected.index_tree_oid.clone().ok_or_else(|| {
-                            AppError::i18n(
-                                "INDEX_CONFLICT",
-                                "snapshot.indexConflictCapture",
-                                "暂存区存在冲突，请在外部工具解决",
-                            )
-                        })?;
-                        let base = match status.expected.head_oid.clone() {
-                            Some(h) => h,
-                            None => git.empty_tree(&paths.root)?,
-                        };
-                        let changes = git.changes(&paths.root, &base, &tree)?;
-                        if changes.is_empty() {
-                            return Err(AppError::i18n(
-                                "EMPTY_INDEX",
-                                "snapshot.emptyIndex",
-                                "仓库没有暂存改动",
-                            ));
-                        }
-                        Ok((
-                            status.expected.head_oid.clone(),
-                            tree,
-                            status.expected.branch_ref.clone(),
-                            changes,
-                            None,
-                            None,
-                            Some(status.expected),
-                        ))
-                    })?
+                    ))
+                }
+            } else {
+                self.with_repo_index_lock(repo, || {
+                    let status = git.status(&self.store, repo, self.session(), 0)?;
+                    let tree = status.expected.index_tree_oid.clone().ok_or_else(|| {
+                        AppError::i18n(
+                            "INDEX_CONFLICT",
+                            "snapshot.indexConflictCapture",
+                            "暂存区存在冲突，请在外部工具解决",
+                        )
+                    })?;
+                    let base = match status.expected.head_oid.clone() {
+                        Some(h) => h,
+                        None => git.empty_tree(&paths.root)?,
+                    };
+                    let changes = git.changes(&paths.root, &base, &tree)?;
+                    if changes.is_empty() {
+                        return Err(AppError::i18n(
+                            "EMPTY_INDEX",
+                            "snapshot.emptyIndex",
+                            "仓库没有暂存改动",
+                        ));
+                    }
+                    Ok((
+                        status.expected.head_oid.clone(),
+                        tree,
+                        status.expected.branch_ref.clone(),
+                        changes,
+                        None,
+                        None,
+                        Some(status.expected),
+                    ))
+                })
+            };
+            let (head_oid, tree, branch_ref, changes, commit_oid, commit_subject, expected_check) =
+                match captured {
+                    Ok(v) => v,
+                    Err(e) if skip_empty && is_empty_snapshot_error(&e) => {
+                        last_empty_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 };
             if changes.len() > 2000 {
                 return Err(AppError::i18n(
@@ -432,6 +453,15 @@ impl Service {
                 base_ref: None,
                 merge_base_oid: None,
             });
+        }
+        if snapshots.is_empty() {
+            return Err(last_empty_err.unwrap_or_else(|| {
+                AppError::i18n(
+                    "EMPTY_WORKING_TREE",
+                    "snapshot.emptyWorkingTree",
+                    "工作区没有未提交改动",
+                )
+            }));
         }
         for snapshot in &snapshots {
             if snapshot.target_kind.as_deref() != Some("staged") {
@@ -1490,6 +1520,20 @@ fn parse_optional_exclusions(raw: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn path_matches_filter_set(norm: &str, set: &std::collections::HashSet<String>) -> bool {
+    if set.contains(norm) {
+        return true;
+    }
+    let mut end = norm.len();
+    while let Some(idx) = norm[..end].rfind('/') {
+        if set.contains(&norm[..idx]) {
+            return true;
+        }
+        end = idx;
+    }
+    false
+}
+
 fn path_filter_allows(
     only_paths: Option<&std::collections::HashSet<String>>,
     path: &[u8],
@@ -1499,12 +1543,12 @@ fn path_filter_allows(
         return true;
     };
     let norm = normalize_filter_path(&String::from_utf8_lossy(path));
-    if set.contains(&norm) {
+    if path_matches_filter_set(&norm, set) {
         return true;
     }
     if let Some(op) = old_path {
         let norm_old = normalize_filter_path(&String::from_utf8_lossy(op));
-        if set.contains(&norm_old) {
+        if path_matches_filter_set(&norm_old, set) {
             return true;
         }
     }
@@ -1744,4 +1788,11 @@ fn read_disk_content_for_snapshot(
         Err(e) => return Err(e),
     };
     Ok(Some(store.put_blob(&bytes, None, mode)?))
+}
+
+fn is_empty_snapshot_error(err: &AppError) -> bool {
+    matches!(
+        err.code.as_str(),
+        "EMPTY_WORKING_TREE" | "EMPTY_INDEX" | "EMPTY_RANGE" | "EMPTY_COMMIT"
+    )
 }

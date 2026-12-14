@@ -1,11 +1,13 @@
 use crate::{
     cmd_trust::is_repo_trusted,
-    format::{OutputFormat, render_empty_sarif, render_review_output, select_blocking},
+    format::{
+        OutputFormat, render_empty_sarif, render_review_output_with_workspace, select_blocking,
+    },
     hook_state::{
         SharedPassEntry, build_file_hash_map, compute_content_hash, compute_paths_hash,
         record_shared_pass, scan_worktree_baseline,
     },
-    runtime::{CliRuntime, resolve_target_dir},
+    runtime::{CliRuntime, canonicalize_safe_target_dir, prepare_review_specs, resolve_target_dir},
 };
 use clap::Args;
 use collate_core::error::AppError;
@@ -23,10 +25,10 @@ use std::{path::PathBuf, time::Duration};
 
 #[derive(Debug, Args)]
 pub struct ReviewArgs {
-    /// Repository path (defaults to current working directory)
+    /// Workspace folder or Git repository path (defaults to current working directory)
     pub path: Option<PathBuf>,
 
-    /// Review scope: uncommitted | staged | commit
+    /// Review scope: uncommitted | staged | commit | codebase
     #[arg(long, default_value = "uncommitted")]
     pub scope: String,
 
@@ -50,7 +52,7 @@ pub struct ReviewArgs {
     #[arg(long)]
     pub no_untracked: bool,
 
-    /// Restrict review snapshot to specific repository-relative paths
+    /// Restrict review scope to specific workspace/repository-relative paths or prefixes
     #[arg(long = "files", num_args = 1..)]
     pub files: Vec<String>,
 
@@ -129,11 +131,11 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
     if args.base.is_none()
         && !matches!(
             scope.as_str(),
-            "uncommitted" | "working-tree" | "staged" | "commit"
+            "uncommitted" | "working-tree" | "staged" | "commit" | "codebase"
         )
     {
         eprintln!(
-            "collate review: invalid --scope \"{}\" (expected: uncommitted, staged, commit)",
+            "collate review: invalid --scope \"{}\" (expected: uncommitted, staged, commit, codebase)",
             args.scope
         );
         return 2;
@@ -147,7 +149,14 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
         }
     };
     let target_dir = resolve_target_dir(args.path.as_deref());
-    let resolved = match runtime.resolve_repo_for_path(&target_dir).await {
+    let canonical_target = match canonicalize_safe_target_dir(&target_dir) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("collate review: {msg}");
+            return 2;
+        }
+    };
+    let resolved = match runtime.resolve_workspace_for_path(&canonical_target).await {
         Ok(r) => r,
         Err(e) => {
             eprintln!("collate review: {}", e.message);
@@ -155,9 +164,21 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
         }
     };
 
-    let trusted = is_repo_trusted(&runtime, &resolved.common_dir_identity).await;
+    let target_repos = resolved.target_repositories();
+    let trusted = if target_repos.is_empty() {
+        false
+    } else {
+        let mut all_trusted = true;
+        for r in &target_repos {
+            if !is_repo_trusted(&runtime, &r.common_dir_identity).await {
+                all_trusted = false;
+                break;
+            }
+        }
+        all_trusted
+    };
     let user_cfg = load_user_config();
-    let repo_cfg = load_repo_config(&resolved.repo_root);
+    let repo_cfg = load_repo_config(resolved.config_dir());
     let eff = resolve_effective_config(
         false,
         trusted,
@@ -183,97 +204,77 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
         .filter(|f| !f.is_empty())
         .collect();
 
-    if args.base.is_none()
-        && matches!(scope.as_str(), "staged" | "commit")
-        && !only_paths.is_empty()
-    {
-        eprintln!(
-            "collate review: --files is only supported with --scope uncommitted or --base <ref> (not --scope {scope})"
-        );
-        return 2;
-    }
-
-    let (scope_label, repo_spec) = if let Some(ref base_ref) = args.base {
-        let mut obj = json!({
-            "repoId": resolved.repo_id,
-            "targetKind": "range",
-            "baseRef": base_ref,
-            "includeWorking": args.include_working,
-            "includeUntracked": include_untracked,
-            "exclusions": eff.extra_exclusions,
-        });
-        if !only_paths.is_empty() {
-            obj["onlyPaths"] = json!(only_paths);
+    let prepared = match prepare_review_specs(
+        &runtime,
+        &resolved,
+        &scope,
+        args.base.as_deref(),
+        args.rev.as_deref(),
+        args.include_working,
+        include_untracked,
+        &only_paths,
+        &eff.extra_exclusions,
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("collate review: {msg}");
+            return 2;
         }
-        (format!("range:{base_ref}"), obj)
-    } else if scope == "staged" {
-        (
-            "staged".to_string(),
-            json!({
-                "repoId": resolved.repo_id,
-                "exclusions": eff.extra_exclusions,
-            }),
-        )
-    } else if scope == "commit" {
-        let git = match runtime.locate_git() {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("collate review: {}", e.message);
-                return classify_exit_code(&e);
-            }
-        };
-        let rev_expr = args.rev.as_deref().unwrap_or("HEAD");
-        let commit_oid = match git.resolve_commit_oid(&resolved.repo_root, rev_expr) {
-            Ok(oid) => oid,
-            Err(e) => {
-                eprintln!(
-                    "collate review: failed to resolve commit \"{rev_expr}\": {}",
-                    e.message
-                );
-                return 2;
-            }
-        };
-        (
-            format!("commit:{}", &commit_oid[..commit_oid.len().min(8)]),
-            json!({
-                "repoId": resolved.repo_id,
-                "targetKind": "commit",
-                "commitOid": commit_oid,
-                "exclusions": eff.extra_exclusions,
-            }),
-        )
-    } else {
-        let mut obj = json!({
-            "repoId": resolved.repo_id,
-            "targetKind": "working-tree",
-            "includeUntracked": include_untracked,
-            "exclusions": eff.extra_exclusions,
-        });
-        if !only_paths.is_empty() {
-            obj["onlyPaths"] = json!(only_paths);
-        }
-        ("uncommitted".to_string(), obj)
     };
+    let scope_label = prepared.scope_label;
+    let workspace_summary = resolved.to_summary_json();
 
-    // 在启动审查前采样未提交工作区基线与 HEAD，避免审查耗时期间的并发编辑被错误写入共享 PASS 缓存。
+    // 在启动审查前采样单仓未提交工作区基线与 HEAD，避免审查耗时期间的并发编辑被错误写入共享 PASS 缓存。
     let pre_pass_basis = if scope_label == "uncommitted"
+        && let (Some(repo_root), Some(common_ident)) = (
+            resolved.focused_repo_root.as_deref(),
+            resolved.focused_common_dir_identity.as_deref(),
+        )
         && let Ok(git) = runtime.locate_git()
-        && let Ok(baseline) = scan_worktree_baseline(&resolved.repo_root, &git, include_untracked)
+        && let Ok(baseline) = scan_worktree_baseline(repo_root, &git, include_untracked)
     {
-        let head = git.head(&resolved.repo_root);
-        let paths_for_hash: Vec<String> = if only_paths.is_empty() {
+        let head = git.head(repo_root);
+        let effective_only_paths: Vec<String> = prepared
+            .repositories
+            .first()
+            .and_then(|spec| spec.get("onlyPaths"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|s| s.trim_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let paths_for_hash: Vec<String> = if effective_only_paths.is_empty() {
             baseline.keys().cloned().collect()
         } else {
-            only_paths.clone()
+            let mut matched: Vec<String> = baseline
+                .keys()
+                .filter(|k| {
+                    effective_only_paths.iter().any(|f| {
+                        k.as_str() == f.as_str()
+                            || (k.starts_with(f.as_str())
+                                && k.as_bytes().get(f.len()) == Some(&b'/'))
+                    })
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                matched = effective_only_paths.clone();
+            }
+            matched
         };
         let content_hash = compute_content_hash(head.as_deref(), &paths_for_hash, &baseline);
         let file_hashes = build_file_hash_map(&paths_for_hash, &baseline);
-        let paths_subset_hash = if only_paths.is_empty() {
+        let paths_subset_hash = if effective_only_paths.is_empty() {
             "*".to_string()
         } else {
             compute_paths_hash(&paths_for_hash)
         };
         Some((
+            common_ident.to_string(),
             head.unwrap_or_else(|| "UNBORN".to_string()),
             content_hash,
             file_hashes,
@@ -287,7 +288,7 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
         .executor
         .run_review_headless(HeadlessReviewRequest {
             workspace_id: resolved.workspace_id.clone(),
-            repositories: vec![repo_spec],
+            repositories: prepared.repositories,
             intent: args.intent.clone(),
             profile_selector: eff.profile.clone(),
             model_override: eff.model.clone(),
@@ -304,6 +305,8 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
             persist_progress: false,
             existing_review_id: None,
             cancel: None,
+            skip_empty_repos: prepared.skip_empty_repos,
+            on_progress: None,
         })
         .await
     {
@@ -319,6 +322,7 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
                     println!(
                         "{}",
                         json!({
+                            "workspace": workspace_summary,
                             "scope": scope_label,
                             "passed": true,
                             "empty": true,
@@ -348,8 +352,14 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
 
     let blocking = select_blocking(&outcome, eff.fail_on, eff.min_confidence, None);
     let parse_failed = outcome.structured.structured_parse_failed;
-    let rendered =
-        render_review_output(format, &scope_label, &outcome, &blocking, current_locale());
+    let rendered = render_review_output_with_workspace(
+        format,
+        &scope_label,
+        &outcome,
+        &blocking,
+        current_locale(),
+        Some(&workspace_summary),
+    );
     println!("{rendered}");
 
     if parse_failed {
@@ -364,11 +374,12 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
         && blocking.is_empty()
         && !(eff.fail_on == FailOnThreshold::None && !outcome.structured.findings.is_empty());
     if should_cache_pass
-        && let Some((head_oid, content_hash, file_hashes, paths_subset_hash)) = pre_pass_basis
+        && let Some((common_ident, head_oid, content_hash, file_hashes, paths_subset_hash)) =
+            pre_pass_basis
     {
         let _ = record_shared_pass(
             &runtime.data_root,
-            &resolved.common_dir_identity,
+            &common_ident,
             SharedPassEntry {
                 content_hash,
                 head_oid,

@@ -359,6 +359,16 @@ pub enum ReportSavePolicy {
     },
 }
 
+/// 无头审查实时进度回调（供 MCP `notifications/progress` 等长任务保活与进度上报使用）。
+#[derive(Clone)]
+pub struct HeadlessProgressCallback(pub Arc<dyn Fn(f64, String) + Send + Sync>);
+
+impl std::fmt::Debug for HeadlessProgressCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeadlessProgressCallback(..)")
+    }
+}
+
 /// 无头同步审查请求（供 `collate review`、`collate hook` 与 `collate mcp` 复用）。
 #[derive(Debug, Clone)]
 pub struct HeadlessReviewRequest {
@@ -376,6 +386,10 @@ pub struct HeadlessReviewRequest {
     pub persist_progress: bool,
     pub existing_review_id: Option<String>,
     pub cancel: Option<CancellationToken>,
+    /// 多仓批量审查时自动跳过没有变更的干净仓库（仅当全部仓库都干净时才返回 EMPTY_* 错误）。
+    pub skip_empty_repos: bool,
+    /// 可选实时进度回调（0.0..=1.0）。
+    pub on_progress: Option<HeadlessProgressCallback>,
 }
 
 /// 无头审查最终结构化输出。
@@ -552,6 +566,7 @@ struct ReviewLoopInput {
     save_policy: ReportSavePolicy,
     deadline: Option<Instant>,
     persist_progress: bool,
+    headless_progress: Option<HeadlessProgressCallback>,
     headless_out: Option<Arc<Mutex<Option<HeadlessReviewOutcome>>>>,
     dependency_audit_meta: Option<Value>,
     dependency_vuln_table: Option<String>,
@@ -3241,11 +3256,16 @@ impl Executor {
                     }),
                 )
                 .await?;
-            let manifest_val = created_val
-                .get("manifest")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            codebase_manifest = serde_json::from_value(manifest_val.clone()).unwrap_or_default();
+            let manifest_val = created_val.get("manifest").cloned().ok_or_else(|| {
+                AppError::i18n(
+                    "STORAGE_ERROR",
+                    "generic.operationFailed",
+                    "reviews.create response missing codebase manifest",
+                )
+            })?;
+            codebase_manifest = serde_json::from_value(manifest_val.clone()).map_err(|e| {
+                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+            })?;
             source_payload = manifest_val;
             let mut codebase_limitations = vec![ai_t(
                 "desktop",
@@ -3675,6 +3695,7 @@ impl Executor {
                 save_policy: ReportSavePolicy::Always,
                 deadline: None,
                 persist_progress: false,
+                headless_progress: None,
                 headless_out: None,
                 dependency_audit_meta,
                 dependency_vuln_table,
@@ -3829,44 +3850,114 @@ impl Executor {
         let task_id = req
             .existing_review_id
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let capture_repos =
-            attach_exclusions_to_repo_specs(&req.repositories, &profile.config.exclusions);
-        let snaps_val = self
-            .core
-            .call(
-                "snapshot.captureBatch",
-                json!({
-                    "workspaceId": req.workspace_id,
-                    "repositories": capture_repos,
-                }),
-            )
-            .await?;
-        let snapshots: Vec<Snapshot> = serde_json::from_value(snaps_val).map_err(|e| {
-            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-        })?;
-        let review_mode = match snapshots.first().and_then(|s| s.target_kind.as_deref()) {
-            Some("working-tree") => ReviewMode::WorkingTree,
-            Some("range") => ReviewMode::Range,
-            Some("commit") => ReviewMode::Commit,
-            _ => ReviewMode::Staged,
-        };
+        let is_codebase = !req.repositories.is_empty()
+            && req.repositories.iter().all(|r| {
+                r.get("source").is_some_and(|v| !v.is_null())
+                    && r.get("commitOid").is_none_or(Value::is_null)
+                    && r.get("baseRef").is_none_or(Value::is_null)
+            });
 
-        let (payload_vec, coverage) = Self::build_manifest(&snapshots, &profile, ai_locale)?;
-        let snap_ids: Vec<String> = snapshots.iter().map(|s| s.id.clone()).collect();
-        let created_val = self
-            .core
-            .call(
-                "reviews.create",
-                json!({
-                    "reviewId": task_id,
-                    "workspaceId": req.workspace_id,
-                    "snapshotIds": snap_ids,
-                    "intent": req.intent,
-                    "profileId": profile.id,
-                    "policy": { "exclusions": profile.config.exclusions },
-                }),
-            )
-            .await?;
+        let snapshots: Vec<Snapshot>;
+        let codebase_manifest: Vec<CodebaseManifestRepo>;
+        let source_payload: Value;
+        let created_val: Value;
+        let mut coverage: Coverage;
+        let review_mode: ReviewMode;
+        let snap_ids: Vec<String>;
+
+        if is_codebase {
+            review_mode = ReviewMode::Codebase;
+            snapshots = Vec::new();
+            snap_ids = Vec::new();
+            created_val = self
+                .core
+                .call(
+                    "reviews.create",
+                    json!({
+                        "reviewId": task_id,
+                        "workspaceId": req.workspace_id,
+                        "mode": "codebase",
+                        "targets": req.repositories,
+                        "intent": req.intent,
+                        "profileId": profile.id,
+                        "policy": { "exclusions": profile.config.exclusions },
+                    }),
+                )
+                .await?;
+            let manifest_val = created_val.get("manifest").cloned().ok_or_else(|| {
+                AppError::i18n(
+                    "STORAGE_ERROR",
+                    "generic.operationFailed",
+                    "reviews.create response missing codebase manifest",
+                )
+            })?;
+            codebase_manifest = serde_json::from_value(manifest_val.clone()).map_err(|e| {
+                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+            })?;
+            source_payload = manifest_val;
+            let mut codebase_limitations = vec![ai_t(
+                "desktop",
+                "reportAudit.limitationNotTested",
+                &[],
+                ai_locale,
+            )];
+            if codebase_manifest.iter().any(|m| m.truncated) {
+                codebase_limitations.push(ai_t(
+                    "desktop",
+                    "reportAudit.limitationScopeTruncated",
+                    &[],
+                    ai_locale,
+                ));
+            }
+            coverage = Coverage {
+                complete: false,
+                provided: Vec::new(),
+                omitted: Vec::new(),
+                limitations: codebase_limitations,
+            };
+        } else {
+            let capture_repos =
+                attach_exclusions_to_repo_specs(&req.repositories, &profile.config.exclusions);
+            let snaps_val = self
+                .core
+                .call(
+                    "snapshot.captureBatch",
+                    json!({
+                        "workspaceId": req.workspace_id,
+                        "repositories": capture_repos,
+                        "skipEmpty": req.skip_empty_repos,
+                    }),
+                )
+                .await?;
+            snapshots = serde_json::from_value(snaps_val).map_err(|e| {
+                AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+            })?;
+            review_mode = match snapshots.first().and_then(|s| s.target_kind.as_deref()) {
+                Some("working-tree") => ReviewMode::WorkingTree,
+                Some("range") => ReviewMode::Range,
+                Some("commit") => ReviewMode::Commit,
+                _ => ReviewMode::Staged,
+            };
+            let (payload_vec, cov) = Self::build_manifest(&snapshots, &profile, ai_locale)?;
+            coverage = cov;
+            source_payload = Value::Array(payload_vec);
+            snap_ids = snapshots.iter().map(|s| s.id.clone()).collect();
+            created_val = self
+                .core
+                .call(
+                    "reviews.create",
+                    json!({
+                        "reviewId": task_id,
+                        "workspaceId": req.workspace_id,
+                        "snapshotIds": snap_ids,
+                        "intent": req.intent,
+                        "profileId": profile.id,
+                        "policy": { "exclusions": profile.config.exclusions },
+                    }),
+                )
+                .await?;
+            codebase_manifest = Vec::new();
+        }
         let created_review_id = created_val
             .get("reviewId")
             .and_then(Value::as_str)
@@ -3876,6 +3967,13 @@ impl Executor {
             .get("version")
             .and_then(Value::as_u64)
             .unwrap_or(1);
+
+        if let Some(ref cb) = req.on_progress {
+            (cb.0)(
+                0.15,
+                format!("Review initialized ({})", review_mode.as_str()),
+            );
+        }
 
         // `reviews.create` 成功后立即构造 RunningReview，确保后续初始化（如 runs.create）
         // 任何提前失败都经由 finalize_failed_review 回写 `failed`，绝不遗留永久 `running` 僵尸会话。
@@ -3887,7 +3985,11 @@ impl Executor {
                 batch_id: None,
                 profile_id: Some(profile.id.clone()),
                 model: Some(profile.config.model.clone()),
-                snapshot_ids: Some(snap_ids),
+                snapshot_ids: if snap_ids.is_empty() {
+                    None
+                } else {
+                    Some(snap_ids)
+                },
                 report_id: None,
                 shared_report_id: None,
                 review_id: Some(created_review_id.clone()),
@@ -3925,36 +4027,60 @@ impl Executor {
 
         let mut repo_names = HashMap::new();
         let mut repo_sources = HashMap::new();
-        for s in &snapshots {
-            repo_names.insert(s.repo_id.clone(), s.repository_display_name.clone());
-            if s.target_kind.as_deref() == Some("working-tree") {
-                repo_sources.insert(s.repo_id.clone(), "working".to_string());
-            } else if let Some(ctx_repos) = created_val
-                .pointer("/context/repositories")
-                .and_then(Value::as_array)
-                && let Some(entry) = ctx_repos
-                    .iter()
-                    .find(|r| r["repoId"].as_str() == Some(s.repo_id.as_str()))
-                && let Some(src) = entry.get("treeSource").and_then(Value::as_str)
-                && src == "working"
-            {
-                repo_sources.insert(s.repo_id.clone(), "working".to_string());
+        if is_codebase {
+            for m in &codebase_manifest {
+                repo_names.insert(m.repo_id.clone(), m.name.clone());
+                repo_sources.insert(m.repo_id.clone(), m.source.clone());
+            }
+        } else {
+            for s in &snapshots {
+                repo_names.insert(s.repo_id.clone(), s.repository_display_name.clone());
+                if s.target_kind.as_deref() == Some("working-tree") {
+                    repo_sources.insert(s.repo_id.clone(), "working".to_string());
+                } else if let Some(ctx_repos) = created_val
+                    .pointer("/context/repositories")
+                    .and_then(Value::as_array)
+                    && let Some(entry) = ctx_repos
+                        .iter()
+                        .find(|r| r["repoId"].as_str() == Some(s.repo_id.as_str()))
+                    && let Some(src) = entry.get("treeSource").and_then(Value::as_str)
+                    && src == "working"
+                {
+                    repo_sources.insert(s.repo_id.clone(), "working".to_string());
+                }
             }
         }
+        let total_scope_files: usize = codebase_manifest.iter().map(|m| m.total_files).sum();
+        let total_excluded_files: usize = codebase_manifest.iter().map(|m| m.excluded_count).sum();
 
-        let mut coverage = coverage;
-        let review_target = json!({
-            "kind": review_mode.as_str(),
-            "items": snapshots.iter().map(|s| json!({
-                "repoId": s.repo_id,
-                "repoName": s.repository_display_name,
-                "commitOid": s.commit_oid,
-                "commitSubject": s.commit_subject,
-                "baseRef": s.base_ref,
-                "mergeBaseOid": s.merge_base_oid,
-                "fileCount": s.files.len(),
-            })).collect::<Vec<_>>(),
-        });
+        let review_target = if is_codebase {
+            json!({
+                "kind": "codebase",
+                "items": codebase_manifest.iter().map(|m| json!({
+                    "repoId": m.repo_id,
+                    "repoName": m.name,
+                    "targetKind": m.target_kind,
+                    "commitOid": m.head_oid,
+                    "commitSubject": null,
+                    "fileCount": m.total_files,
+                    "source": m.source,
+                    "paths": m.paths,
+                })).collect::<Vec<_>>(),
+            })
+        } else {
+            json!({
+                "kind": review_mode.as_str(),
+                "items": snapshots.iter().map(|s| json!({
+                    "repoId": s.repo_id,
+                    "repoName": s.repository_display_name,
+                    "commitOid": s.commit_oid,
+                    "commitSubject": s.commit_subject,
+                    "baseRef": s.base_ref,
+                    "mergeBaseOid": s.merge_base_oid,
+                    "fileCount": s.files.len(),
+                })).collect::<Vec<_>>(),
+            })
+        };
 
         // 先执行依赖安全审计与 0 漏洞快速短路，避免在短路路径上白白构造 Fast 内联 Diff。
         let headless_out: Arc<Mutex<Option<HeadlessReviewOutcome>>> = Arc::new(Mutex::new(None));
@@ -3965,13 +4091,20 @@ impl Executor {
         let mut dependency_audit_meta: Option<Value> = None;
         let mut dependency_vuln_table: Option<String> = None;
         if is_dep_security {
-            let repo_targets: Vec<(String, String, Option<String>)> = snapshots
-                .iter()
-                .map(|s| {
-                    let src = repo_sources.get(&s.repo_id).cloned();
-                    (s.repo_id.clone(), s.repository_display_name.clone(), src)
-                })
-                .collect();
+            let repo_targets: Vec<(String, String, Option<String>)> = if is_codebase {
+                codebase_manifest
+                    .iter()
+                    .map(|m| (m.repo_id.clone(), m.name.clone(), Some(m.source.clone())))
+                    .collect()
+            } else {
+                snapshots
+                    .iter()
+                    .map(|s| {
+                        let src = repo_sources.get(&s.repo_id).cloned();
+                        (s.repo_id.clone(), s.repository_display_name.clone(), src)
+                    })
+                    .collect()
+            };
             let dep_audit = match self
                 .collect_and_run_dependency_audit(
                     &created_review_id,
@@ -4063,7 +4196,10 @@ impl Executor {
         // `fast` 档位小 Diff 首轮直接内联（总文件 <= 8 且总补丁 <= 24 KiB），省去一轮 read_diff RTT。
         let mut initial_fetched_diffs = HashSet::new();
         let mut inline_diffs: Vec<Value> = Vec::new();
-        if req.depth == ReviewDepth::Fast && coverage.provided.len() <= FAST_INLINE_DIFF_MAX_FILES {
+        if !is_codebase
+            && req.depth == ReviewDepth::Fast
+            && coverage.provided.len() <= FAST_INLINE_DIFF_MAX_FILES
+        {
             let mut total_patch_bytes = 0usize;
             let mut fits = true;
             let mut candidate_keys = Vec::new();
@@ -4160,15 +4296,26 @@ impl Executor {
             && tools_enabled
             && profile.config.effective_max_concurrency() > 0;
 
-        let mut first_turn_obj = json!({
-            "task": review_user_task_label(review_mode, ai_locale),
-            "mode": review_mode.as_str(),
-            "depth": req.depth.as_str(),
-            "intent": req.intent,
-            "snapshots": payload_vec,
-            "contextRepositories": created_val.get("context").cloned().unwrap_or(Value::Null),
-            "verifiedFacts": [],
-        });
+        let mut first_turn_obj = if is_codebase {
+            json!({
+                "task": review_user_task_label(ReviewMode::Codebase, ai_locale),
+                "mode": "codebase",
+                "depth": req.depth.as_str(),
+                "intent": req.intent,
+                "repositories": source_payload,
+                "verifiedFacts": [],
+            })
+        } else {
+            json!({
+                "task": review_user_task_label(review_mode, ai_locale),
+                "mode": review_mode.as_str(),
+                "depth": req.depth.as_str(),
+                "intent": req.intent,
+                "snapshots": source_payload,
+                "contextRepositories": created_val.get("context").cloned().unwrap_or(Value::Null),
+                "verifiedFacts": [],
+            })
+        };
         if !inline_diffs.is_empty()
             && let Some(obj) = first_turn_obj.as_object_mut()
         {
@@ -4222,7 +4369,11 @@ impl Executor {
             }
         };
 
-        let active_tools = build_readonly_tools(review_mode, ai_locale);
+        let active_tools = if is_codebase {
+            build_context_tools(ReviewMode::Codebase, ai_locale)
+        } else {
+            build_readonly_tools(review_mode, ai_locale)
+        };
         let mut lead_tools = Vec::new();
         if tools_enabled {
             lead_tools.extend(active_tools.clone());
@@ -4257,8 +4408,8 @@ impl Executor {
                     review_target,
                     repo_names,
                     repo_sources,
-                    total_scope_files: 0,
-                    total_excluded_files: 0,
+                    total_scope_files,
+                    total_excluded_files,
                     active_tools,
                     lead_tools,
                     effective_max_tool_calls,
@@ -4282,6 +4433,7 @@ impl Executor {
                     save_policy: req.save_policy,
                     deadline,
                     persist_progress: req.persist_progress,
+                    headless_progress: req.on_progress,
                     headless_out: Some(Arc::clone(&headless_out)),
                     dependency_audit_meta,
                     dependency_vuln_table,
@@ -4448,6 +4600,7 @@ impl Executor {
                 save_policy: ReportSavePolicy::Always,
                 deadline: None,
                 persist_progress: false,
+                headless_progress: None,
                 headless_out: None,
                 dependency_audit_meta: cp.dependency_audit_meta,
                 dependency_vuln_table: cp.dependency_vuln_table,
@@ -4508,6 +4661,7 @@ impl Executor {
             save_policy,
             deadline,
             persist_progress,
+            headless_progress,
             headless_out,
             dependency_audit_meta,
             dependency_vuln_table,
@@ -4516,7 +4670,14 @@ impl Executor {
         let default_repo_name = snapshots
             .first()
             .map(|s| s.repository_display_name.clone())
-            .or_else(|| repo_names.values().next().cloned())
+            .or_else(|| {
+                review_target
+                    .pointer("/items/0/repoName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+            .or_else(|| repo_names.values().min().cloned())
             .unwrap_or_default();
         let soft_round_limit = if depth == ReviewDepth::Fast {
             MAX_FAST_LEAD_SOFT_ROUNDS
@@ -4840,6 +5001,16 @@ impl Executor {
                         "即将达到快速档轮次上限，请立即收口并调用 submit_review_result 提交结构化审查结果。"
                     };
                     messages.push(ChatMessage::user(hint));
+                }
+                if let Some(ref cb) = headless_progress {
+                    let round_num = flags.rounds;
+                    let tc = calls.load(Ordering::SeqCst);
+                    let pct = (0.20 + 0.70 * (1.0 - 1.0 / (1.0 + round_num as f64 * 0.45)))
+                        .clamp(0.20, 0.90);
+                    (cb.0)(
+                        pct,
+                        format!("Reviewing ({}, round {}, {} tool calls)", depth.as_str(), round_num, tc),
+                    );
                 }
                 if persist_progress {
                     let _ = self
@@ -9364,6 +9535,8 @@ mod tests {
                 persist_progress: false,
                 existing_review_id: None,
                 cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
             })
             .await
             .unwrap();
@@ -9402,6 +9575,8 @@ mod tests {
                 persist_progress: false,
                 existing_review_id: None,
                 cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
             })
             .await
             .unwrap();
@@ -9527,6 +9702,8 @@ mod tests {
                 persist_progress: true,
                 existing_review_id: None,
                 cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
             })
             .await
             .unwrap();
@@ -9649,6 +9826,8 @@ mod tests {
                 persist_progress: false,
                 existing_review_id: None,
                 cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
             })
             .await
             .unwrap();
@@ -9733,6 +9912,8 @@ mod tests {
                 persist_progress: false,
                 existing_review_id: None,
                 cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
             })
             .await
             .expect("diff 0-vuln review with omitted files must archive without completeCoverageMismatch");
@@ -10218,6 +10399,8 @@ mod tests {
                 persist_progress: false,
                 existing_review_id: None,
                 cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
             })
             .await
             .unwrap();
@@ -10810,6 +10993,8 @@ mod tests {
                 persist_progress: false,
                 existing_review_id: None,
                 cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
             })
             .await
             .expect_err(
@@ -11290,5 +11475,353 @@ mod tests {
         assert!(truncated);
         assert!(cut.len() <= 64);
         assert!(cut.ends_with('\n'));
+    }
+
+    #[tokio::test]
+    async fn headless_codebase_review_on_plain_folder_emits_progress_and_archives_report() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let plain_dir = dir.path().join("plain-app");
+        std::fs::create_dir_all(plain_dir.join("src")).unwrap();
+        std::fs::write(
+            plain_dir.join("src/main.rs"),
+            "pub fn unsafe_eval(x: &str) { println!(\"{x}\"); }\n",
+        )
+        .unwrap();
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let resolved = core
+            .call(
+                "workspace.resolveForPath",
+                json!({ "path": plain_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = resolved["workspaceId"].as_str().unwrap().to_string();
+        assert_eq!(resolved["kind"], "folder");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_codebase_mode = Arc::new(AtomicBool::new(false));
+        let saw_codebase_srv = Arc::clone(&saw_codebase_mode);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&saw_codebase_srv);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    if req.contains("\\\"mode\\\":\\\"codebase\\\"")
+                        || req.contains("\"mode\":\"codebase\"")
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    let args = json!({
+                        "summary": "Folder reviewed",
+                        "findings": [{
+                            "severity": "medium",
+                            "confidence": 88,
+                            "repo": "plain-app",
+                            "path": "src/main.rs",
+                            "startLine": 1,
+                            "title": "Sample folder finding",
+                            "evidence": "println",
+                            "impact": "low",
+                            "fix": "use tracing"
+                        }]
+                    })
+                    .to_string();
+                    let payload = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_cb_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_review_result",
+                                        "arguments": args
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "total_tokens": 40 }
+                    })
+                    .to_string();
+                    let resp = sse_response(&[&payload]);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        creds
+            .save(json!({
+                "name": "FolderCodebase",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": format!("http://{addr}/v1"),
+                    "model": "mock-folder",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 10,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        let progress_events = Arc::new(Mutex::new(Vec::<(f64, String)>::new()));
+        let progress_sink = Arc::clone(&progress_events);
+
+        let out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id.clone(),
+                repositories: vec![json!({
+                    "repoId": ws_id,
+                    "targetKind": "workspace",
+                    "source": "working",
+                    "paths": [],
+                })],
+                intent: "Review plain folder".into(),
+                profile_selector: Some("FolderCodebase".into()),
+                model_override: None,
+                skill_id: None,
+                depth: ReviewDepth::Fast,
+                trigger: "mcp".into(),
+                save_policy: ReportSavePolicy::Always,
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(15)),
+                persist_progress: true,
+                existing_review_id: None,
+                cancel: None,
+                skip_empty_repos: false,
+                on_progress: Some(HeadlessProgressCallback(Arc::new(move |pct, msg| {
+                    progress_sink.lock().unwrap().push((pct, msg));
+                }))),
+            })
+            .await
+            .unwrap();
+
+        assert!(saw_codebase_mode.load(Ordering::SeqCst));
+        assert_eq!(out.structured.findings.len(), 1);
+        let report_id = out.report_id.expect("plain folder report must be saved");
+        let stored = core
+            .call("reports.get", json!({ "reportId": report_id }))
+            .await
+            .unwrap();
+        assert_eq!(stored["workspaceId"], ws_id);
+        assert_eq!(stored["trigger"], "mcp");
+        assert!(
+            progress_events.lock().unwrap().len() >= 2,
+            "expected live progress callbacks during headless review"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headless_multi_target_codebase_review_uses_deterministic_manifest_order_default_repo()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws_dir = dir.path().join("multi-ws");
+        let repo_z = ws_dir.join("zebra-repo");
+        let repo_a = ws_dir.join("alpha-repo");
+        std::fs::create_dir_all(&repo_z).unwrap();
+        std::fs::create_dir_all(&repo_a).unwrap();
+        for repo in [&repo_z, &repo_a] {
+            let status = std::process::Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let _ = std::process::Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(repo)
+                .status();
+            let _ = std::process::Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(repo)
+                .status();
+            std::fs::write(repo.join("lib.rs"), "pub fn run() {}\n").unwrap();
+            let _ = std::process::Command::new("git")
+                .args(["add", "lib.rs"])
+                .current_dir(repo)
+                .status();
+            let _ = std::process::Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(repo)
+                .status();
+        }
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+        let resolved = core
+            .call(
+                "workspace.resolveForPath",
+                json!({ "path": ws_dir.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let ws_id = resolved["workspaceId"].as_str().unwrap().to_string();
+        let repos = resolved["repositories"].as_array().unwrap();
+        let zebra_id = repos
+            .iter()
+            .find(|r| r["displayName"].as_str() == Some("zebra-repo"))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let alpha_id = repos
+            .iter()
+            .find(|r| r["displayName"].as_str() == Some("alpha-repo"))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _req = read_http_request(&mut sock).await;
+                    // 故意省略 finding 的 `repo` 字段，验证默认归属严格按 manifest 首个目标（zebra-repo）决定。
+                    let args = json!({
+                        "summary": "Multi-repo codebase reviewed",
+                        "findings": [{
+                            "severity": "medium",
+                            "confidence": 90,
+                            "path": "lib.rs",
+                            "startLine": 1,
+                            "title": "Missing repo field finding",
+                            "evidence": "pub fn run()",
+                            "impact": "low",
+                            "fix": "document it"
+                        }]
+                    })
+                    .to_string();
+                    let payload = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_cb_multi_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_review_result",
+                                        "arguments": args
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "total_tokens": 35 }
+                    })
+                    .to_string();
+                    let resp = sse_response(&[&payload]);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        creds
+            .save(json!({
+                "name": "MultiCodebase",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": format!("http://{addr}/v1"),
+                    "model": "mock-multi",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 10,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let executor = Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            skills,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        // 显式把 zebra-repo 放在 targets 首位（字母序在 alpha-repo 之后），验证严格按 manifest 顺序归属而非 HashMap 随机顺序。
+        let out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id,
+                repositories: vec![
+                    json!({
+                        "repoId": zebra_id,
+                        "targetKind": "repository",
+                        "source": "working",
+                        "paths": [],
+                    }),
+                    json!({
+                        "repoId": alpha_id,
+                        "targetKind": "repository",
+                        "source": "working",
+                        "paths": [],
+                    }),
+                ],
+                intent: "Review multi-repo codebase".into(),
+                profile_selector: Some("MultiCodebase".into()),
+                model_override: None,
+                skill_id: None,
+                depth: ReviewDepth::Fast,
+                trigger: "mcp".into(),
+                save_policy: ReportSavePolicy::Always,
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(15)),
+                persist_progress: false,
+                existing_review_id: None,
+                cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(out.structured.findings.len(), 1);
+        assert_eq!(
+            out.structured.findings[0].repo, "zebra-repo",
+            "omitted finding repo must deterministically fall back to first manifest target"
+        );
+
+        server.abort();
     }
 }

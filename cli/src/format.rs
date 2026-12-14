@@ -37,10 +37,21 @@ pub fn render_review_output(
     blocking: &[&Finding],
     locale: Locale,
 ) -> String {
+    render_review_output_with_workspace(format, scope, outcome, blocking, locale, None)
+}
+
+pub fn render_review_output_with_workspace(
+    format: OutputFormat,
+    scope: &str,
+    outcome: &HeadlessReviewOutcome,
+    blocking: &[&Finding],
+    locale: Locale,
+    workspace: Option<&Value>,
+) -> String {
     match format {
-        OutputFormat::Text => render_text(scope, outcome, blocking, locale),
+        OutputFormat::Text => render_text(scope, outcome, blocking, locale, workspace),
         OutputFormat::PromptOnly => render_prompt_only(outcome, blocking),
-        OutputFormat::Json => render_json(scope, outcome, blocking),
+        OutputFormat::Json => render_json(scope, outcome, blocking, workspace),
         OutputFormat::Markdown => outcome.markdown.clone(),
         OutputFormat::Sarif => render_sarif(outcome),
     }
@@ -51,6 +62,7 @@ fn render_text(
     outcome: &HeadlessReviewOutcome,
     blocking: &[&Finding],
     locale: Locale,
+    workspace: Option<&Value>,
 ) -> String {
     let c = &outcome.structured.severity_counts;
     let status = if blocking.is_empty() { "PASS" } else { "FAIL" };
@@ -61,6 +73,18 @@ fn render_text(
         outcome.model,
         outcome.duration_ms as f64 / 1000.0
     ));
+    if let Some(ws) = workspace
+        && let Some(root) = ws.get("root").and_then(Value::as_str)
+        && !root.is_empty()
+    {
+        let name = ws.get("name").and_then(Value::as_str).unwrap_or("");
+        let created_tag = if ws.get("created").and_then(Value::as_bool) == Some(true) {
+            " [created]"
+        } else {
+            ""
+        };
+        lines.push(format!("Workspace: {name} ({root}){created_tag}"));
+    }
     if let Some(ref rid) = outcome.report_id {
         lines.push(format!("Report ID: {rid}"));
     }
@@ -133,8 +157,13 @@ fn render_prompt_only(outcome: &HeadlessReviewOutcome, blocking: &[&Finding]) ->
     lines.join("\n")
 }
 
-fn render_json(scope: &str, outcome: &HeadlessReviewOutcome, blocking: &[&Finding]) -> String {
-    let payload = json!({
+fn render_json(
+    scope: &str,
+    outcome: &HeadlessReviewOutcome,
+    blocking: &[&Finding],
+    workspace: Option<&Value>,
+) -> String {
+    let mut payload = json!({
         "reviewId": outcome.review_id,
         "reportId": outcome.report_id,
         "scope": scope,
@@ -151,6 +180,9 @@ fn render_json(scope: &str, outcome: &HeadlessReviewOutcome, blocking: &[&Findin
         "toolCalls": outcome.tool_calls,
         "durationMs": outcome.duration_ms,
     });
+    if let (Some(ws), Some(obj)) = (workspace, payload.as_object_mut()) {
+        obj.insert("workspace".to_string(), ws.clone());
+    }
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 

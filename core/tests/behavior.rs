@@ -4687,6 +4687,166 @@ fn resolve_workspace_for_path_handles_user_multi_workspace_cli_and_forgotten_bou
 }
 
 #[test]
+fn resolve_workspace_for_path_supports_plain_folder_multi_repo_and_skip_empty_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut svc = Service::open(&data).unwrap();
+
+    // 1. 普通无 Git 文件夹：自动创建 origin='cli' 工作空间，再次解析复用且 created=false。
+    let plain = dir.path().join("plain-folder");
+    fs::create_dir_all(plain.join("src")).unwrap();
+    fs::write(plain.join("src/index.ts"), "export const x = 1;\n").unwrap();
+
+    let first_plain = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": plain.to_string_lossy() }),
+        )
+        .unwrap();
+    let plain_ws_id = first_plain["workspaceId"].as_str().unwrap().to_string();
+    assert_eq!(first_plain["origin"], "cli");
+    assert_eq!(first_plain["created"], true);
+    assert_eq!(first_plain["kind"], "folder");
+    assert!(first_plain["repoId"].is_null());
+    assert_eq!(first_plain["repositories"].as_array().unwrap().len(), 0);
+
+    let second_plain = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": plain.to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(second_plain["workspaceId"], plain_ws_id);
+    assert_eq!(second_plain["created"], false);
+
+    // 固定为用户工作空间后，传入内部子目录 src 应命中该工作空间并返回 subpath="src"。
+    svc.handle("workspace.pin", json!({ "workspaceId": &plain_ws_id }))
+        .unwrap();
+    let sub_plain = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": plain.join("src").to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(sub_plain["workspaceId"], plain_ws_id);
+    assert_eq!(sub_plain["origin"], "user");
+    assert_eq!(sub_plain["subpath"], "src");
+
+    // 2. 多仓父目录（包含两个 Git 子仓库）：自动发现两个仓库，子仓解析自动归并到父工作空间。
+    let multi = dir.path().join("multi-ws");
+    let repo_a = multi.join("repo-a");
+    let repo_b = multi.join("repo-b");
+    init(&repo_a);
+    init(&repo_b);
+    fs::write(repo_a.join("a.rs"), "pub fn a() {}\n").unwrap();
+    git(&repo_a, &["add", "."]);
+    git(&repo_a, &["commit", "-m", "init a"]);
+    fs::write(repo_b.join("b.rs"), "pub fn b() {}\n").unwrap();
+    git(&repo_b, &["add", "."]);
+    git(&repo_b, &["commit", "-m", "init b"]);
+
+    let multi_res = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": multi.to_string_lossy() }),
+        )
+        .unwrap();
+    let multi_ws_id = multi_res["workspaceId"].as_str().unwrap().to_string();
+    assert_eq!(multi_res["origin"], "cli");
+    assert_eq!(multi_res["created"], true);
+    assert_eq!(multi_res["kind"], "multi-repo");
+    assert!(multi_res["repoId"].is_null());
+    let multi_repos = multi_res["repositories"].as_array().unwrap();
+    assert_eq!(multi_repos.len(), 2);
+
+    // 传入其中一个子仓库 repo-a，应自动复用多仓父工作空间，并聚焦 repo-a。
+    let focused_a = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": repo_a.to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(focused_a["workspaceId"], multi_ws_id);
+    assert_eq!(focused_a["created"], false);
+    assert_eq!(focused_a["kind"], "repository");
+    assert!(focused_a["repoId"].as_str().is_some());
+
+    // 3. 在活跃用户多仓工作空间内新建第三个子仓库 repo-c（未手动刷新），解析 repo-c 应直接并入该父工作空间。
+    svc.handle("workspace.pin", json!({ "workspaceId": &multi_ws_id }))
+        .unwrap();
+    let repo_c = multi.join("repo-c");
+    init(&repo_c);
+    fs::write(repo_c.join("c.rs"), "pub fn c() {}\n").unwrap();
+    git(&repo_c, &["add", "."]);
+    git(&repo_c, &["commit", "-m", "init c"]);
+    let focused_c = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": repo_c.to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(focused_c["workspaceId"], multi_ws_id);
+    assert_eq!(focused_c["origin"], "user");
+    assert_eq!(focused_c["repositories"].as_array().unwrap().len(), 3);
+
+    // 3b. 多仓用户工作空间内的非 Git 普通子目录 docs 应命中父工作空间，kind="folder" 且 subpath="docs"。
+    let docs_dir = multi.join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::write(docs_dir.join("guide.md"), "# Guide\n").unwrap();
+    let docs_res = svc
+        .handle(
+            "workspace.resolveForPath",
+            json!({ "path": docs_dir.to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(docs_res["workspaceId"], multi_ws_id);
+    assert_eq!(docs_res["origin"], "user");
+    assert_eq!(docs_res["kind"], "folder");
+    assert!(docs_res["repoId"].is_null());
+    assert_eq!(docs_res["subpath"], "docs");
+
+    // 4. 多仓 captureBatch + skipEmpty=true：仅 repo-a 有改动时跳过干净的 repo-b/repo-c，全部干净时返回 EMPTY_WORKING_TREE。
+    let all_specs: Vec<Value> = focused_c["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            json!({
+                "repoId": r["id"],
+                "targetKind": "working-tree",
+                "includeUntracked": true,
+            })
+        })
+        .collect();
+    let all_clean_err = svc
+        .handle(
+            "snapshot.captureBatch",
+            json!({
+                "workspaceId": &multi_ws_id,
+                "repositories": &all_specs,
+                "skipEmpty": true,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(all_clean_err.code, "EMPTY_WORKING_TREE");
+
+    fs::write(repo_a.join("a.rs"), "pub fn a() -> i32 { 42 }\n").unwrap();
+    let captured = svc
+        .handle(
+            "snapshot.captureBatch",
+            json!({
+                "workspaceId": &multi_ws_id,
+                "repositories": &all_specs,
+                "skipEmpty": true,
+            }),
+        )
+        .unwrap();
+    let snaps = captured.as_array().unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0]["repositoryDisplayName"], "repo-a");
+}
+
+#[test]
 fn dual_process_lease_child_helper() {
     let Ok(root_str) = std::env::var("COLLATE_LEASE_TEST_ROOT") else {
         return;
@@ -6090,4 +6250,191 @@ fn context_collect_lockfiles_working_mode_classifies_parent_dir_symlink() {
             .any(|s| s["path"] == "linked_dir/requirements.txt" && s["reason"] == "symlink"),
         "intermediate parent dir symlink must be classified as symlink: {skipped:?}"
     );
+}
+
+#[test]
+fn working_tree_only_paths_supports_directory_prefixes_and_reports_filter_by_workspace_subpath() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    // 1. 验证 working-tree 快照的 onlyPaths 支持目录前缀匹配且遵守路径组件边界。
+    fs::create_dir_all(f.repo.join("src/nested")).unwrap();
+    fs::create_dir_all(f.repo.join("src-other")).unwrap();
+    fs::create_dir_all(f.repo.join("docs")).unwrap();
+    fs::write(f.repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(f.repo.join("src/nested/b.rs"), "pub fn b() {}\n").unwrap();
+    fs::write(f.repo.join("src-other/c.rs"), "pub fn c() {}\n").unwrap();
+    fs::write(f.repo.join("docs/readme.md"), "# docs\n").unwrap();
+
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "working-tree",
+                "includeUntracked": true,
+                "onlyPaths": ["src"],
+            }],
+        }),
+    );
+    let files: Vec<String> = snaps[0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["displayPath"].as_str().unwrap().to_string())
+        .collect();
+    assert!(files.contains(&"src/a.rs".to_string()), "files: {files:?}");
+    assert!(
+        files.contains(&"src/nested/b.rs".to_string()),
+        "files: {files:?}"
+    );
+    assert!(
+        !files.contains(&"src-other/c.rs".to_string()),
+        "prefix match must respect component boundary: {files:?}"
+    );
+    assert!(
+        !files.contains(&"docs/readme.md".to_string()),
+        "unrelated directory must be excluded: {files:?}"
+    );
+
+    // 2. 验证混合工作空间中 reports.list(workspaceSubpath) 与 reports.get(workspaceScopePaths) 严格隔离兄弟仓与全空间报告。
+    let mixed = tempfile::tempdir().unwrap();
+    let ws_root = mixed.path().join("workspace");
+    let secret_repo = ws_root.join("secret-repo");
+    let docs_dir = ws_root.join("docs");
+    let other_docs = ws_root.join("other-docs");
+    fs::create_dir_all(&secret_repo).unwrap();
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::create_dir_all(&other_docs).unwrap();
+    git(&secret_repo, &["init", "-b", "main"]);
+    git(&secret_repo, &["config", "user.name", "T"]);
+    git(&secret_repo, &["config", "user.email", "t@e.com"]);
+    fs::write(secret_repo.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+    git(&secret_repo, &["add", "secret.rs"]);
+    git(&secret_repo, &["commit", "-m", "init"]);
+    fs::write(
+        secret_repo.join("secret.rs"),
+        "pub fn secret() { /* mod */ }\n",
+    )
+    .unwrap();
+    fs::write(docs_dir.join("guide.md"), "# Guide\n").unwrap();
+    fs::write(other_docs.join("private.md"), "# Private\n").unwrap();
+
+    let opened = f.call(
+        "workspace.open",
+        json!({ "path": ws_root.to_string_lossy() }),
+    );
+    let mixed_ws = opened["workspaceId"].as_str().unwrap().to_string();
+    let repos = f.call("repository.list", json!({ "workspaceId": mixed_ws }));
+    let secret_rid = repos[0]["id"].as_str().unwrap().to_string();
+
+    // 2a. secret-repo 快照报告
+    let secret_snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": mixed_ws,
+            "repositories": [{
+                "repoId": secret_rid,
+                "targetKind": "working-tree",
+                "includeUntracked": true,
+            }],
+        }),
+    );
+    let secret_snap_id = secret_snaps[0]["id"].as_str().unwrap().to_string();
+    let secret_rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": mixed_ws,
+            "snapshotIds": [secret_snap_id],
+            "intent": "secret repo review",
+            "profileId": profile,
+            "policy": { "exclusions": [] },
+        }),
+    );
+    let secret_rev_id = secret_rev["reviewId"].as_str().unwrap().to_string();
+    let secret_done = f.call(
+        "reviews.finish",
+        json!({
+            "reviewId": secret_rev_id,
+            "expectedVersion": 1,
+            "rawMarkdown": "# Secret report\n",
+            "coverage": { "complete": false, "provided": [], "omitted": [], "limitations": [] },
+            "metadata": { "summary": "secret" },
+        }),
+    );
+    let secret_rep_id = secret_done["reportId"].as_str().unwrap().to_string();
+    let secret_rep = f.call("reports.get", json!({ "reportId": secret_rep_id }));
+    assert_eq!(secret_rep["workspaceScopePaths"], json!(["secret-repo"]));
+
+    // 2b. docs 子目录 codebase 报告
+    let docs_rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": mixed_ws,
+            "mode": "codebase",
+            "targets": [{ "repoId": mixed_ws, "targetKind": "workspace", "source": "working", "paths": ["docs"] }],
+            "intent": "docs review",
+            "profileId": profile,
+            "policy": { "exclusions": [] },
+        }),
+    );
+    let docs_rev_id = docs_rev["reviewId"].as_str().unwrap().to_string();
+    let docs_done = f.call(
+        "reviews.finish",
+        json!({
+            "reviewId": docs_rev_id,
+            "expectedVersion": 1,
+            "rawMarkdown": "# Docs report\n",
+            "coverage": { "complete": false, "provided": [], "omitted": [], "limitations": [] },
+            "metadata": { "summary": "docs" },
+        }),
+    );
+    let docs_rep_id = docs_done["reportId"].as_str().unwrap().to_string();
+    let docs_rep = f.call("reports.get", json!({ "reportId": docs_rep_id }));
+    assert_eq!(docs_rep["workspaceScopePaths"], json!(["docs"]));
+
+    // 2c. 全工作空间 codebase 报告（paths: []） -> workspaceScopePaths 应为 null
+    let whole_rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": mixed_ws,
+            "mode": "codebase",
+            "targets": [{ "repoId": mixed_ws, "targetKind": "workspace", "source": "working", "paths": [] }],
+            "intent": "whole workspace review",
+            "profileId": profile,
+            "policy": { "exclusions": [] },
+        }),
+    );
+    let whole_rev_id = whole_rev["reviewId"].as_str().unwrap().to_string();
+    let whole_done = f.call(
+        "reviews.finish",
+        json!({
+            "reviewId": whole_rev_id,
+            "expectedVersion": 1,
+            "rawMarkdown": "# Whole report\n",
+            "coverage": { "complete": false, "provided": [], "omitted": [], "limitations": [] },
+            "metadata": { "summary": "whole" },
+        }),
+    );
+    let whole_rep_id = whole_done["reportId"].as_str().unwrap().to_string();
+    let whole_rep = f.call("reports.get", json!({ "reportId": whole_rep_id }));
+    assert!(whole_rep["workspaceScopePaths"].is_null());
+
+    // 2d. reports.list(workspaceSubpath = "docs") 只返回 docs 报告
+    let docs_listed = f.call(
+        "reports.list",
+        json!({
+            "workspaceId": mixed_ws,
+            "workspaceSubpath": "docs",
+            "limit": 20,
+        }),
+    );
+    let listed_ids: Vec<&str> = docs_listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert_eq!(listed_ids, vec![docs_rep_id.as_str()]);
 }

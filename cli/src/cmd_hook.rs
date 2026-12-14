@@ -289,7 +289,65 @@ pub fn handle_cursor_post_edit_payload(data_root: &Path, payload: &Value) {
     });
 }
 
+/// 尽量将路径（含尚未创建的子目录尾部）规范化到物理路径，消除 macOS `/var` 与 `/private/var` 等软链差异。
+fn normalize_path_for_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+        if let Ok(mut canon) = cur.canonicalize() {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+    }
+    path.to_path_buf()
+}
+
 fn extract_cursor_cwd(payload: &Value) -> PathBuf {
+    // 多根工作区（multi-root）场景下，afterFileEdit 带有绝对 `file_path` 时优先按编辑文件所在目录定位对应仓库，
+    // 避免误把第二个根里的改动记到 `workspace_roots[0]`。
+    if let Some(fp) = payload.get("file_path").and_then(Value::as_str)
+        && !fp.is_empty()
+    {
+        let p = Path::new(fp);
+        if p.is_absolute() {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+                && parent.is_dir()
+            {
+                return parent.to_path_buf();
+            }
+            if let Some(roots) = payload.get("workspace_roots").and_then(Value::as_array) {
+                let norm_p = normalize_path_for_prefix(p);
+                let mut best: Option<(usize, &str)> = None;
+                for root in roots
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let norm_root = normalize_path_for_prefix(Path::new(root));
+                    if norm_p.starts_with(&norm_root) {
+                        let depth = norm_root.components().count();
+                        if best.is_none_or(|(best_depth, _)| depth > best_depth) {
+                            best = Some((depth, root));
+                        }
+                    }
+                }
+                if let Some((_, r)) = best {
+                    return PathBuf::from(r);
+                }
+            }
+        }
+    }
     if let Some(roots) = payload.get("workspace_roots").and_then(Value::as_array)
         && let Some(first) = roots.first().and_then(Value::as_str)
         && !first.is_empty()
@@ -672,6 +730,8 @@ pub async fn evaluate_agent_stop_gate(
             persist_progress: false,
             existing_review_id: None,
             cancel: None,
+            skip_empty_repos: false,
+            on_progress: None,
         })
         .await
     {
@@ -911,6 +971,8 @@ async fn run_git_pre_commit(args: GitPreCommitArgs) -> i32 {
             persist_progress: false,
             existing_review_id: None,
             cancel: None,
+            skip_empty_repos: false,
+            on_progress: None,
         })
         .await
     {
@@ -1067,6 +1129,8 @@ async fn run_git_post_commit(args: GitPostCommitArgs) -> i32 {
             persist_progress: false,
             existing_review_id: None,
             cancel: None,
+            skip_empty_repos: false,
+            on_progress: None,
         })
         .await;
     0
@@ -1630,6 +1694,34 @@ mod tests {
         assert!(is_git_in_progress_operation(&info.git_dir));
         fs::remove_dir_all(&rebase_dir).unwrap();
         assert!(!is_git_in_progress_operation(&info.git_dir));
+
+        // 9. Cursor 多根工作区：afterFileEdit 传入第二个根内文件时应定位到第二个根，无 file_path 时回退第一个根。
+        let second_repo = dir.path().join("repo-second");
+        fs::create_dir_all(second_repo.join("src")).unwrap();
+        let edited_in_second = second_repo.join("src/mod.rs");
+        fs::write(&edited_in_second, "pub fn m() {}\n").unwrap();
+        let multi_root_edit_cwd = extract_cursor_cwd(&json!({
+            "workspace_roots": [repo.to_string_lossy(), second_repo.to_string_lossy()],
+            "file_path": edited_in_second.to_string_lossy(),
+        }));
+        assert_eq!(multi_root_edit_cwd, second_repo.join("src"));
+        let multi_root_stop_cwd = extract_cursor_cwd(&json!({
+            "workspace_roots": [repo.to_string_lossy(), second_repo.to_string_lossy()],
+        }));
+        assert_eq!(multi_root_stop_cwd, repo);
+
+        // 9b. 回退匹配在父目录尚不存在且存在软链差异（如 macOS /var vs /private/var）时仍应精确命中对应根。
+        #[cfg(unix)]
+        {
+            let symlink_root = dir.path().join("repo-second-link");
+            std::os::unix::fs::symlink(&second_repo, &symlink_root).unwrap();
+            let missing_file_via_link = symlink_root.join("nonexistent-sub/new.rs");
+            let resolved_via_link = extract_cursor_cwd(&json!({
+                "workspace_roots": [repo.to_string_lossy(), second_repo.to_string_lossy()],
+                "file_path": missing_file_via_link.to_string_lossy(),
+            }));
+            assert_eq!(resolved_via_link, second_repo);
+        }
 
         server.abort();
     }
