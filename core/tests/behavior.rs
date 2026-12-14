@@ -2756,6 +2756,235 @@ fn file_diff_reads_target_when_old_rename_path_is_recreated_and_sorts_first() {
 }
 
 #[test]
+fn file_diff_and_commit_diff_return_full_text_above_preview_bytes() {
+    let mut f = Fixture::new(true);
+    let prefix = "a".repeat(250 * 1024);
+    let before_body = format!("{prefix}\nfn tail() {{ 1 }}\n");
+    let after_body = format!("{prefix}\nfn tail() {{ 2 }}\n");
+    fs::write(f.repo.join("large.rs"), &before_body).unwrap();
+    git(&f.repo, &["add", "large.rs"]);
+    git(&f.repo, &["commit", "-m", "add large.rs"]);
+
+    fs::write(f.repo.join("large.rs"), &after_body).unwrap();
+    git(&f.repo, &["add", "large.rs"]);
+
+    let status = f.status();
+    let entry = status["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["displayPath"] == "large.rs")
+        .unwrap();
+    let diff = f.call(
+        "git.diff",
+        json!({
+            "repoId": f.rid,
+            "pathKey": entry["pathKey"],
+            "group": "index"
+        }),
+    );
+    assert_eq!(diff["before"]["truncated"], false);
+    assert_eq!(diff["after"]["truncated"], false);
+    assert_eq!(diff["before"]["text"], before_body);
+    assert_eq!(diff["after"]["text"], after_body);
+
+    git(&f.repo, &["commit", "-m", "update tail"]);
+    let head_oid = git(&f.repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let commit_files = f.call(
+        "git.commitFiles",
+        json!({ "repoId": f.rid, "commitOid": head_oid }),
+    );
+    let cf = commit_files
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["displayPath"] == "large.rs")
+        .unwrap();
+    let cdiff = f.call(
+        "git.commitDiff",
+        json!({
+            "repoId": f.rid,
+            "commitOid": head_oid,
+            "pathKey": cf["pathKey"]
+        }),
+    );
+    assert_eq!(cdiff["before"]["truncated"], false);
+    assert_eq!(cdiff["after"]["truncated"], false);
+    assert_eq!(cdiff["before"]["text"], before_body);
+    assert_eq!(cdiff["after"]["text"], after_body);
+}
+
+#[test]
+fn file_diff_omits_text_and_marks_truncated_when_exceeding_diff_preview_bytes() {
+    let mut f = Fixture::new(true);
+    let prefix = "x".repeat(5 * 1024 * 1024 + 1024);
+    let before_body = format!("{prefix}\nold_tail\n");
+    let after_body = format!("{prefix}\nnew_tail\n");
+    fs::write(f.repo.join("huge.txt"), &before_body).unwrap();
+    git(&f.repo, &["add", "huge.txt"]);
+    git(&f.repo, &["commit", "-m", "add huge.txt"]);
+
+    fs::write(f.repo.join("huge.txt"), &after_body).unwrap();
+    git(&f.repo, &["add", "huge.txt"]);
+
+    let status = f.status();
+    let entry = status["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["displayPath"] == "huge.txt")
+        .unwrap();
+    let diff = f.call(
+        "git.diff",
+        json!({
+            "repoId": f.rid,
+            "pathKey": entry["pathKey"],
+            "group": "index"
+        }),
+    );
+    assert_eq!(diff["before"]["truncated"], true);
+    assert!(diff["before"]["text"].is_null());
+    assert_eq!(diff["before"]["byteLength"], before_body.len() as u64);
+    assert_eq!(diff["after"]["truncated"], true);
+    assert!(diff["after"]["text"].is_null());
+    assert_eq!(diff["after"]["byteLength"], after_body.len() as u64);
+}
+
+#[test]
+fn file_diff_worktree_and_read_sides_short_circuit_above_5mib_and_16mib() {
+    let mut f = Fixture::new(true);
+    let medium_prefix = "m".repeat(250 * 1024);
+    let medium_before = format!("{medium_prefix}\nold_line\n");
+    let medium_after = format!("{medium_prefix}\nnew_line\n");
+    fs::write(f.repo.join("medium.rs"), &medium_before).unwrap();
+    git(&f.repo, &["add", "medium.rs"]);
+    git(&f.repo, &["commit", "-m", "add medium.rs"]);
+    fs::write(f.repo.join("medium.rs"), &medium_after).unwrap();
+
+    let status = f.status();
+    let medium_entry = status["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["displayPath"] == "medium.rs")
+        .unwrap();
+    let medium_diff = f.call(
+        "git.diff",
+        json!({
+            "repoId": f.rid,
+            "pathKey": medium_entry["pathKey"],
+            "group": "worktree"
+        }),
+    );
+    assert_eq!(medium_diff["before"]["truncated"], false);
+    assert_eq!(medium_diff["after"]["truncated"], false);
+    assert_eq!(medium_diff["before"]["text"], medium_before);
+    assert_eq!(medium_diff["after"]["text"], medium_after);
+
+    // > 16 MiB (exceeding MAX_BLOB) in both index and worktree must short-circuit cleanly
+    // instead of returning a CONTENT_LIMIT error.
+    let over_max_len = 16 * 1024 * 1024 + 1024;
+    let over_max_before = vec![b'a'; over_max_len];
+    let mut over_max_after = vec![b'a'; over_max_len];
+    over_max_after[over_max_len - 1] = b'b';
+    fs::write(f.repo.join("giant.txt"), &over_max_before).unwrap();
+    git(&f.repo, &["add", "giant.txt"]);
+    git(&f.repo, &["commit", "-m", "add giant.txt"]);
+    fs::write(f.repo.join("giant.txt"), &over_max_after).unwrap();
+
+    let status = f.status();
+    let giant_entry = status["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["displayPath"] == "giant.txt")
+        .unwrap();
+    let giant_diff = f.call(
+        "git.diff",
+        json!({
+            "repoId": f.rid,
+            "pathKey": giant_entry["pathKey"],
+            "group": "worktree"
+        }),
+    );
+    assert_eq!(giant_diff["before"]["truncated"], true);
+    assert!(giant_diff["before"]["text"].is_null());
+    assert_eq!(giant_diff["before"]["byteLength"], over_max_len as u64);
+    assert_eq!(giant_diff["after"]["truncated"], true);
+    assert!(giant_diff["after"]["text"].is_null());
+    assert_eq!(giant_diff["after"]["byteLength"], over_max_len as u64);
+}
+
+#[test]
+fn snapshot_diff_hydrates_full_text_and_short_circuits_above_diff_preview_bytes() {
+    let mut f = Fixture::new(true);
+    let medium_prefix = "s".repeat(250 * 1024);
+    let medium_before = format!("{medium_prefix}\nold_tail\n");
+    let medium_after = format!("{medium_prefix}\nnew_tail\n");
+    let small_before = "small before\n";
+    let huge_after = format!("{}\ntail\n", "h".repeat(5 * 1024 * 1024 + 1024));
+    let huge_both_before = format!("{}\nold\n", "b".repeat(5 * 1024 * 1024 + 512));
+    let huge_both_after = format!("{}\nnew\n", "b".repeat(5 * 1024 * 1024 + 512));
+
+    fs::write(f.repo.join("medium.rs"), &medium_before).unwrap();
+    fs::write(f.repo.join("one_side_huge.txt"), small_before).unwrap();
+    fs::write(f.repo.join("both_huge.txt"), &huge_both_before).unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "base files"]);
+
+    fs::write(f.repo.join("medium.rs"), &medium_after).unwrap();
+    fs::write(f.repo.join("one_side_huge.txt"), &huge_after).unwrap();
+    fs::write(f.repo.join("both_huge.txt"), &huge_both_after).unwrap();
+    git(&f.repo, &["add", "."]);
+
+    let batch = f.call(
+        "snapshot.captureBatch",
+        json!({ "workspaceId": f.ws, "repositories": [{ "repoId": f.rid }] }),
+    );
+    let snap = &batch[0];
+    let snap_id = snap["id"].as_str().unwrap();
+    let files = snap["files"].as_array().unwrap();
+
+    let key_of = |name: &str| {
+        files
+            .iter()
+            .find(|item| item["displayPath"] == name)
+            .unwrap()["pathKey"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let medium_diff = f.call(
+        "snapshot.diff",
+        json!({ "snapshotId": snap_id, "pathKey": key_of("medium.rs") }),
+    );
+    assert_eq!(medium_diff["before"]["truncated"], false);
+    assert_eq!(medium_diff["after"]["truncated"], false);
+    assert_eq!(medium_diff["before"]["text"], medium_before);
+    assert_eq!(medium_diff["after"]["text"], medium_after);
+
+    let one_side = f.call(
+        "snapshot.diff",
+        json!({ "snapshotId": snap_id, "pathKey": key_of("one_side_huge.txt") }),
+    );
+    assert_eq!(one_side["before"]["truncated"], false);
+    assert_eq!(one_side["before"]["text"], small_before);
+    assert_eq!(one_side["after"]["truncated"], true);
+    assert!(one_side["after"]["text"].is_null());
+    assert_eq!(one_side["after"]["byteLength"], huge_after.len() as u64);
+
+    let both_huge = f.call(
+        "snapshot.diff",
+        json!({ "snapshotId": snap_id, "pathKey": key_of("both_huge.txt") }),
+    );
+    assert_eq!(both_huge["before"]["truncated"], true);
+    assert!(both_huge["before"]["text"].is_null());
+    assert_eq!(both_huge["after"]["truncated"], true);
+    assert!(both_huge["after"]["text"].is_null());
+}
+
+#[test]
 fn concurrent_workers_share_wal_and_state_without_sqlite_busy() {
     let mut f = Fixture::new(true);
     f.staged("concurrent content\n");

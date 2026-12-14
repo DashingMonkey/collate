@@ -287,10 +287,12 @@ function Special({ content, side }: { content: Content; side: string }) {
             ? t('preview.gitlink', { oid: content.gitOid ?? '' })
             : content.binary
               ? t('preview.binaryBytes', { bytes: content.byteLength.toLocaleString() })
-              : t('preview.fileBytesMode', {
-                  bytes: content.byteLength.toLocaleString(),
-                  mode: content.mode,
-                })}
+              : content.truncated && content.text == null
+                ? t('preview.tooLargeBytes', { bytes: content.byteLength.toLocaleString() })
+                : t('preview.fileBytesMode', {
+                    bytes: content.byteLength.toLocaleString(),
+                    mode: content.mode,
+                  })}
       </p>
     </div>
   );
@@ -496,13 +498,19 @@ export function Preview({
     });
   }
   // Only explicit, whitelisted fields cross IPC. Preview identity is never a filesystem path.
+  const isTooLargeDiff = !!(
+    data &&
+    'before' in data &&
+    ((data.before.truncated && data.before.text == null) || (data.after.truncated && data.after.text == null))
+  );
   const isTextDiff = !!(
     data &&
     'before' in data &&
     !data.before.binary &&
     !data.after.binary &&
     data.before.kind !== 'gitlink' &&
-    data.after.kind !== 'gitlink'
+    data.after.kind !== 'gitlink' &&
+    !isTooLargeDiff
   );
   const jumpLine = target.kind === 'reportFile' || target.kind === 'snapshot' ? target.line : undefined;
   const jumpEndLine = target.kind === 'reportFile' || target.kind === 'snapshot' ? target.endLine : undefined;
@@ -644,7 +652,7 @@ export function Preview({
             </button>
           </div>
         )}
-        {data && 'before' in data && (
+        {isTextDiff && (
           <button
             className={inline ? 'toggled' : ''}
             title={inline ? t('workbench:preview.sideBySideDiff') : t('workbench:preview.inlineDiff')}
@@ -681,7 +689,8 @@ export function Preview({
           {data.before.binary ||
           data.after.binary ||
           data.before.kind === 'gitlink' ||
-          data.after.kind === 'gitlink' ? (
+          data.after.kind === 'gitlink' ||
+          isTooLargeDiff ? (
             <div className="binary-diff">
               <Special side="Before" content={data.before} />
               <Special side="After" content={data.after} />
@@ -725,6 +734,7 @@ export function Preview({
                 useInlineViewWhenSpaceIsLimited: false,
                 ignoreTrimWhitespace: !showWhitespace,
                 hideUnchangedRegions: { enabled: collapseUnchanged },
+                maxComputationTime: 5000,
                 minimap: { enabled: false },
                 fontSize: 12.5,
                 lineHeight: 20,
@@ -737,9 +747,7 @@ export function Preview({
               }}
             />
           )}
-          {(data.before.truncated || data.after.truncated) && (
-            <div className="notice">{t('workbench:preview.truncatedNotice')}</div>
-          )}
+          {isTooLargeDiff && <div className="notice">{t('workbench:preview.diffTooLargeNotice')}</div>}
         </>
       ) : data.binary || data.kind === 'absent' ? (
         <Special side={t('workbench:preview.fileSide')} content={data} />

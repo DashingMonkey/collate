@@ -38,6 +38,9 @@ pub const GIT_STRIPPED_ENV_VARS: &[&str] = &[
 
 pub const MAX_BLOB: usize = 16 * 1024 * 1024;
 pub const PREVIEW_BYTES: usize = 192 * 1024;
+/// UI 全文 Diff 预览的单侧字节上限（对齐 VS Code / Monaco：常见大源码文件完整传给 DiffEditor，
+/// 超出上限时熔断不再截断前部，避免文件后半段改动丢失或误报“无变更”）。
+pub const DIFF_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
 /// status 条目及其原始路径（路径供指纹与批量 token 复用，避免再查一次 SQLite）。
 type StatusEntry = (ChangeEntry, Vec<u8>, Option<Vec<u8>>);
 
@@ -1774,6 +1777,52 @@ impl Git {
         };
         store.put_blob(&bytes, None, &mode)
     }
+    fn working_file_diff_preview(root: &Path, path: &[u8]) -> Result<Content> {
+        let target = checked_path(root, path)?;
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Content::absent()),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() {
+            let bytes = raw(link_beneath(root, path)?.as_os_str());
+            return Ok(diff_preview(&bytes, None, "120000"));
+        }
+        if !meta.is_file() {
+            return Err(AppError::i18n(
+                "UNSUPPORTED_CAPABILITY",
+                "git.entryNotRegularFile",
+                "该条目不是普通文件",
+            ));
+        }
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                "100755"
+            } else {
+                "100644"
+            }
+        };
+        #[cfg(not(unix))]
+        let mode = "100644";
+        if meta.len() > DIFF_PREVIEW_BYTES as u64 {
+            return Ok(diff_preview_too_large(meta.len(), None, mode));
+        }
+        let bytes = read_beneath(root, path, DIFF_PREVIEW_BYTES)?;
+        let after = fs::symlink_metadata(&target)?;
+        if after.file_type().is_symlink()
+            || meta.modified().ok() != after.modified().ok()
+            || meta.len() != after.len()
+        {
+            return Err(AppError::i18n(
+                "STATE_CHANGED",
+                "git.fileChangedDuringRead",
+                "文件读取期间发生变化",
+            ));
+        }
+        Ok(diff_preview(&bytes, None, mode))
+    }
     fn working_file_raw(root: &Path, path: &[u8]) -> Result<Option<(Vec<u8>, String)>> {
         let target = checked_path(root, path)?;
         let meta = match fs::symlink_metadata(&target) {
@@ -1898,10 +1947,7 @@ impl Git {
             index_content
         } else {
             // 预览读到的内容顺手记进 observed：用户看过的文件在暂存前可以补一次内容级复核。
-            match Self::working_file_raw(&paths.root, &path)? {
-                Some((bytes, mode)) => preview(&bytes, None, &mode),
-                None => Content::absent(),
-            }
+            Self::working_file_diff_preview(&paths.root, &path)?
         };
         Ok(Diff {
             before,
@@ -1913,8 +1959,13 @@ impl Git {
                 .map(|p| String::from_utf8_lossy(p).into()),
         })
     }
-    /// 一次 `cat-file --batch` 读取多个 blob 的预览（不落盘）；缺失对象按 absent 处理。
-    fn read_sides(&self, root: &Path, items: &[(Option<String>, String)]) -> Result<Vec<Content>> {
+    /// 先 `cat-file --batch-check` 检查对象大小，对超过 `DIFF_PREVIEW_BYTES` 的 blob 直接熔断短路，
+    /// 仅对限额内的 blob 执行 `cat-file --batch` 读取 Diff 预览（不落盘）；缺失对象按 absent 处理。
+    pub(crate) fn read_sides(
+        &self,
+        root: &Path,
+        items: &[(Option<String>, String)],
+    ) -> Result<Vec<Content>> {
         let mut oids: Vec<String> = Vec::new();
         for (oid, mode) in items {
             let Some(oid) = oid.as_ref().filter(|oid| {
@@ -1922,13 +1973,64 @@ impl Git {
             }) else {
                 continue;
             };
+            valid_oid(oid)?;
             if !oids.contains(oid) {
                 oids.push(oid.clone());
             }
         }
-        let mut by_oid: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut readable: Vec<String> = Vec::new();
+        let mut too_large: HashMap<String, u64> = HashMap::new();
         if !oids.is_empty() {
             let input = oids.join("\n") + "\n";
+            let out = self.run(
+                root,
+                &["cat-file", "--batch-check"],
+                Some(input.as_bytes()),
+                false,
+            )?;
+            if !out.success {
+                return Err(git_error(&out.stderr));
+            }
+            let lines: Vec<&[u8]> = out
+                .stdout
+                .split(|c| *c == b'\n')
+                .filter(|line| !line.is_empty())
+                .collect();
+            if lines.len() != oids.len() {
+                return Err(AppError::i18n(
+                    "GIT_PARSE_ERROR",
+                    "git.batchOutputTruncated",
+                    "batch 输出截断",
+                ));
+            }
+            for (oid, line) in oids.iter().zip(lines) {
+                let header = String::from_utf8_lossy(line);
+                let mut parts = header.split(' ');
+                let _ = parts.next();
+                let kind = parts.next().unwrap_or_default();
+                if kind == "missing" {
+                    continue;
+                }
+                let size: u64 = parts.next().unwrap_or_default().parse().map_err(|_| {
+                    AppError::i18n("GIT_PARSE_ERROR", "git.invalidObjectSize", "无效对象大小")
+                })?;
+                if kind != "blob" {
+                    return Err(AppError::i18n(
+                        "SNAPSHOT_INCOMPLETE",
+                        "git.objectNotBlob",
+                        "对象不是 blob",
+                    ));
+                }
+                if size > DIFF_PREVIEW_BYTES as u64 {
+                    too_large.insert(oid.clone(), size);
+                } else {
+                    readable.push(oid.clone());
+                }
+            }
+        }
+        let mut by_oid: HashMap<String, Vec<u8>> = HashMap::new();
+        if !readable.is_empty() {
+            let input = readable.join("\n") + "\n";
             let out = self.run(
                 root,
                 &["cat-file", "--batch"],
@@ -1939,7 +2041,7 @@ impl Git {
                 return Err(git_error(&out.stderr));
             }
             let mut cursor = 0usize;
-            for oid in &oids {
+            for oid in &readable {
                 let nl = out.stdout[cursor..]
                     .iter()
                     .position(|c| *c == b'\n')
@@ -1970,15 +2072,6 @@ impl Git {
                         "对象不是 blob",
                     ));
                 }
-                if size > MAX_BLOB {
-                    return Err(AppError::i18n(
-                        "CONTENT_LIMIT",
-                        "git.objectTooLarge",
-                        format!(
-                            "对象大小 {size} 字节，超过当前工程限制 {MAX_BLOB} 字节；未生成不完整快照"
-                        ),
-                    ));
-                }
                 let body = nl + 1;
                 let end = body + size;
                 if end >= out.stdout.len() || out.stdout[end] != b'\n' {
@@ -2001,12 +2094,16 @@ impl Git {
                 if mode == "160000" {
                     return Content {
                         kind: "gitlink".into(),
+                        git_oid: oid.clone(),
                         mode: mode.clone(),
                         ..Content::absent()
                     };
                 }
+                if let Some(&size) = oid.as_ref().and_then(|oid| too_large.get(oid)) {
+                    return diff_preview_too_large(size, oid.clone(), mode);
+                }
                 match oid.as_ref().and_then(|oid| by_oid.get(oid)) {
-                    Some(bytes) => preview(bytes, oid.clone(), mode),
+                    Some(bytes) => diff_preview(bytes, oid.clone(), mode),
                     None => Content::absent(),
                 }
             })
@@ -2190,6 +2287,39 @@ pub fn preview(bytes: &[u8], oid: Option<String>, mode: &str) -> Content {
         mode: mode.into(),
         text,
         truncated: bytes.len() > PREVIEW_BYTES,
+    }
+}
+fn diff_preview_too_large(size: u64, oid: Option<String>, mode: &str) -> Content {
+    Content {
+        kind: "stored".into(),
+        blob_id: None,
+        git_oid: oid,
+        byte_length: u32::try_from(size).unwrap_or(u32::MAX),
+        binary: false,
+        mode: mode.into(),
+        text: None,
+        truncated: true,
+    }
+}
+/// UI 全文 Diff 预览：不超过 `DIFF_PREVIEW_BYTES` 时返回完整 UTF-8 文本；
+/// 超过上限时返回 `text: None, truncated: true`，由前端熔断提示文件过大而非截断前部比对。
+pub fn diff_preview(bytes: &[u8], oid: Option<String>, mode: &str) -> Content {
+    let binary = bytes.contains(&0) || std::str::from_utf8(bytes).is_err();
+    let truncated = !binary && bytes.len() > DIFF_PREVIEW_BYTES;
+    let text = if binary || truncated {
+        None
+    } else {
+        Some(std::str::from_utf8(bytes).unwrap().into())
+    };
+    Content {
+        kind: "stored".into(),
+        blob_id: None,
+        git_oid: oid,
+        byte_length: bytes.len() as u32,
+        binary,
+        mode: mode.into(),
+        text,
+        truncated,
     }
 }
 /// 路径限定 status 的单条记录：只保留 file_diff 需要的字段。

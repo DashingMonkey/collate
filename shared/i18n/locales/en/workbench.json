@@ -407,8 +407,10 @@
     "absent": "File does not exist",
     "gitlink": "Submodule ref {{oid}}",
     "binaryBytes": "Binary / non-UTF-8 content · {{bytes}} bytes",
+    "tooLargeBytes": "File too large ({{bytes}} bytes) for full diff",
     "fileBytesMode": "{{bytes}} bytes · mode {{mode}}",
     "truncatedNotice": "Large file truncated for preview; full content is not shown.",
+    "diffTooLargeNotice": "File exceeds the 5 MiB preview limit and cannot be compared in full.",
     "relocatedNotice": "Working tree changed; relocated from line {{from}} to line {{to}} via report code anchor."
   },
   "workbench": {

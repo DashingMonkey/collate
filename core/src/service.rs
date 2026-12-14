@@ -1,6 +1,6 @@
 use crate::{
     error::{AppError, Result, invalid, invalid_i18n},
-    git::{Git, PREVIEW_BYTES, git_error, valid_oid},
+    git::{DIFF_PREVIEW_BYTES, Git, git_error, valid_oid},
     lease::{NamedFileLock, SessionLease},
     model::*,
     store::{GC_GRACE_SECONDS, GC_RETENTION_DAYS, OpenMode, SCHEMA_VERSION, Store, encode},
@@ -369,15 +369,19 @@ impl Service {
                     .find(|f| f.path_key == key)
                     .ok_or_else(|| invalid_i18n("git.fileNotInCommit", "文件不属于所选提交"))?;
                 let root = Git::paths(&self.store, repo)?.root;
-                let read = |c: Content| -> Result<Content> {
-                    match c.git_oid {
-                        Some(oid) => self.git()?.object(&self.store, &root, &oid, &c.mode, false),
-                        None => Ok(c),
-                    }
-                };
+                let mut sides = self
+                    .git()?
+                    .read_sides(
+                        &root,
+                        &[
+                            (file.before.git_oid, file.before.mode),
+                            (file.after.git_oid, file.after.mode),
+                        ],
+                    )?
+                    .into_iter();
                 value(Diff {
-                    before: read(file.before)?,
-                    after: read(file.after)?,
+                    before: sides.next().unwrap_or_else(Content::absent),
+                    after: sides.next().unwrap_or_else(Content::absent),
                     path: file.display_path,
                     old_path: file.old_display_path,
                 })
@@ -394,8 +398,8 @@ impl Service {
                         invalid_i18n("snapshot.fileNotInSnapshot", "快照不包含该文件")
                     })?;
                 value(Diff {
-                    before: self.store.hydrate(&file.before, PREVIEW_BYTES)?,
-                    after: self.store.hydrate(&file.after, PREVIEW_BYTES)?,
+                    before: self.store.hydrate_diff(&file.before, DIFF_PREVIEW_BYTES)?,
+                    after: self.store.hydrate_diff(&file.after, DIFF_PREVIEW_BYTES)?,
                     path: file.display_path.clone(),
                     old_path: file.old_display_path.clone(),
                 })

@@ -68,6 +68,7 @@ pub const MAX_FAST_LEAD_SOFT_ROUNDS: usize = 12;
 const FAST_WRAP_UP_ROUND: usize = 10;
 pub const FAST_INLINE_DIFF_MAX_BYTES: usize = 24 * 1024;
 pub const FAST_INLINE_DIFF_MAX_FILES: usize = 8;
+pub const MAX_TOOL_DIFF_PATCH_BYTES: usize = 256 * 1024;
 const FAST_RATE_LIMIT_MAX_RETRIES: u32 = 1;
 const FAST_RATE_LIMIT_MAX_WAIT_MS: u64 = 10_000;
 const MESSAGE_STREAM_THROTTLE_MS: u64 = 40;
@@ -152,6 +153,22 @@ pub fn add_usage(total: &Map<String, Value>, next: &Map<String, Value>) -> Map<S
         }
     }
     result
+}
+
+fn truncate_patch_utf8(patch: String, max_bytes: usize) -> (String, bool) {
+    if patch.len() <= max_bytes {
+        return (patch, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(nl) = patch[..cut].rfind('\n')
+        && nl > 0
+    {
+        cut = nl + 1;
+    }
+    (patch[..cut].to_string(), true)
 }
 
 pub fn unified_patch(
@@ -1189,12 +1206,33 @@ impl ReviewRuntime {
                                 .cloned()
                                 .and_then(|v| serde_json::from_value(v).ok())
                                 .unwrap_or_else(Content::absent);
-                            let patch = unified_patch(
-                                &file.display_path,
-                                file.old_display_path.as_deref(),
-                                &file.change,
-                                &before,
-                                &after,
+                            if (before.truncated && before.text.is_none())
+                                || (after.truncated && after.text.is_none())
+                            {
+                                return Ok(CachedToolResult {
+                                    status: "failed".to_string(),
+                                    file_path: None,
+                                    error_code: Some("CONTENT_LIMIT".to_string()),
+                                    content: json!({
+                                        "error": {
+                                            "code": "CONTENT_LIMIT",
+                                            "message": format!(
+                                                "File diff exceeds size limit: {}",
+                                                file.display_path
+                                            )
+                                        }
+                                    }),
+                                });
+                            }
+                            let (patch, patch_truncated) = truncate_patch_utf8(
+                                unified_patch(
+                                    &file.display_path,
+                                    file.old_display_path.as_deref(),
+                                    &file.change,
+                                    &before,
+                                    &after,
+                                ),
+                                MAX_TOOL_DIFF_PATCH_BYTES,
                             );
                             Ok(CachedToolResult {
                                 status: "completed".to_string(),
@@ -1206,7 +1244,7 @@ impl ReviewRuntime {
                                     "path": file.display_path,
                                     "oldPath": file.old_display_path,
                                     "change": file.change,
-                                    "truncated": before.truncated || after.truncated,
+                                    "truncated": before.truncated || after.truncated || patch_truncated,
                                     "patch": patch,
                                 }),
                             })
@@ -4054,6 +4092,10 @@ impl Executor {
                         .cloned()
                         .and_then(|v| serde_json::from_value(v).ok())
                         .unwrap_or_else(Content::absent);
+                    if before.truncated || after.truncated {
+                        fits = false;
+                        break;
+                    }
                     let patch = unified_patch(
                         &file.display_path,
                         file.old_display_path.as_deref(),
@@ -11007,8 +11049,11 @@ mod tests {
                 "reviews.create",
                 json!({
                     "workspaceId": ws_id,
-                    "repositories": [{ "repoId": repo_id }],
+                    "mode": "codebase",
+                    "targets": [{ "repoId": repo_id, "source": "working", "paths": [] }],
+                    "profileId": profile_id,
                     "intent": "zero vuln completeWithoutReport conflict test",
+                    "policy": { "exclusions": [] },
                 }),
             )
             .await
@@ -11088,7 +11133,7 @@ mod tests {
                     profile,
                     created_review_id: review_id.clone(),
                     expected_version: version,
-                    review_mode: ReviewMode::Staged,
+                    review_mode: ReviewMode::Codebase,
                     ai_locale: Locale::En,
                     custom_skill: None,
                     coverage: Coverage {
@@ -11121,5 +11166,129 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inspected["state"].as_str(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn read_diff_rejects_omitted_large_snapshot_diff_with_content_limit() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_repo = init_staged_repo(&repo_dir);
+
+        // Create a one-sided > 5 MiB staged change so snapshot.diff returns
+        // before.text = Some(...) and after = { truncated: true, text: None }.
+        let huge_after = format!("{}\ntail\n", "z".repeat(5 * 1024 * 1024 + 1024));
+        std::fs::write(git_repo.join("huge_one_side.txt"), "small before\n").unwrap();
+        git(&git_repo, &["add", "huge_one_side.txt"]);
+        git(&git_repo, &["commit", "-m", "add small baseline"]);
+        std::fs::write(git_repo.join("huge_one_side.txt"), &huge_after).unwrap();
+        git(&git_repo, &["add", "huge_one_side.txt"]);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let opened = core
+            .call("workspace.open", json!({ "path": repo_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+        let batch = core
+            .call(
+                "snapshot.captureBatch",
+                json!({ "workspaceId": ws_id, "repositories": [{ "repoId": repo_id }] }),
+            )
+            .await
+            .unwrap();
+        let snap: Snapshot = serde_json::from_value(batch[0].clone()).unwrap();
+        let huge_file = snap
+            .files
+            .iter()
+            .find(|f| f.display_path == "huge_one_side.txt")
+            .unwrap()
+            .clone();
+
+        let profile: ProfileRecord = serde_json::from_value(json!({
+            "id": "p1",
+            "name": "test",
+            "hasKey": false,
+            "version": 1,
+            "config": {
+                "provider": "compatible",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "model": "test-model",
+                "authMode": "none",
+                "maxInputBytes": 200000,
+                "maxOutputTokens": 4096,
+                "maxToolCalls": 10,
+                "timeoutSeconds": 10,
+                "exclusions": [],
+                "thinking": "default"
+            }
+        }))
+        .unwrap();
+
+        let runtime = ReviewRuntime {
+            core: core.clone(),
+            snapshots: vec![snap.clone()],
+            profile,
+            review_id: "r1".to_string(),
+            review_mode: ReviewMode::Staged,
+            ai_locale: Locale::En,
+            repo_names: HashMap::from([(snap.repo_id.clone(), "repo".to_string())]),
+            repo_sources: HashMap::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            fetched_diffs: Mutex::new(HashSet::new()),
+            read_files: Mutex::new(HashMap::new()),
+            limitations: Mutex::new(Vec::new()),
+            diff_cache: Arc::new(Mutex::new(HashMap::new())),
+            context_cache: Mutex::new(HashMap::new()),
+        };
+
+        let tool_call: ToolCall = serde_json::from_value(json!({
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "read_diff",
+                "arguments": json!({
+                    "snapshotId": snap.id,
+                    "pathKey": huge_file.path_key,
+                })
+                .to_string(),
+            }
+        }))
+        .unwrap();
+
+        let outcome = runtime
+            .execute_readonly_tool_call(
+                tool_call,
+                Arc::new(Mutex::new(HashSet::new())),
+                Arc::new(|_| {}),
+                false,
+            )
+            .await;
+
+        assert_eq!(outcome.status.as_deref(), Some("failed"));
+        let parsed: Value = serde_json::from_str(&outcome.content).unwrap();
+        assert_eq!(parsed["error"]["code"].as_str(), Some("CONTENT_LIMIT"));
+        assert!(runtime.fetched_diffs.lock().unwrap().is_empty());
+        assert_eq!(runtime.limitations.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn truncate_patch_utf8_respects_limit_and_line_boundary() {
+        let small = "diff --git a/a b/a\n+ok\n".to_string();
+        let (out, truncated) = truncate_patch_utf8(small.clone(), 1024);
+        assert!(!truncated);
+        assert_eq!(out, small);
+
+        let large = format!("header\n{}\n", "+你好世界\n".repeat(100));
+        let (cut, truncated) = truncate_patch_utf8(large, 64);
+        assert!(truncated);
+        assert!(cut.len() <= 64);
+        assert!(cut.ends_with('\n'));
     }
 }

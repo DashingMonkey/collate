@@ -407,8 +407,10 @@
     "absent": "文件不存在",
     "gitlink": "子模块引用 {{oid}}",
     "binaryBytes": "二进制 / 非 UTF-8 内容 · {{bytes}} 字节",
+    "tooLargeBytes": "文件过大（{{bytes}} 字节），无法全文比对",
     "fileBytesMode": "{{bytes}} 字节 · mode {{mode}}",
     "truncatedNotice": "大文件仅预览前部，未显示全部内容。",
+    "diffTooLargeNotice": "文件超过 5 MiB 预览上限，无法进行全文 Diff 比对。",
     "relocatedNotice": "工作区文件已变更，已按报告上下文锚点从第 {{from}} 行自动定位至第 {{to}} 行。"
   },
   "workbench": {

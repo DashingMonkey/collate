@@ -574,6 +574,31 @@ impl Store {
         }
         Ok(result)
     }
+    /// 为 UI 全文 Diff 预览水合归档 blob：不超过 `limit` 返回完整文本，
+    /// 超过 `limit` 返回 `text: None, truncated: true` 由前端熔断，避免前缀截断丢失后半段变更。
+    pub fn hydrate_diff(&self, content: &Content, limit: usize) -> Result<Content> {
+        let mut result = content.clone();
+        if let Some(hash) = &content.blob_id {
+            let bytes = self.read_blob(hash)?;
+            if !content.binary {
+                if bytes.len() > limit {
+                    result.text = None;
+                    result.truncated = true;
+                } else {
+                    let s = String::from_utf8(bytes).map_err(|_| {
+                        AppError::i18n(
+                            "STORAGE_CORRUPT",
+                            "storage.archivedEncodingMismatch",
+                            "归档编码不匹配",
+                        )
+                    })?;
+                    result.text = Some(s);
+                    result.truncated = false;
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 /// 增量迁移：只做幂等 DDL，整段在事务内执行；版本号在提交后写入，
 /// 即使中途崩溃，下次打开也会从头重放（`IF NOT EXISTS` 保证可重入）。
