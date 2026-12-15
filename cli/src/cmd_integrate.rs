@@ -749,7 +749,10 @@ pub async fn run_doctor(args: DoctorArgs) -> i32 {
     let data_root = resolve_data_root();
     match &data_root {
         Ok(root) => {
+            // 仅 unix 分支会改写这两个变量，Windows 上必须屏蔽 unused_mut。
+            #[allow(unused_mut)]
             let mut details = Vec::new();
+            #[allow(unused_mut)]
             let mut status = "ok";
             #[cfg(unix)]
             if root.exists()

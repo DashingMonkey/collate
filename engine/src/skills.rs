@@ -786,7 +786,13 @@ pub fn validate_subpath_lexical(subpath: &str) -> Result<Vec<String>, AppError> 
     }
     let has_win_drive =
         raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':';
-    if raw.contains('\0') || raw.contains('\\') || Path::new(raw).is_absolute() || has_win_drive {
+    // 词法校验必须跨平台一致：Windows 上 Path::new("/abs").is_absolute() 为 false，不能依赖宿主语义。
+    if raw.contains('\0')
+        || raw.contains('\\')
+        || raw.starts_with('/')
+        || Path::new(raw).is_absolute()
+        || has_win_drive
+    {
         return Err(collate_error(
             "INVALID_ARGUMENT",
             "skills.invalidSubpath",

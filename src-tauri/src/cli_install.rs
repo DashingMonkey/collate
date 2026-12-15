@@ -674,7 +674,7 @@ pub fn cli_install() -> Result<CliInstallStatus, AppError> {
 
     #[cfg(windows)]
     {
-        let _ = install_bin;
+        let _ = (&bundled, install_bin);
         update_windows_user_path(&install_dir, true)?;
     }
 

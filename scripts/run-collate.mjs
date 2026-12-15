@@ -111,10 +111,30 @@ if (!bin) {
   failMissing(args);
 }
 
-const child = spawn(bin, args, {
-  stdio: 'inherit',
-  windowsHide: true,
-});
+// Node 18.20+/20.12+/22+ 直接 spawn .cmd/.bat 会抛 EINVAL（CVE-2024-27980 防护），
+// Windows 下这类包装脚本必须经 cmd.exe 转发；仅对含空白或 cmd 元字符的参数加引号。
+function quoteCmdArg(value) {
+  const text = String(value);
+  if (text !== '' && !/[\s"&|<>^()%!]/.test(text)) {
+    return text;
+  }
+  return `"${text.replace(/"/g, '^"')}"`;
+}
+
+function spawnCollate(bin, args) {
+  const options = { stdio: 'inherit', windowsHide: true };
+  if (isWindows && /\.(cmd|bat)$/i.test(bin)) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const line = [bin, ...args].map(quoteCmdArg).join(' ');
+    return spawn(comspec, ['/d', '/s', '/c', `"${line}"`], {
+      ...options,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawn(bin, args, options);
+}
+
+const child = spawnCollate(bin, args);
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
