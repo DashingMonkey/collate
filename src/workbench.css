@@ -5460,6 +5460,12 @@
   color: var(--sub);
 }
 
+/* 全局 svg 是 display:block，标题里的图标必须靠 flex 排列，否则会把标题文字挤到下一行 */
+.cli-integration-card .setting-card-title h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .cli-status-row {
   display: flex;
   flex-wrap: wrap;

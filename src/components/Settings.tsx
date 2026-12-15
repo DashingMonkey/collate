@@ -2282,7 +2282,7 @@ function CliIntegrationCard({
     <section className="setting-card cli-integration-card">
       <div className="setting-card-title">
         <h3>
-          <Terminal size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} />
+          <Terminal size={14} />
           {t('settings:application.cliTitle')}
         </h3>
         <InfoTip text={t('settings:application.cliHint')} />
