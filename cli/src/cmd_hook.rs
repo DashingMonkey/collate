@@ -110,14 +110,51 @@ pub async fn run_hook(args: HookArgs) -> i32 {
     }
 }
 
-fn read_stdin_json() -> Option<Value> {
-    let mut buf = String::new();
-    let _ = std::io::stdin().read_to_string(&mut buf);
-    let trimmed = buf.trim();
-    if trimmed.is_empty() {
-        return None;
+const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+enum StdinJsonRead {
+    Parsed(Value),
+    EmptyOrInvalid,
+    TooLarge,
+}
+
+fn read_json_from_reader<R: Read>(reader: R, max_bytes: u64) -> StdinJsonRead {
+    let mut buf = Vec::new();
+    if reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return StdinJsonRead::EmptyOrInvalid;
     }
-    serde_json::from_str(trimmed).ok()
+    if buf.len() as u64 > max_bytes {
+        return StdinJsonRead::TooLarge;
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return StdinJsonRead::EmptyOrInvalid;
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return StdinJsonRead::EmptyOrInvalid;
+    }
+    match serde_json::from_str(text) {
+        Ok(val) => StdinJsonRead::Parsed(val),
+        Err(_) => StdinJsonRead::EmptyOrInvalid,
+    }
+}
+
+fn read_stdin_json() -> Option<Value> {
+    match read_json_from_reader(std::io::stdin().lock(), MAX_HOOK_STDIN_BYTES) {
+        StdinJsonRead::Parsed(val) => Some(val),
+        StdinJsonRead::EmptyOrInvalid => None,
+        StdinJsonRead::TooLarge => {
+            eprintln!(
+                "Collate (fail-open): hook stdin payload exceeded {MAX_HOOK_STDIN_BYTES} bytes, ignoring."
+            );
+            None
+        }
+    }
 }
 
 fn is_skip_enabled() -> bool {
@@ -1724,5 +1761,36 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn read_json_from_reader_enforces_size_limit() {
+        let valid = br#"  {"ok": true}  "#;
+        assert_eq!(
+            read_json_from_reader(&valid[..], 64),
+            StdinJsonRead::Parsed(json!({ "ok": true }))
+        );
+        assert_eq!(
+            read_json_from_reader(&b"   "[..], 64),
+            StdinJsonRead::EmptyOrInvalid
+        );
+        assert_eq!(
+            read_json_from_reader(&[0xff, 0xfe][..], 64),
+            StdinJsonRead::EmptyOrInvalid
+        );
+        assert_eq!(
+            read_json_from_reader(&b"{not json"[..], 64),
+            StdinJsonRead::EmptyOrInvalid
+        );
+
+        let exact = br#"{"a":1}"#;
+        assert_eq!(
+            read_json_from_reader(&exact[..], exact.len() as u64),
+            StdinJsonRead::Parsed(json!({ "a": 1 }))
+        );
+        assert_eq!(
+            read_json_from_reader(&exact[..], (exact.len() - 1) as u64),
+            StdinJsonRead::TooLarge
+        );
     }
 }
