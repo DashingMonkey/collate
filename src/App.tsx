@@ -6028,7 +6028,7 @@ export default function App() {
                             <button
                               type="button"
                               className="btn small ghost"
-                              onClick={() => setSettingsTab('git')}
+                              onClick={() => setSettingsTab('environment')}
                             >
                               <Settings2 size={12} />
                               {t('workbench:rail.configureGitBtn')}
@@ -6093,7 +6093,7 @@ export default function App() {
                             <button
                               type="button"
                               className="btn small ghost"
-                              onClick={() => setSettingsTab('git')}
+                              onClick={() => setSettingsTab('environment')}
                             >
                               <Settings2 size={12} />
                               {t('workbench:rail.configureGitBtn')}
@@ -6844,7 +6844,7 @@ export default function App() {
         <button
           type="button"
           className="sb-btn"
-          onClick={() => setSettingsTab('git')}
+          onClick={() => setSettingsTab('environment')}
           title={
             capabilities?.git
               ? activeId && !knownHasGitRepos

@@ -279,9 +279,9 @@ function OptionalNumberField({
   );
 }
 
-export type SettingsTab = 'skills' | 'providers' | 'git' | 'application';
+export type SettingsTab = 'skills' | 'providers' | 'environment' | 'general';
 
-const SETTINGS_TAB_ORDER: readonly SettingsTab[] = ['skills', 'providers', 'git', 'application'];
+const SETTINGS_TAB_ORDER: readonly SettingsTab[] = ['skills', 'providers', 'environment', 'general'];
 
 export function Settings({ close, initialTab = 'skills' }: { close: () => void; initialTab?: SettingsTab }) {
   const { t } = useTranslation(['settings', 'common', 'errors']);
@@ -290,18 +290,11 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
   const selectedModel = useApp((s) => s.selectedModel);
   const globalExclusions = useApp((s) => s.exclusions);
   const capabilities = useApp((s) => s.capabilities);
-  const workspaces = useApp((s) => s.workspaces);
-  const activeId = useApp((s) => s.activeId);
-  const repositories = useApp((s) => s.repositories);
   const theme = useApp((s) => s.theme);
   const accent = useApp((s) => s.accent);
   const locale = useApp((s) => s.locale);
-  const resolvedLocale = useApp((s) => s.resolvedLocale);
   const aiLanguage = useApp((s) => s.aiLanguage);
   const soundEnabled = useApp((s) => s.soundEnabled);
-  const activeWorkspace = workspaces.find((w) => w.id === activeId);
-  const aiLocale = resolveAiLocale(aiLanguage, resolvedLocale);
-  const defaultCommitRulePrompt = defaultMessageRulePrompt(aiLocale);
 
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const tabBarRef = useRef<HTMLElement>(null);
@@ -382,26 +375,6 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
   const [showKey, setShowKey] = useState(false);
   const [confirmEnvOrigin, setConfirmEnvOrigin] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [globalMsgRule, setGlobalMsgRule] = useState<Rule | null>(null);
-  const [globalMsgPrompt, setGlobalMsgPrompt] = useState('');
-  const globalMsgDirtyRef = useRef(false);
-
-  useEffect(() => {
-    if (tab !== 'git') return;
-    let alive = true;
-    void call(window.collate.rules.get({ repoId: null, kind: 'message' }))
-      .then((rule) => {
-        if (!alive) return;
-        setGlobalMsgRule(rule);
-        if (!globalMsgDirtyRef.current) {
-          setGlobalMsgPrompt(extractMessageRulePrompt(rule.content, aiLocale));
-        }
-      })
-      .catch(useApp.getState().setError);
-    return () => {
-      alive = false;
-    };
-  }, [tab, aiLocale]);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>([]);
   const [remoteModelsOpen, setRemoteModelsOpen] = useState(false);
@@ -865,18 +838,18 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
           {t('settings:tabs.providers')}
         </button>
         <button
-          data-testid="settings-tab-git"
-          className={tab === 'git' ? 'active' : ''}
-          onClick={() => setTab('git')}
+          data-testid="settings-tab-environment"
+          className={tab === 'environment' ? 'active' : ''}
+          onClick={() => setTab('environment')}
         >
-          {t('settings:tabs.git')}
+          {t('settings:tabs.environment')}
         </button>
         <button
-          data-testid="settings-tab-application"
-          className={tab === 'application' ? 'active' : ''}
-          onClick={() => setTab('application')}
+          data-testid="settings-tab-general"
+          className={tab === 'general' ? 'active' : ''}
+          onClick={() => setTab('general')}
         >
-          {t('settings:tabs.application')}
+          {t('settings:tabs.general')}
         </button>
       </nav>
       {/* 固定高度的面板主体：切 tab 高度不变，内容放不下时悬浮滚动条不挤压内容 */}
@@ -888,7 +861,7 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
         viewportRef={tabBodyRef}
         viewportClassName="settings-body"
       >
-        {tab === 'skills' && <SkillsSettings onOpenGitSettings={() => setTab('git')} />}
+        {tab === 'skills' && <SkillsSettings onOpenGitSettings={() => setTab('environment')} />}
         {tab === 'providers' && (
           <div className="provider-layout">
             <aside className="provider-list">
@@ -1777,452 +1750,417 @@ export function Settings({ close, initialTab = 'skills' }: { close: () => void; 
             </div>
           </div>
         )}
-        {tab === 'git' && (
-          <div className="settings-application">
-            <section className="setting-card">
-              <div className="setting-card-head">
-                <h3>{t('settings:git.systemTitle')}</h3>
-                <span className={`git-status-pill ${capabilities?.git ? 'ok' : 'off'}`}>
-                  <span className={`sb-dot ${capabilities?.git ? '' : 'off'}`} />
-                  {capabilities?.git ? t('settings:git.statusConnected') : t('settings:git.statusMissing')}
-                </span>
-              </div>
-              <p>{capabilities?.git?.version ?? t('settings:git.gitNotDetected')}</p>
-              {(capabilities?.git?.path || capabilities?.gitError) && (
-                <code>
-                  {capabilities?.git?.path
-                    ? fullPath(capabilities.git.path, window.collate.platform)
-                    : capabilities?.gitError
-                      ? formatAppError(capabilities.gitError, t)
-                      : ''}
-                </code>
-              )}
-              {!capabilities?.git && <p className="setting-subhint">{t('settings:git.optionalDesc')}</p>}
-              <div className="form-actions">
-                {(
-                  [
-                    ['choose', t('settings:git.chooseGitPath')],
-                    ['auto', t('settings:git.autoDetect')],
-                    ['recheck', t('settings:git.recheck')],
-                  ] as const
-                ).map(([mode, label]) => (
-                  <button
-                    className="btn"
-                    disabled={busy}
-                    key={mode}
-                    onClick={() =>
-                      void run(async () => {
-                        const nextCaps = await call(window.collate.git.configure({ mode }));
-                        useApp.setState({ capabilities: nextCaps });
-                        const wsId = useApp.getState().activeId;
-                        if (nextCaps?.git && wsId) {
-                          await call(window.collate.repository.discover({ workspaceId: wsId })).catch(
-                            () => {},
-                          );
+        {tab === 'environment' && (
+          <div className="settings-application settings-column">
+            <section className="setting-group">
+              <h3 className="setting-group-title">{t('settings:git.versionControlTitle')}</h3>
+              <div className="setting-group-card">
+                <div className="setting-row setting-row-stack">
+                  <div className="setting-row-main">
+                    <div className="setting-row-title-line">
+                      <span className="setting-row-title">{t('settings:git.systemTitle')}</span>
+                      <span className={`git-status-pill ${capabilities?.git ? 'ok' : 'off'}`}>
+                        <span className={`sb-dot ${capabilities?.git ? '' : 'off'}`} />
+                        {capabilities?.git
+                          ? t('settings:git.statusConnected')
+                          : t('settings:git.statusMissing')}
+                      </span>
+                    </div>
+                    <p className="setting-row-desc">
+                      {capabilities?.git?.version ?? t('settings:git.gitNotDetected')}
+                    </p>
+                    {(capabilities?.git?.path || capabilities?.gitError) && (
+                      <code className="setting-row-code">
+                        {capabilities?.git?.path
+                          ? fullPath(capabilities.git.path, window.collate.platform)
+                          : capabilities?.gitError
+                            ? formatAppError(capabilities.gitError, t)
+                            : ''}
+                      </code>
+                    )}
+                    {!capabilities?.git && (
+                      <p className="setting-subhint">{t('settings:git.optionalDesc')}</p>
+                    )}
+                  </div>
+                  <div className="form-actions">
+                    {(
+                      [
+                        ['choose', t('settings:git.chooseGitPath')],
+                        ['auto', t('settings:git.autoDetect')],
+                        ['recheck', t('settings:git.recheck')],
+                      ] as const
+                    ).map(([mode, label]) => (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy}
+                        key={mode}
+                        onClick={() =>
+                          void run(async () => {
+                            const nextCaps = await call(window.collate.git.configure({ mode }));
+                            useApp.setState({ capabilities: nextCaps });
+                            const wsId = useApp.getState().activeId;
+                            if (nextCaps?.git && wsId) {
+                              await call(window.collate.repository.discover({ workspaceId: wsId })).catch(
+                                () => {},
+                              );
+                            }
+                            await useApp.getState().refresh();
+                          })
                         }
-                        await useApp.getState().refresh();
-                      })
-                    }
-                  >
-                    {label}
-                  </button>
-                ))}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             </section>
 
-            <section className="setting-card">
-              <div className="setting-card-title">
-                <h3>{t('settings:git.workspaceReposTitle')}</h3>
-                <InfoTip text={t('settings:git.scanScopeHint')} />
-              </div>
-              {!activeWorkspace ? (
-                <p>{t('settings:git.noWorkspaceOpen')}</p>
-              ) : (
-                <>
-                  <p>
-                    {!capabilities?.git
-                      ? t('settings:git.workspaceGitUnavailable', { workspace: activeWorkspace.displayName })
-                      : repositories.length > 0
-                        ? t('settings:git.workspaceReposSummary', {
-                            workspace: activeWorkspace.displayName,
-                            count: repositories.length,
-                          })
-                        : t('settings:git.workspaceNoRepos', { workspace: activeWorkspace.displayName })}
-                  </p>
-                  {capabilities?.git && repositories.length > 0 && (
-                    <ul className="settings-repo-list">
-                      {repositories.map((repo) => (
-                        <li key={repo.id}>
-                          <strong>{repo.displayName}</strong>
-                          <code>{fullPath(repo.rootDisplayPath, window.collate.platform)}</code>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  <div className="form-actions">
+            <CliIntegrationCard busy={busy} run={run} />
+
+            <section className="setting-group">
+              <h3 className="setting-group-title">{t('settings:application.privacyGroupTitle')}</h3>
+              <div className="setting-group-card">
+                <div className="setting-row setting-row-stack">
+                  <div className="setting-row-main">
+                    <span className="setting-row-title">{t('settings:application.privacyTitle')}</span>
+                    <p className="setting-row-desc">{t('settings:application.privacyDesc')}</p>
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={exclusionText}
+                    onChange={(e) => setExclusionText(e.target.value)}
+                    spellCheck={false}
+                    placeholder=".env*&#10;*.pem&#10;*.key"
+                  />
+                  <div className="form-actions setting-row-actions-end">
                     <button
                       type="button"
                       className="btn"
-                      disabled={busy || !capabilities?.git}
+                      disabled={busy}
+                      onClick={() => setExclusionText(DEFAULT_EXCLUSIONS.join('\n'))}
+                    >
+                      <RotateCcw size={13} />
+                      {t('settings:application.restoreDefault')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={busy}
                       onClick={() =>
                         void run(async () => {
-                          const discovery = await call(
-                            window.collate.repository.discover({ workspaceId: activeWorkspace.id }),
-                          );
-                          await useApp.getState().refresh();
-                          const count = discovery.repositoryIds.length;
-                          useApp
-                            .getState()
-                            .notify(
-                              'info',
-                              count > 0
-                                ? t('settings:git.rescanDone', { count })
-                                : t('settings:git.rescanEmpty'),
-                            );
+                          const list = exclusionText
+                            .split('\n')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          await useApp.getState().saveExclusions(list);
+                          useApp.getState().notify('success', t('settings:application.exclusionsSaved'));
                         })
                       }
                     >
-                      <RefreshCw size={13} />
-                      {t('settings:git.rescanWorkspace')}
+                      <Save size={13} />
+                      {t('settings:application.saveRules')}
                     </button>
                   </div>
-                </>
-              )}
+                </div>
+              </div>
             </section>
 
-            <section className="setting-card">
-              <div className="setting-card-title">
-                <h3>{t('settings:git.commitRuleTitle')}</h3>
-                <InfoTip text={t('settings:git.commitRuleDesc')} />
-              </div>
-              <textarea
-                rows={5}
-                value={globalMsgPrompt}
-                disabled={!globalMsgRule || busy}
-                spellCheck={false}
-                placeholder={t('settings:git.commitRulePlaceholder')}
-                onChange={(e) => {
-                  setGlobalMsgPrompt(e.target.value);
-                  globalMsgDirtyRef.current = true;
-                }}
-              />
-              <div className="form-actions">
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={busy || !globalMsgRule || !globalMsgPrompt.trim()}
-                  onClick={() =>
-                    void run(async () => {
-                      if (!globalMsgRule) return;
-                      const updated = await call(
-                        window.collate.rules.save({
-                          repoId: null,
-                          kind: 'message',
-                          expectedVersion: globalMsgRule.bindingVersion,
-                          content: { prompt: globalMsgPrompt.trim() },
-                        }),
-                      );
-                      setGlobalMsgRule(updated);
-                      setGlobalMsgPrompt(extractMessageRulePrompt(updated.content, aiLocale));
-                      globalMsgDirtyRef.current = false;
-                      useApp.getState().notify('success', t('settings:git.commitRuleSaved'));
-                    })
-                  }
-                >
-                  <Save size={13} />
-                  {t('settings:git.saveCommitRule')}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={busy || globalMsgPrompt.trim() === defaultCommitRulePrompt.trim()}
-                  onClick={() => {
-                    setGlobalMsgPrompt(defaultCommitRulePrompt);
-                    globalMsgDirtyRef.current = true;
-                  }}
-                >
-                  <RotateCcw size={13} />
-                  {t('settings:git.restoreCommitRule')}
-                </button>
+            <section className="setting-group">
+              <h3 className="setting-group-title">{t('settings:application.storageTitle')}</h3>
+              <div className="setting-group-card">
+                <div className="setting-row">
+                  <div className="setting-row-main">
+                    <span className="setting-row-title">{t('settings:application.storageCleanupLabel')}</span>
+                    <p className="setting-row-desc">{t('settings:application.storageHint')}</p>
+                  </div>
+                  <div className="setting-row-control">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy}
+                      onClick={() =>
+                        void run(async () => {
+                          const stats = await call(window.collate.storage.gc({}));
+                          const store = useApp.getState();
+                          const cleaned =
+                            stats.snapshots +
+                            stats.blobs +
+                            stats.operations +
+                            stats.runs +
+                            stats.plans +
+                            stats.drafts +
+                            stats.decisions +
+                            stats.sessions +
+                            (stats.hookReports ?? 0);
+                          if (cleaned === 0) {
+                            store.notify('info', t('settings:application.gcEmpty'));
+                          } else {
+                            store.notify(
+                              'success',
+                              t('settings:application.gcDone', {
+                                snapshots: stats.snapshots,
+                                blobs: stats.blobs,
+                                size: formatBytes(stats.bytes),
+                              }),
+                            );
+                          }
+                        })
+                      }
+                    >
+                      {t('settings:application.gcAction')}
+                    </button>
+                  </div>
+                </div>
               </div>
             </section>
           </div>
         )}
-        {tab === 'application' && (
-          <div className="settings-application">
-            <section className="setting-card">
-              <h3>{t('settings:application.languageTitle')}</h3>
-              <div className="appearance-row">
-                <span className="appearance-label">{t('settings:application.uiLanguageLabel')}</span>
-                <Segmented role="group" aria-label={t('settings:application.uiLanguageAria')}>
-                  {(['system', 'zh-CN', 'en'] as const satisfies readonly LocalePreference[]).map((opt) => (
+        {tab === 'general' && (
+          <div className="settings-application settings-column">
+            <section className="setting-group">
+              <h3 className="setting-group-title">{t('settings:application.appearanceTitle')}</h3>
+              <div className="setting-group-card">
+                <div className="setting-row">
+                  <div className="setting-row-main">
+                    <span className="setting-row-title">{t('settings:application.colorModeLabel')}</span>
+                    <p className="setting-row-desc">{t('settings:application.colorModeHint')}</p>
+                  </div>
+                  <div className="setting-row-control">
+                    <Segmented role="group" aria-label={t('settings:application.colorModeAria')}>
+                      <button
+                        type="button"
+                        className={theme === 'light' ? 'active' : ''}
+                        aria-pressed={theme === 'light'}
+                        onClick={() => useApp.getState().setTheme('light')}
+                      >
+                        {t('common:theme.light')}
+                      </button>
+                      <button
+                        type="button"
+                        className={theme === 'dark' ? 'active' : ''}
+                        aria-pressed={theme === 'dark'}
+                        onClick={() => useApp.getState().setTheme('dark')}
+                      >
+                        {t('common:theme.dark')}
+                      </button>
+                    </Segmented>
+                  </div>
+                </div>
+                <div className="setting-row setting-row-stack">
+                  <div className="setting-row-main">
+                    <span className="setting-row-title">{t('settings:application.accentLabel')}</span>
+                    <p className="setting-row-desc">{t('settings:application.accentHint')}</p>
+                  </div>
+                  <div className="accent-grid" role="group" aria-label={t('settings:application.accentAria')}>
+                    {ACCENT_THEMES.map((option) => {
+                      const active = accent === option.id;
+                      const swatches = theme === 'dark' ? option.swatches : option.lightSwatches;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          className={`accent-choice ${active ? 'active' : ''}`}
+                          data-accent-option={option.id}
+                          aria-pressed={active}
+                          onClick={() => useApp.getState().setAccent(option.id)}
+                        >
+                          <span className="accent-swatches" aria-hidden="true">
+                            <span className="accent-swatch" style={{ background: swatches[0] }} />
+                            <span className="accent-swatch" style={{ background: swatches[1] }} />
+                          </span>
+                          <span className="accent-meta">
+                            <span className="accent-name">{t(`common:accent.${option.id}.name`)}</span>
+                            <span className="accent-desc">{t(`common:accent.${option.id}.description`)}</span>
+                          </span>
+                          {active && <Check size={14} className="accent-check" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="setting-group">
+              <h3 className="setting-group-title">{t('settings:application.languageTitle')}</h3>
+              <div className="setting-group-card">
+                <div className="setting-row">
+                  <div className="setting-row-main">
+                    <span className="setting-row-title">{t('settings:application.uiLanguageLabel')}</span>
+                    <p className="setting-row-desc">{t('settings:application.uiLanguageHint')}</p>
+                  </div>
+                  <div className="setting-row-control">
+                    <Segmented role="group" aria-label={t('settings:application.uiLanguageAria')}>
+                      {(['system', 'zh-CN', 'en'] as const satisfies readonly LocalePreference[]).map(
+                        (opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            data-locale-option={opt}
+                            className={locale === opt ? 'active' : ''}
+                            aria-pressed={locale === opt}
+                            onClick={() => useApp.getState().setLocale(opt)}
+                          >
+                            {t(`common:locale.${opt}`)}
+                          </button>
+                        ),
+                      )}
+                    </Segmented>
+                  </div>
+                </div>
+                <div className="setting-row">
+                  <div className="setting-row-main">
+                    <span className="setting-row-title">{t('settings:application.aiLanguageLabel')}</span>
+                    <p className="setting-row-desc">{t('settings:application.aiLanguageHint')}</p>
+                  </div>
+                  <div className="setting-row-control">
+                    <Segmented role="group" aria-label={t('settings:application.aiLanguageAria')}>
+                      {(['ui', 'zh-CN', 'en'] as const satisfies readonly AiLanguagePreference[]).map(
+                        (opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            data-ai-language-option={opt}
+                            className={aiLanguage === opt ? 'active' : ''}
+                            aria-pressed={aiLanguage === opt}
+                            onClick={() => useApp.getState().setAiLanguage(opt)}
+                          >
+                            {t(`common:aiLanguage.${opt}`)}
+                          </button>
+                        ),
+                      )}
+                    </Segmented>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="setting-group">
+              <h3 className="setting-group-title">{t('settings:application.soundTitle')}</h3>
+              <div className="setting-group-card">
+                <div className="setting-row">
+                  <div className="setting-row-main">
+                    <span className="setting-row-title">{t('settings:application.soundToggleLabel')}</span>
+                    <p className="setting-row-desc">{t('settings:application.soundHint')}</p>
+                  </div>
+                  <div className="setting-row-control">
+                    <Segmented role="group" aria-label={t('settings:application.soundToggleAria')}>
+                      <button
+                        type="button"
+                        data-sound-option="off"
+                        className={!soundEnabled ? 'active' : ''}
+                        aria-pressed={!soundEnabled}
+                        onClick={() => useApp.getState().setSoundEnabled(false)}
+                      >
+                        {t('settings:application.soundOff')}
+                      </button>
+                      <button
+                        type="button"
+                        data-sound-option="on"
+                        className={soundEnabled ? 'active' : ''}
+                        aria-pressed={soundEnabled}
+                        onClick={() => useApp.getState().setSoundEnabled(true)}
+                      >
+                        {t('settings:application.soundOn')}
+                      </button>
+                    </Segmented>
+                  </div>
+                </div>
+                <div className="setting-row setting-row-compact">
+                  <div className="setting-row-main">
+                    <span className="setting-row-sublabel">
+                      {t('settings:application.soundPreviewLabel')}
+                    </span>
+                  </div>
+                  <div className="setting-row-control setting-row-btn-group">
                     <button
-                      key={opt}
                       type="button"
-                      data-locale-option={opt}
-                      className={locale === opt ? 'active' : ''}
-                      aria-pressed={locale === opt}
-                      onClick={() => useApp.getState().setLocale(opt)}
-                    >
-                      {t(`common:locale.${opt}`)}
-                    </button>
-                  ))}
-                </Segmented>
-              </div>
-              <div className="appearance-row">
-                <span className="appearance-label">
-                  {t('settings:application.aiLanguageLabel')}
-                  <InfoTip text={t('settings:application.aiLanguageHint')} />
-                </span>
-                <Segmented role="group" aria-label={t('settings:application.aiLanguageAria')}>
-                  {(['ui', 'zh-CN', 'en'] as const satisfies readonly AiLanguagePreference[]).map((opt) => (
-                    <button
-                      key={opt}
-                      type="button"
-                      data-ai-language-option={opt}
-                      className={aiLanguage === opt ? 'active' : ''}
-                      aria-pressed={aiLanguage === opt}
-                      onClick={() => useApp.getState().setAiLanguage(opt)}
-                    >
-                      {t(`common:aiLanguage.${opt}`)}
-                    </button>
-                  ))}
-                </Segmented>
-              </div>
-            </section>
-            <section className="setting-card">
-              <h3>{t('settings:application.appearanceTitle')}</h3>
-              <div className="appearance-row">
-                <span className="appearance-label">{t('settings:application.colorModeLabel')}</span>
-                <Segmented role="group" aria-label={t('settings:application.colorModeAria')}>
-                  <button
-                    type="button"
-                    className={theme === 'light' ? 'active' : ''}
-                    aria-pressed={theme === 'light'}
-                    onClick={() => useApp.getState().setTheme('light')}
-                  >
-                    {t('common:theme.light')}
-                  </button>
-                  <button
-                    type="button"
-                    className={theme === 'dark' ? 'active' : ''}
-                    aria-pressed={theme === 'dark'}
-                    onClick={() => useApp.getState().setTheme('dark')}
-                  >
-                    {t('common:theme.dark')}
-                  </button>
-                </Segmented>
-              </div>
-              <span className="appearance-label">{t('settings:application.accentLabel')}</span>
-              <div className="accent-grid" role="group" aria-label={t('settings:application.accentAria')}>
-                {ACCENT_THEMES.map((option) => {
-                  const active = accent === option.id;
-                  const swatches = theme === 'dark' ? option.swatches : option.lightSwatches;
-                  return (
-                    <button
-                      key={option.id}
-                      type="button"
-                      className={`accent-choice ${active ? 'active' : ''}`}
-                      data-accent-option={option.id}
-                      aria-pressed={active}
-                      onClick={() => useApp.getState().setAccent(option.id)}
-                    >
-                      <span className="accent-swatches" aria-hidden="true">
-                        <span className="accent-swatch" style={{ background: swatches[0] }} />
-                        <span className="accent-swatch" style={{ background: swatches[1] }} />
-                      </span>
-                      <span className="accent-meta">
-                        <span className="accent-name">{t(`common:accent.${option.id}.name`)}</span>
-                        <span className="accent-desc">{t(`common:accent.${option.id}.description`)}</span>
-                      </span>
-                      {active && <Check size={14} className="accent-check" />}
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-            <section className="setting-card">
-              <h3>{t('settings:application.soundTitle')}</h3>
-              <div className="appearance-row">
-                <span className="appearance-label">
-                  {t('settings:application.soundToggleLabel')}
-                  <InfoTip text={t('settings:application.soundHint')} />
-                </span>
-                <Segmented role="group" aria-label={t('settings:application.soundToggleAria')}>
-                  <button
-                    type="button"
-                    data-sound-option="off"
-                    className={!soundEnabled ? 'active' : ''}
-                    aria-pressed={!soundEnabled}
-                    onClick={() => useApp.getState().setSoundEnabled(false)}
-                  >
-                    {t('settings:application.soundOff')}
-                  </button>
-                  <button
-                    type="button"
-                    data-sound-option="on"
-                    className={soundEnabled ? 'active' : ''}
-                    aria-pressed={soundEnabled}
-                    onClick={() => useApp.getState().setSoundEnabled(true)}
-                  >
-                    {t('settings:application.soundOn')}
-                  </button>
-                </Segmented>
-              </div>
-              <div className="form-actions">
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() =>
-                    void call(window.collate.app.previewSound({ cue: 'complete' })).catch(
-                      useApp.getState().setError,
-                    )
-                  }
-                >
-                  <Volume2 size={13} />
-                  {t('settings:application.previewCompleteSound')}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() =>
-                    void call(window.collate.app.previewSound({ cue: 'failed' })).catch(
-                      useApp.getState().setError,
-                    )
-                  }
-                >
-                  <Volume2 size={13} />
-                  {t('settings:application.previewFailedSound')}
-                </button>
-              </div>
-            </section>
-            <section className="setting-card">
-              <div className="setting-card-title">
-                <h3>{t('settings:application.privacyTitle')}</h3>
-                <InfoTip text={t('settings:application.privacyDesc')} />
-              </div>
-              <textarea
-                rows={4}
-                value={exclusionText}
-                onChange={(e) => setExclusionText(e.target.value)}
-                spellCheck={false}
-                placeholder=".env*&#10;*.pem&#10;*.key"
-              />
-              <div className="form-actions">
-                <button
-                  className="btn primary"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      const list = exclusionText
-                        .split('\n')
-                        .map((s) => s.trim())
-                        .filter(Boolean);
-                      await useApp.getState().saveExclusions(list);
-                      useApp.getState().notify('success', t('settings:application.exclusionsSaved'));
-                    })
-                  }
-                >
-                  <Save size={13} />
-                  {t('settings:application.saveRules')}
-                </button>
-                <button
-                  className="btn"
-                  disabled={busy}
-                  onClick={() => setExclusionText(DEFAULT_EXCLUSIONS.join('\n'))}
-                >
-                  <RotateCcw size={13} />
-                  {t('settings:application.restoreDefault')}
-                </button>
-              </div>
-            </section>
-            <section className="setting-card">
-              <div className="setting-card-title">
-                <h3>{t('settings:application.storageTitle')}</h3>
-                <InfoTip text={t('settings:application.storageHint')} />
-              </div>
-              <div className="form-actions">
-                <button
-                  className="btn"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      const stats = await call(window.collate.storage.gc({}));
-                      const store = useApp.getState();
-                      const cleaned =
-                        stats.snapshots +
-                        stats.blobs +
-                        stats.operations +
-                        stats.runs +
-                        stats.plans +
-                        stats.drafts +
-                        stats.decisions +
-                        stats.sessions +
-                        (stats.hookReports ?? 0);
-                      if (cleaned === 0) {
-                        store.notify('info', t('settings:application.gcEmpty'));
-                      } else {
-                        store.notify(
-                          'success',
-                          t('settings:application.gcDone', {
-                            snapshots: stats.snapshots,
-                            blobs: stats.blobs,
-                            size: formatBytes(stats.bytes),
-                          }),
-                        );
+                      className="btn"
+                      onClick={() =>
+                        void call(window.collate.app.previewSound({ cue: 'complete' })).catch(
+                          useApp.getState().setError,
+                        )
                       }
-                    })
-                  }
-                >
-                  {t('settings:application.gcAction')}
-                </button>
+                    >
+                      <Volume2 size={13} />
+                      {t('settings:application.previewCompleteSound')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() =>
+                        void call(window.collate.app.previewSound({ cue: 'failed' })).catch(
+                          useApp.getState().setError,
+                        )
+                      }
+                    >
+                      <Volume2 size={13} />
+                      {t('settings:application.previewFailedSound')}
+                    </button>
+                  </div>
+                </div>
               </div>
             </section>
-            <CliIntegrationCard busy={busy} run={run} />
-            <section className="setting-card">
-              <h3>Collate</h3>
-              <p>
-                Collate {capabilities?.version ?? '1.0.0'} · {capabilities?.platform}
-              </p>
-              <div className="form-actions">
-                <button
-                  className="btn"
-                  onClick={() =>
-                    void run(async () => {
-                      const result = await call(window.collate.app.checkUpdates({}));
-                      if (result.state === 'available') {
-                        useApp
-                          .getState()
-                          .notify('info', result.notes || t('settings:application.updateAvailableFallback'), {
-                            id: 'update',
-                            title: t('settings:application.updateAvailableTitle', {
-                              version: result.version ?? '',
-                            }),
-                            ttl: 0,
-                            action: {
-                              label: t('settings:application.openDownloadPage'),
-                              run: () => {
-                                if (result.url)
-                                  void call(window.collate.app.openExternal({ url: result.url })).catch(
-                                    useApp.getState().setError,
-                                  );
-                              },
-                            },
-                          });
-                      } else
-                        useApp
-                          .getState()
-                          .notify(
-                            'info',
-                            result.state === 'unconfigured'
-                              ? t('settings:application.updateUnconfigured')
-                              : t('settings:application.updateCurrent'),
-                          );
-                    })
-                  }
-                >
-                  {t('settings:application.checkUpdates')}
-                </button>
+
+            <section className="setting-group">
+              <h3 className="setting-group-title">{t('settings:application.aboutTitle')}</h3>
+              <div className="setting-group-card">
+                <div className="setting-row">
+                  <div className="setting-row-main">
+                    <span className="setting-row-title">Collate</span>
+                    <p className="setting-row-desc mono">
+                      Collate {capabilities?.version ?? '1.0.0'} · {capabilities?.platform}
+                    </p>
+                  </div>
+                  <div className="setting-row-control">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy}
+                      onClick={() =>
+                        void run(async () => {
+                          const result = await call(window.collate.app.checkUpdates({}));
+                          if (result.state === 'available') {
+                            useApp
+                              .getState()
+                              .notify(
+                                'info',
+                                result.notes || t('settings:application.updateAvailableFallback'),
+                                {
+                                  id: 'update',
+                                  title: t('settings:application.updateAvailableTitle', {
+                                    version: result.version ?? '',
+                                  }),
+                                  ttl: 0,
+                                  action: {
+                                    label: t('settings:application.openDownloadPage'),
+                                    run: () => {
+                                      if (result.url)
+                                        void call(window.collate.app.openExternal({ url: result.url })).catch(
+                                          useApp.getState().setError,
+                                        );
+                                    },
+                                  },
+                                },
+                              );
+                          } else
+                            useApp
+                              .getState()
+                              .notify(
+                                'info',
+                                result.state === 'unconfigured'
+                                  ? t('settings:application.updateUnconfigured')
+                                  : t('settings:application.updateCurrent'),
+                              );
+                        })
+                      }
+                    >
+                      {t('settings:application.checkUpdates')}
+                    </button>
+                  </div>
+                </div>
               </div>
             </section>
           </div>
@@ -2279,113 +2217,118 @@ function CliIntegrationCard({
   };
 
   return (
-    <section className="setting-card cli-integration-card">
-      <div className="setting-card-title">
-        <h3>
-          <Terminal size={14} />
-          {t('settings:application.cliTitle')}
-        </h3>
-        <InfoTip text={t('settings:application.cliHint')} />
-      </div>
-      <div className="cli-status-row">
-        {loading ? (
-          <span className="pill">{t('common:actions.loading')}</span>
-        ) : status ? (
-          <>
-            <span className={`pill ${status.installed ? 'accent' : ''}`}>
-              {status.installState === 'conflict'
-                ? t('settings:application.cliStatusConflict')
-                : status.installed
-                  ? t('settings:application.cliStatusInstalled')
-                  : t('settings:application.cliStatusNotInstalled')}
-            </span>
-            <span className="pill mono">v{status.version}</span>
-            {status.hosts.claudeCode && <span className="pill">Claude Code</span>}
-            {status.hosts.cursor && <span className="pill">Cursor</span>}
-            {status.hosts.codex && <span className="pill">Codex</span>}
-          </>
-        ) : null}
-      </div>
-      {status && (
-        <div className="cli-meta-lines">
-          <p className="cli-meta-path mono" title={status.installPath}>
-            {t('settings:application.cliInstallPathLabel')}: {status.installPath}
-          </p>
-          {status.installState === 'conflict' && (
-            <p className="cli-meta-warn">
-              {t('settings:application.cliPathConflictHint', { path: status.installPath })}
-            </p>
+    <section className="setting-group cli-integration-card">
+      <h3 className="setting-group-title">{t('settings:application.cliTitle')}</h3>
+      <div className="setting-group-card">
+        <div className="setting-row setting-row-stack">
+          <div className="setting-row-main">
+            <div className="setting-row-title-line">
+              <span className="setting-row-title setting-row-title-icon">
+                <Terminal size={13} />
+                collate CLI
+              </span>
+              {loading ? (
+                <span className="pill">{t('common:actions.loading')}</span>
+              ) : status ? (
+                <>
+                  <span className={`pill ${status.installed ? 'accent' : ''}`}>
+                    {status.installState === 'conflict'
+                      ? t('settings:application.cliStatusConflict')
+                      : status.installed
+                        ? t('settings:application.cliStatusInstalled')
+                        : t('settings:application.cliStatusNotInstalled')}
+                  </span>
+                  <span className="pill mono">v{status.version}</span>
+                  {status.hosts.claudeCode && <span className="pill">Claude Code</span>}
+                  {status.hosts.cursor && <span className="pill">Cursor</span>}
+                  {status.hosts.codex && <span className="pill">Codex</span>}
+                </>
+              ) : null}
+            </div>
+            <p className="setting-row-desc">{t('settings:application.cliHint')}</p>
+          </div>
+          {status && (
+            <div className="cli-meta-lines">
+              <p className="cli-meta-path mono" title={status.installPath}>
+                {t('settings:application.cliInstallPathLabel')}: {status.installPath}
+              </p>
+              {status.installState === 'conflict' && (
+                <p className="cli-meta-warn">
+                  {t('settings:application.cliPathConflictHint', { path: status.installPath })}
+                </p>
+              )}
+              {!status.bundledAvailable && (
+                <p className="cli-meta-warn">{t('settings:application.cliBundledMissing')}</p>
+              )}
+              {status.installed && !status.inPath && status.platform !== 'windows' && (
+                <p className="cli-meta-warn">
+                  {t('settings:application.cliPathHint', { dir: status.pathEntry })}
+                </p>
+              )}
+            </div>
           )}
-          {!status.bundledAvailable && (
-            <p className="cli-meta-warn">{t('settings:application.cliBundledMissing')}</p>
-          )}
-          {status.installed && !status.inPath && status.platform !== 'windows' && (
-            <p className="cli-meta-warn">
-              {t('settings:application.cliPathHint', { dir: status.pathEntry })}
-            </p>
-          )}
-        </div>
-      )}
-      <div className="form-actions">
-        <button
-          type="button"
-          className="btn primary"
-          disabled={busy || loading || !status?.bundledAvailable}
-          onClick={() =>
-            void run(async () => {
-              const next = await call(window.collate.cli.install({}));
-              setStatus(next);
-              useApp.getState().notify('success', t('settings:application.cliInstalledToast'));
-            })
-          }
-        >
-          {status?.installed
-            ? t('settings:application.cliReinstallAction')
-            : t('settings:application.cliInstallAction')}
-        </button>
-        {status?.installed && (
-          <button
-            type="button"
-            className="btn"
-            disabled={busy || loading}
-            onClick={() =>
-              void run(async () => {
-                const next = await call(window.collate.cli.uninstall({}));
-                setStatus(next);
-                useApp.getState().notify('success', t('settings:application.cliUninstalledToast'));
-              })
-            }
-          >
-            {t('settings:application.cliUninstallAction')}
-          </button>
-        )}
-        <button
-          type="button"
-          className="btn ghost"
-          disabled={busy || loading}
-          onClick={() => void loadStatus()}
-        >
-          <RefreshCw size={13} />
-          {t('settings:application.cliRefreshAction')}
-        </button>
-      </div>
-      <div className="cli-commands">
-        <p className="cli-commands-title">{t('settings:application.cliQuickCommandsTitle')}</p>
-        <div className="cli-command-list">
-          {CLI_QUICK_COMMANDS.map((item) => (
-            <div className="cli-command-row" key={item.id}>
-              <code className="mono">{item.command}</code>
+          <div className="form-actions">
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy || loading || !status?.bundledAvailable}
+              onClick={() =>
+                void run(async () => {
+                  const next = await call(window.collate.cli.install({}));
+                  setStatus(next);
+                  useApp.getState().notify('success', t('settings:application.cliInstalledToast'));
+                })
+              }
+            >
+              {status?.installed
+                ? t('settings:application.cliReinstallAction')
+                : t('settings:application.cliInstallAction')}
+            </button>
+            {status?.installed && (
               <button
                 type="button"
-                className="icon-btn xs"
-                title={t('common:actions.copy')}
-                aria-label={item.command}
-                onClick={() => void copyCommand(item.id, item.command)}
+                className="btn"
+                disabled={busy || loading}
+                onClick={() =>
+                  void run(async () => {
+                    const next = await call(window.collate.cli.uninstall({}));
+                    setStatus(next);
+                    useApp.getState().notify('success', t('settings:application.cliUninstalledToast'));
+                  })
+                }
               >
-                {copiedId === item.id ? <Check size={12} /> : <Copy size={12} />}
+                {t('settings:application.cliUninstallAction')}
               </button>
-            </div>
-          ))}
+            )}
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={busy || loading}
+              onClick={() => void loadStatus()}
+            >
+              <RefreshCw size={13} />
+              {t('settings:application.cliRefreshAction')}
+            </button>
+          </div>
+        </div>
+        <div className="setting-row setting-row-stack">
+          <p className="cli-commands-title">{t('settings:application.cliQuickCommandsTitle')}</p>
+          <div className="cli-command-list">
+            {CLI_QUICK_COMMANDS.map((item) => (
+              <div className="cli-command-row" key={item.id}>
+                <code className="mono">{item.command}</code>
+                <button
+                  type="button"
+                  className="icon-btn xs"
+                  title={t('common:actions.copy')}
+                  aria-label={item.command}
+                  onClick={() => void copyCommand(item.id, item.command)}
+                >
+                  {copiedId === item.id ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     </section>
