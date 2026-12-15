@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "collate-app"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "collate-cli"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "chrono",
  "clap",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "collate-core"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
  "cap-std",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "collate-engine"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
