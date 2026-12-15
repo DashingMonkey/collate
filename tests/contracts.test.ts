@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, it } from 'vitest';
 import { IPC_METHODS } from '../shared/methods';
 import { DEFAULT_MESSAGE_RULE_PROMPT, cleanCodeFence, cleanStreamingCodeFence } from '../shared/rules';
@@ -100,6 +101,13 @@ it('keeps plugin SKILL.md copies and plugin.json versions in sync with the unive
   expect(expectedShim).toContain("args[1] === 'cursor-stop' || args[1] === 'cursor-post-edit'");
   expect(expectedShim).toContain('/Applications/Collate.app/Contents/Resources/bin/collate');
   expect(expectedShim).not.toContain('Contents/MacOS/collate');
+  expect(expectedShim).toContain("'Programs', 'Collate', 'bin', 'collate.cmd'");
+  expect(expectedShim).toContain("'Programs', 'Collate', 'Collate.exe'");
+  expect(expectedShim).toContain('rem collate-managed-shim');
+  expect(expectedShim).toContain(
+    'findCaseInsensitiveExecutable(path.dirname(candidate), expectedName.toLowerCase())',
+  );
+  expect(expectedShim).toContain("COLLATE_FORCE_CLI: '1'");
   for (const shimPath of [
     'integrations/claude-code-plugin/bin/run-collate.mjs',
     'integrations/cursor-plugin/bin/run-collate.mjs',
@@ -144,7 +152,7 @@ it('keeps plugin SKILL.md copies and plugin.json versions in sync with the unive
 });
 
 it('executes cross-platform run-collate.mjs shim with exact-case lookup and argument passthrough', async () => {
-  const tmp = await mkdtemp(path.join(os.tmpdir(), 'collate-shim-test-'));
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'collate shim test-'));
   try {
     const isWin = process.platform === 'win32';
     const shimPath = path.resolve('scripts/run-collate.mjs');
@@ -165,4 +173,40 @@ it('executes cross-platform run-collate.mjs shim with exact-case lookup and argu
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+it('safely quotes Windows cmd.exe command lines for unmanaged .cmd shims', async () => {
+  const shimUrl = pathToFileURL(path.resolve('scripts/run-collate.mjs')).href;
+  const { quoteCmdBin, quoteCmdArg, buildCmdCommandLine } = (await import(shimUrl)) as {
+    quoteCmdBin: (binPath: string) => string;
+    quoteCmdArg: (value: string) => string;
+    buildCmdCommandLine: (bin: string, args: string[]) => string;
+  };
+
+  expect(quoteCmdArg('hook')).toBe('hook');
+  expect(quoteCmdArg('--mode')).toBe('--mode');
+  expect(quoteCmdArg('')).toBe('""');
+  expect(quoteCmdArg('C:\\My Repo')).toBe('"C:\\My Repo"');
+  expect(quoteCmdArg('C:\\My Repo\\')).toBe('"C:\\My Repo\\\\"');
+  expect(quoteCmdArg('a" & calc')).toBe('"a"" & calc"');
+  expect(quoteCmdArg('a\\" & calc')).toBe('"a\\\\"" & calc"');
+  expect(quoteCmdArg('%PATH%')).toBe('""^%"PATH"^%""');
+  expect(quoteCmdArg('a,b;c')).toBe('"a,b;c"');
+  expect(() => quoteCmdArg('safe\ncalc')).toThrow();
+  expect(() => quoteCmdArg('safe\rcalc')).toThrow();
+  expect(() => quoteCmdArg('safe\0calc')).toThrow();
+
+  expect(quoteCmdBin('C:\\Users\\John Smith\\collate.cmd')).toBe('"C:\\Users\\John Smith\\collate.cmd"');
+  expect(quoteCmdBin('C:\\Users\\100% Dev\\collate.cmd')).toBe('"C:\\Users\\100"^%" Dev\\collate.cmd"');
+  expect(() => quoteCmdBin('C:\\bad"path\\collate.cmd')).toThrow();
+  expect(() => quoteCmdBin('C:\\bad\npath\\collate.cmd')).toThrow();
+
+  expect(
+    buildCmdCommandLine('C:\\Users\\John Smith\\collate.cmd', [
+      'hook',
+      'claude-stop',
+      '--path',
+      'C:\\My Repo\\',
+    ]),
+  ).toBe('""C:\\Users\\John Smith\\collate.cmd" hook claude-stop --path "C:\\My Repo\\\\""');
 });

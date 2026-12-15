@@ -2,43 +2,122 @@
 // Collate cross-platform launcher shim for Claude Code / Cursor plugins.
 // Runs natively on macOS, Linux, and Windows (no POSIX sh required) and probes
 // PATH plus standard desktop-bundled install locations so minimal-PATH GUI hosts
-// still resolve the `collate` binary without ever colliding with desktop `Collate`.
+// prefer the dedicated `collate` CLI and seamlessly fall back to single-file
+// portable `Collate.exe` on Windows.
 
 import { spawn } from 'node:child_process';
-import { accessSync, constants, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const isWindows = process.platform === 'win32';
+const MANAGED_SHIM_MARKER = 'rem collate-managed-shim';
 
-function isExactCasedExecutable(candidate, expectedLowerName) {
+function isExactCasedExecutable(candidate, expectedName) {
   try {
     const st = statSync(candidate);
     if (!st.isFile()) return false;
     if (!isWindows) {
       accessSync(candidate, constants.X_OK);
     }
-    // Reject case-insensitive hits against desktop `Collate` / `Collate.exe` on APFS/NTFS.
     const dir = path.dirname(candidate);
     const entries = readdirSync(dir);
-    if (entries.includes(expectedLowerName)) {
-      return true;
-    }
-    return false;
+    return entries.includes(expectedName);
   } catch {
     return false;
   }
 }
 
+function findCaseInsensitiveExecutable(dir, expectedLowerName) {
+  try {
+    const entries = readdirSync(dir);
+    const matched = entries.find((entry) => entry.toLowerCase() === expectedLowerName);
+    if (!matched) return null;
+    const candidate = path.join(dir, matched);
+    const st = statSync(candidate);
+    if (!st.isFile()) return null;
+    if (!isWindows) {
+      accessSync(candidate, constants.X_OK);
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function resolveCandidateTarget(candidate) {
+  if (!isWindows || !candidate.toLowerCase().endsWith('.cmd')) {
+    return candidate;
+  }
+  try {
+    const raw = readFileSync(candidate, 'utf8');
+    let hasMarker = false;
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.toLowerCase() === MANAGED_SHIM_MARKER) {
+        hasMarker = true;
+        continue;
+      }
+      if (hasMarker && trimmed.startsWith('"')) {
+        const endQuote = trimmed.indexOf('"', 1);
+        if (endQuote > 1 && trimmed.slice(endQuote + 1).trim() === '%*') {
+          const target = trimmed.slice(1, endQuote).replace(/%%/g, '%');
+          if (target) {
+            try {
+              if (statSync(target).isFile()) {
+                return target;
+              }
+            } catch {
+              // Target executable moved or removed; skip stale managed shim and keep probing.
+            }
+          }
+          return null;
+        }
+      }
+    }
+    if (hasMarker) return null;
+  } catch {
+    return null;
+  }
+  return candidate;
+}
+
 function resolveCollateBin() {
   const pathEnv = process.env.PATH || '';
+  const pathDirs = pathEnv.split(path.delimiter).filter(Boolean);
+
+  // 1. Prefer dedicated lowercase CLI binary (`collate` / `collate.exe` / `collate.cmd`) in PATH.
   const names = isWindows ? ['collate.exe', 'collate.cmd'] : ['collate'];
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
+  for (const dir of pathDirs) {
     for (const name of names) {
       const candidate = path.join(dir, name);
       if (isExactCasedExecutable(candidate, name)) {
-        return candidate;
+        const resolved = resolveCandidateTarget(candidate);
+        if (resolved) return resolved;
+      }
+    }
+  }
+
+  // 2. On Windows, fall back to case-insensitive `Collate.exe` / `Collate.cmd` in PATH
+  //    (single-file portable `Collate.exe` natively dispatches `mcp`, `hook`, `review`, etc. without launching GUI).
+  if (isWindows) {
+    for (const dir of pathDirs) {
+      for (const lowerName of ['collate.exe', 'collate.cmd']) {
+        const hit = findCaseInsensitiveExecutable(dir, lowerName);
+        if (hit) {
+          const resolved = resolveCandidateTarget(hit);
+          if (resolved) return resolved;
+        }
       }
     }
   }
@@ -50,6 +129,13 @@ function resolveCollateBin() {
           ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Collate', 'bin', 'collate.exe')
           : '',
         process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'Collate', 'bin', 'collate.exe') : '',
+        process.env.LOCALAPPDATA
+          ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Collate', 'bin', 'collate.cmd')
+          : '',
+        process.env.LOCALAPPDATA
+          ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Collate', 'Collate.exe')
+          : '',
+        process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'Collate', 'Collate.exe') : '',
       ]
     : [
         home ? path.join(home, '.local', 'bin', 'collate') : '',
@@ -61,10 +147,15 @@ function resolveCollateBin() {
 
   for (const candidate of standardCandidates) {
     if (!candidate) continue;
-    const expectedName = path.basename(candidate).toLowerCase();
-    if (isExactCasedExecutable(candidate, expectedName)) {
-      return candidate;
-    }
+    const expectedName = path.basename(candidate);
+    const hit = isWindows
+      ? findCaseInsensitiveExecutable(path.dirname(candidate), expectedName.toLowerCase())
+      : isExactCasedExecutable(candidate, expectedName)
+        ? candidate
+        : null;
+    if (!hit) continue;
+    const resolved = resolveCandidateTarget(hit);
+    if (resolved) return resolved;
   }
 
   return null;
@@ -105,28 +196,46 @@ function failMissing(args) {
   process.exit(127);
 }
 
-const args = process.argv.slice(2);
-const bin = resolveCollateBin();
-if (!bin) {
-  failMissing(args);
+// Node 18.20+/20.12+/22+ 直接 spawn .cmd/.bat 会抛 EINVAL（CVE-2024-27980 防护），
+// Windows 下这类包装脚本必须经 cmd.exe 转发；始终包裹脚本路径，并对含空白/元字符的参数做安全转义。
+export function quoteCmdBin(binPath) {
+  const text = String(binPath);
+  if (/[\r\n\0"]/.test(text)) {
+    throw new Error('Windows .cmd/.bat path contains unsupported control or quote characters');
+  }
+  return `"${text.replace(/%/g, '"^%"')}"`;
 }
 
-// Node 18.20+/20.12+/22+ 直接 spawn .cmd/.bat 会抛 EINVAL（CVE-2024-27980 防护），
-// Windows 下这类包装脚本必须经 cmd.exe 转发；仅对含空白或 cmd 元字符的参数加引号。
-function quoteCmdArg(value) {
+export function quoteCmdArg(value) {
   const text = String(value);
-  if (text !== '' && !/[\s"&|<>^()%!]/.test(text)) {
+  if (/[\r\n\0]/.test(text)) {
+    throw new Error('Windows .cmd/.bat arguments cannot contain CR, LF, or NUL characters');
+  }
+  if (text !== '' && !/[\s"&|<>^()%!,;]/.test(text)) {
     return text;
   }
-  return `"${text.replace(/"/g, '^"')}"`;
+  const escaped = text
+    .replace(/(\\*)"/g, '$1$1""')
+    .replace(/(\\*)(%)/g, '$1$1"^%"')
+    .replace(/(\\+)$/, '$1$1');
+  return `"${escaped}"`;
+}
+
+export function buildCmdCommandLine(bin, args) {
+  const parts = [quoteCmdBin(bin), ...args.map(quoteCmdArg)];
+  return `"${parts.join(' ')}"`;
 }
 
 function spawnCollate(bin, args) {
-  const options = { stdio: 'inherit', windowsHide: true };
+  const options = {
+    stdio: 'inherit',
+    windowsHide: true,
+    env: { ...process.env, COLLATE_FORCE_CLI: '1' },
+  };
   if (isWindows && /\.(cmd|bat)$/i.test(bin)) {
     const comspec = process.env.ComSpec || 'cmd.exe';
-    const line = [bin, ...args].map(quoteCmdArg).join(' ');
-    return spawn(comspec, ['/d', '/s', '/c', `"${line}"`], {
+    const commandLine = buildCmdCommandLine(bin, args);
+    return spawn(comspec, ['/d', '/v:off', '/s', '/c', commandLine], {
       ...options,
       windowsVerbatimArguments: true,
     });
@@ -134,26 +243,56 @@ function spawnCollate(bin, args) {
   return spawn(bin, args, options);
 }
 
-const child = spawnCollate(bin, args);
+function isDirectRun() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    const realSelf = realpathSync(selfPath);
+    const realEntry = realpathSync(process.argv[1]);
+    return isWindows ? realSelf.toLowerCase() === realEntry.toLowerCase() : realSelf === realEntry;
+  } catch {
+    const resolvedSelf = path.resolve(selfPath);
+    const resolvedEntry = path.resolve(process.argv[1]);
+    return isWindows
+      ? resolvedSelf.toLowerCase() === resolvedEntry.toLowerCase()
+      : resolvedSelf === resolvedEntry;
+  }
+}
 
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => {
-    try {
-      child.kill(sig);
-    } catch {
-      // Child already exited.
+if (isDirectRun()) {
+  const args = process.argv.slice(2);
+  const bin = resolveCollateBin();
+  if (!bin) {
+    failMissing(args);
+  }
+
+  let child;
+  try {
+    child = spawnCollate(bin, args);
+  } catch (err) {
+    process.stderr.write(`[collate] ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      try {
+        child.kill(sig);
+      } catch {
+        // Child already exited.
+      }
+    });
+  }
+
+  child.on('error', () => {
+    failMissing(args);
+  });
+
+  child.on('exit', (code, signal) => {
+    if (signal) {
+      process.kill(process.pid, signal);
+    } else {
+      process.exit(code ?? 1);
     }
   });
 }
-
-child.on('error', () => {
-  failMissing(args);
-});
-
-child.on('exit', (code, signal) => {
-  if (signal) {
-    process.kill(process.pid, signal);
-  } else {
-    process.exit(code ?? 1);
-  }
-});

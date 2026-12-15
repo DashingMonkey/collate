@@ -3,7 +3,9 @@ use crate::{
     runtime::{CliRuntime, FastGitRepoInfo, probe_git_repo_fast, resolve_target_dir},
 };
 use clap::Args;
-use collate_core::{data_dir::resolve_data_root, git::Git, store::SCHEMA_VERSION};
+use collate_core::{
+    data_dir::resolve_data_root, git::Git, store::SCHEMA_VERSION, util::text_contains_collate_hook,
+};
 use collate_engine::{
     config::{load_repo_config, load_user_config, resolve_effective_config},
     provider::{ProfileConfig, complete},
@@ -17,15 +19,6 @@ use std::{
 };
 use uuid::Uuid;
 
-/// 稳定的子命令识别标记（不依赖可执行文件名或引号格式，兼容 `collate`、`collate.exe`、`run-collate.mjs` 及含空格路径）。
-const COLLATE_HOOK_SUBCOMMAND_MARKERS: &[&str] = &[
-    "hook claude-pre-tool",
-    "hook claude-post-tool",
-    "hook claude-stop",
-    "hook cursor-post-edit",
-    "hook cursor-stop",
-    "collate hook ",
-];
 const GIT_HOOK_MANAGED_MARKER: &str = "# collate-managed-hook";
 const CODEX_TOOL_TIMEOUT_SEC: i64 = 300;
 
@@ -1107,12 +1100,6 @@ fn ensure_object<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<
     entry.as_object_mut().expect("object")
 }
 
-fn text_contains_collate_hook(s: &str) -> bool {
-    COLLATE_HOOK_SUBCOMMAND_MARKERS
-        .iter()
-        .any(|marker| s.contains(marker))
-}
-
 fn json_contains_collate_hook(val: &Value) -> bool {
     serde_json::to_string(val)
         .map(|s| text_contains_collate_hook(&s))
@@ -1251,13 +1238,26 @@ fn extract_host_config_executables(val: &Value) -> Vec<String> {
     out
 }
 
+fn is_collate_hook_command(cmd: &str) -> bool {
+    if text_contains_collate_hook(cmd) {
+        return true;
+    }
+    let first = extract_command_executable(cmd);
+    let exe_name = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&first)
+        .to_ascii_lowercase();
+    matches!(exe_name.as_str(), "collate" | "collate.exe" | "collate.cmd")
+}
+
 fn extract_collate_commands(val: &Value) -> Vec<String> {
     let mut cmds = Vec::new();
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::Object(map) => {
                 if let Some(cmd) = map.get("command").and_then(Value::as_str)
-                    && (cmd.contains("collate") || cmd.contains("COLLATE"))
+                    && is_collate_hook_command(cmd)
                 {
                     out.push(cmd.to_string());
                 }
@@ -1714,5 +1714,93 @@ mod tests {
         assert!(after_rm.contains("# Keep my global model choice"));
         assert!(after_rm.contains("# keep other server note"));
         assert!(!after_rm.contains("tool_timeout_sec"));
+    }
+
+    #[test]
+    fn mixed_case_single_exe_hooks_are_detected_by_integrate_and_doctor() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(proj.join(".claude")).unwrap();
+
+        let existing_exe = dir.path().join("Portable Tools").join("Collate.exe");
+        fs::create_dir_all(existing_exe.parent().unwrap()).unwrap();
+        fs::write(&existing_exe, "exe").unwrap();
+
+        let missing_exe = dir.path().join("Missing Tools").join("Collate.exe");
+
+        assert!(text_contains_collate_hook(
+            "\"D:\\Tools\\Collate.exe\" hook claude-stop"
+        ));
+        assert!(text_contains_collate_hook("Collate.exe hook custom"));
+
+        fs::write(
+            home.join(".claude/settings.json"),
+            json!({
+                "hooks": {
+                    "Stop": [{
+                        "hooks": [{
+                            "type": "command",
+                            "command": format!("\"{}\" hook claude-stop", missing_exe.display())
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            proj.join(".claude/settings.json"),
+            json!({
+                "hooks": {
+                    "Stop": [{
+                        "hooks": [{
+                            "type": "command",
+                            "command": format!("\"{}\" hook claude-stop", existing_exe.display())
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (status, details) = audit_host_path_reachability(&home, &proj);
+        assert_eq!(status, "fail");
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("Missing Tools") && d.contains("does not exist")),
+            "expected mixed-case Collate.exe missing hook binary failure, got: {details:?}"
+        );
+        assert!(
+            !details.iter().any(|d| d.contains("Portable Tools")),
+            "existing mixed-case Collate.exe hook must pass reachability audit: {details:?}"
+        );
+
+        // 恰好位于名为 `collate` 的仓库或目录中的第三方自定义脚本，不得被误纳入 doctor 可达性审计。
+        let unrelated_dir = dir.path().join("work").join("collate").join("scripts");
+        let unrelated_script = unrelated_dir.join("missing-lint.sh");
+        fs::write(
+            home.join(".claude/settings.json"),
+            json!({
+                "hooks": {
+                    "Stop": [{
+                        "hooks": [{
+                            "type": "command",
+                            "command": unrelated_script.to_string_lossy()
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (clean_status, clean_details) = audit_host_path_reachability(&home, &proj);
+        assert_eq!(
+            clean_status, "ok",
+            "unrelated script under a `collate` directory must not trigger reachability failure: {clean_details:?}"
+        );
     }
 }

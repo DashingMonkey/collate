@@ -751,6 +751,7 @@ dependencies = [
  "arboard",
  "base64 0.22.1",
  "chrono",
+ "collate-cli",
  "collate-core",
  "collate-engine",
  "objc2",

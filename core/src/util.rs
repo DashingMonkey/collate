@@ -133,6 +133,36 @@ pub fn link_beneath_dir(dir: &cap_std::fs::Dir, bytes: &[u8]) -> Result<PathBuf>
 /// 全系统统一的默认隐私排除模式（防止 `.env*` / 私钥文件落盘或外发模型）。
 pub const DEFAULT_EXCLUSIONS: &[&str] = &[".env*", "*.pem", "*.key", "id_rsa", "id_ed25519"];
 
+/// 跨 CLI 与桌面端共用的稳定 Hook 子命令识别标记（忽略大小写，兼容 `collate`、`Collate.exe`、
+/// `collate.cmd`、`run-collate.mjs`、含空格引号路径及 JSON 序列化后的转义引号）。
+pub const COLLATE_HOOK_SUBCOMMAND_MARKERS: &[&str] = &[
+    "hook claude-pre-tool",
+    "hook claude-post-tool",
+    "hook claude-stop",
+    "hook cursor-post-edit",
+    "hook cursor-stop",
+    "collate hook ",
+    "collate\" hook ",
+    "collate' hook ",
+    "collate\\\" hook ",
+    "collate.exe hook ",
+    "collate.exe\" hook ",
+    "collate.exe' hook ",
+    "collate.exe\\\" hook ",
+    "collate.cmd hook ",
+    "collate.cmd\" hook ",
+    "collate.cmd' hook ",
+    "collate.cmd\\\" hook ",
+];
+
+/// 判断命令文本或 JSON 序列化片段是否包含 Collate 注册的 Agent Hook 调用。
+pub fn text_contains_collate_hook(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    COLLATE_HOOK_SUBCOMMAND_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
 /// 跨 Core 与桌面端共用的无正则通配符路径排除匹配器（忽略大小写）。
 /// 支持 `*`（单段内任意字符）、`?`（单段内单个字符）与 `**`（零层或多层目录），
 /// 并保留 `[...]` 字面语义以防路径中含方括号被误当字符类。
@@ -278,5 +308,26 @@ mod tests {
             &literal_bracket,
             b"dir/private/a.txt"
         ));
+    }
+
+    #[test]
+    fn text_contains_collate_hook_matches_case_insensitively_and_ignores_unrelated_paths() {
+        assert!(text_contains_collate_hook("collate hook claude-stop"));
+        assert!(text_contains_collate_hook(
+            "\"D:\\Tools\\Collate.exe\" hook custom"
+        ));
+        assert!(text_contains_collate_hook(
+            r#"{"command":"\"D:\\Tools\\Collate.exe\" hook custom"}"#
+        ));
+        assert!(text_contains_collate_hook(
+            "\"C:\\Users\\Alice\\AppData\\Local\\Programs\\Collate\\bin\\collate.cmd\" hook custom"
+        ));
+        assert!(text_contains_collate_hook(
+            "node \"${CLAUDE_PLUGIN_ROOT}/bin/run-collate.mjs\" hook cursor-stop"
+        ));
+        assert!(!text_contains_collate_hook(
+            "/Users/dev/work/collate/scripts/lint.sh"
+        ));
+        assert!(!text_contains_collate_hook("echo hello"));
     }
 }
