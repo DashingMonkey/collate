@@ -720,43 +720,49 @@ impl Service {
                 let git = self.git()?;
                 let mut context_repos = Vec::new();
                 for repo in self.repositories(ws)? {
-                    let (tree_oid, tree_source) =
-                        if let Some(snap) = snaps.iter().find(|s| s.repo_id == repo.id) {
-                            let src = if snap.target_kind.as_deref() == Some("working-tree")
-                                || (snap.target_kind.as_deref() == Some("range")
-                                    && snap
-                                        .limitations
-                                        .iter()
-                                        .any(|l| l == "range-includes-working-tree"))
-                            {
-                                "working"
-                            } else {
-                                "index"
-                            };
-                            (Some(snap.index_tree_oid.clone()), src)
+                    let (tree_oid, tree_source, head_oid) = if let Some(snap) =
+                        snaps.iter().find(|s| s.repo_id == repo.id)
+                    {
+                        let src = if snap.target_kind.as_deref() == Some("working-tree")
+                            || (snap.target_kind.as_deref() == Some("range")
+                                && snap
+                                    .limitations
+                                    .iter()
+                                    .any(|l| l == "range-includes-working-tree"))
+                        {
+                            "working"
                         } else {
-                            // 工作空间内未纳入本次变更的兄弟仓库：优先只读解析 HEAD^{tree}（有引用且不写 .git），
-                            // 仅在尚无提交的空仓库时回落 write-tree，并如实记录 treeSource。
-                            let root = Git::paths(&self.store, &repo.id)?.root;
-                            if let Some(head_tree) = git.head(&root).and_then(|head| {
-                                git.text(
-                                    &root,
-                                    &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
-                                )
-                                .ok()
-                            }) {
-                                (Some(head_tree), "head")
+                            "index"
+                        };
+                        let anchor = snap.commit_oid.clone().or_else(|| snap.head_oid.clone());
+                        (Some(snap.index_tree_oid.clone()), src, anchor)
+                    } else {
+                        // 工作空间内未纳入本次变更的兄弟仓库：优先只读解析 HEAD^{tree}（有引用且不写 .git），
+                        // 仅在尚无提交的空仓库时回落 write-tree，并如实记录 treeSource。
+                        let root = Git::paths(&self.store, &repo.id)?.root;
+                        if let Some(head) = git.head(&root) {
+                            if let Ok(head_tree) = git.text(
+                                &root,
+                                &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+                            ) {
+                                (Some(head_tree), "head", Some(head))
                             } else {
                                 let tree = self
                                     .with_repo_index_lock(&repo.id, || Ok(git.tree(&root).ok()))?;
-                                (tree, "index")
+                                (tree, "index", Some(head))
                             }
-                        };
+                        } else {
+                            let tree =
+                                self.with_repo_index_lock(&repo.id, || Ok(git.tree(&root).ok()))?;
+                            (tree, "index", None)
+                        }
+                    };
                     context_repos.push(json!({
                         "repoId": repo.id,
                         "name": repo.display_name,
                         "treeOid": tree_oid,
                         "treeSource": tree_source,
+                        "headOid": head_oid,
                     }));
                 }
                 let context = json!({"repositories":context_repos,"policy":p["policy"],"reviewMode":review_mode});
@@ -1741,6 +1747,15 @@ impl Service {
     pub(super) fn context_method(&self, method: &str, p: &Value) -> Result<Value> {
         let (task, scope) = self.context_scope(p)?;
         let repo = string(p, "repoId")?;
+        if method == "context.gitLog" {
+            return self.context_git_log(p, &task, &scope, repo);
+        }
+        if method == "context.gitBlame" {
+            return self.context_git_blame(p, &task, &scope, repo);
+        }
+        if method == "context.gitShow" {
+            return self.context_git_show(p, &task, &scope, repo);
+        }
         let review_mode = task["context"]["reviewMode"].as_str().unwrap_or("staged");
         let raw_source = optional_string(p, "source").unwrap_or_else(|| {
             if review_mode == "codebase" {
@@ -2791,6 +2806,903 @@ impl Service {
             _ => Err(invalid("run method")),
         }
     }
+
+    /// 解析审查会话中指定 Git 仓库的冻结锚定提交 OID：
+    /// 历史提交审查锚定所选 commitOid，其他模式锚定快照捕获时的 headOid（普通文件夹直接拒绝）。
+    fn resolve_scope_commit_oid(
+        &self,
+        p: &Value,
+        scope: &Value,
+        repo: &str,
+    ) -> Result<(PathBuf, Option<String>)> {
+        if scope["targetKind"].as_str() == Some("workspace") {
+            return Err(AppError::i18n(
+                "UNSUPPORTED_CAPABILITY",
+                "reviews.workspaceNoGitHistory",
+                "普通文件夹不支持 Git 历史查询",
+            ));
+        }
+        let git = self.git()?;
+        let root = git.validate_identity(&self.store, repo)?.root;
+        if let Some(oid) = scope["headOid"].as_str().filter(|s| !s.is_empty())
+            && valid_oid(oid).is_ok()
+        {
+            return Ok((root, Some(oid.to_string())));
+        }
+        if let Ok(review_id) = string(p, "reviewId") {
+            let snap_id: Option<String> = self
+                .store
+                .db
+                .query_row(
+                    "SELECT snapshot_id FROM review_snapshots WHERE review_id=?1 AND repo_id=?2 LIMIT 1",
+                    params![review_id, repo],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(sid) = snap_id
+                && let Ok(snap) = self.snapshot(&sid)
+                && let Some(anchor) = snap.commit_oid.or(snap.head_oid)
+                && valid_oid(&anchor).is_ok()
+            {
+                return Ok((root, Some(anchor)));
+            }
+        }
+        let head = git.head(&root);
+        Ok((root, head))
+    }
+
+    fn context_git_log(&self, p: &Value, task: &Value, scope: &Value, repo: &str) -> Result<Value> {
+        const MAX_LOG_LIMIT: usize = 50;
+        const MAX_FILES_PER_COMMIT: usize = 20;
+        let (root, anchor_opt) = self.resolve_scope_commit_oid(p, scope, repo)?;
+        let Some(anchor_oid) = anchor_opt else {
+            return Ok(json!({
+                "commitOid": Value::Null,
+                "commits": [],
+                "truncated": false,
+            }));
+        };
+        let limit = match p.get("limit") {
+            None | Some(Value::Null) => 15usize,
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| invalid("limit"))?;
+                if n == 0 || n > MAX_LOG_LIMIT as u64 {
+                    return Err(invalid("limit"));
+                }
+                n as usize
+            }
+        };
+        let grep = match p.get("grep") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v.as_str().map(str::trim).ok_or_else(|| invalid("grep"))?;
+                if s.is_empty() {
+                    None
+                } else {
+                    let chars = s.chars().count();
+                    if !(2..=120).contains(&chars) || s.chars().any(char::is_control) {
+                        return Err(invalid("grep"));
+                    }
+                    Some(s.to_string())
+                }
+            }
+        };
+        let path_key = optional_string(p, "pathKey")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_prefix = optional_string(p, "prefix")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if path_key.is_some() && raw_prefix.is_some() {
+            return Err(invalid("pathKey"));
+        }
+
+        let scope_prefixes = scope_dir_prefixes(scope);
+        let mut pathspecs: Vec<std::ffi::OsString> = Vec::new();
+        if let Some(key) = path_key {
+            let raw_path = self.store.path(repo, key)?;
+            if !scope_prefixes.is_empty() && !path_matches_prefixes(&raw_path, &scope_prefixes) {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.fileNotInReportScope",
+                    "文件不属于该报告的审查范围",
+                ));
+            }
+            if excluded(task, &raw_path) {
+                return Err(AppError::i18n(
+                    "EXCLUDED_CONTENT",
+                    "reviews.fileExcludedByPolicy",
+                    "文件被本次任务的发送规则排除",
+                ));
+            }
+            pathspecs.push(os(&raw_path));
+        } else if let Some(pref_in) = raw_prefix {
+            let pref = normalize_single_prefix(pref_in)?;
+            if !scope_prefixes.is_empty()
+                && !scope_prefixes
+                    .iter()
+                    .any(|sp| rel_matches_prefix(&pref, sp))
+            {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.fileNotInReportScope",
+                    "文件不属于该报告的审查范围",
+                ));
+            }
+            if excluded(task, pref.as_bytes()) {
+                return Err(AppError::i18n(
+                    "EXCLUDED_CONTENT",
+                    "reviews.fileExcludedByPolicy",
+                    "文件被本次任务的发送规则排除",
+                ));
+            }
+            pathspecs.push(std::ffi::OsString::from(pref));
+        } else if !scope_prefixes.is_empty() {
+            for sp in &scope_prefixes {
+                pathspecs.push(std::ffi::OsString::from(sp));
+            }
+        }
+
+        let git = self.git()?;
+        let meta_max_count = format!("--max-count={}", limit + 1);
+        let files_max_count = format!("--max-count={limit}");
+        let mut meta_args: Vec<std::ffi::OsString> = vec![
+            "log".into(),
+            meta_max_count.into(),
+            "--date=iso-strict".into(),
+            "-z".into(),
+            "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b".into(),
+        ];
+        let mut files_args: Vec<std::ffi::OsString> = vec![
+            "log".into(),
+            files_max_count.into(),
+            "-z".into(),
+            "--name-only".into(),
+            "--format=%x1e%H".into(),
+        ];
+        if let Some(ref g) = grep {
+            let grep_arg = format!("--grep={g}");
+            for target in [&mut meta_args, &mut files_args] {
+                target.push("--fixed-strings".into());
+                target.push("--regexp-ignore-case".into());
+                target.push(grep_arg.clone().into());
+            }
+        }
+        meta_args.push(anchor_oid.clone().into());
+        meta_args.push("--".into());
+        meta_args.extend(pathspecs.iter().cloned());
+        files_args.push(anchor_oid.clone().into());
+        files_args.push("--".into());
+        files_args.extend(pathspecs);
+
+        let (meta_bytes, files_bytes) = std::thread::scope(|s| {
+            let meta = s.spawn(|| git.bytes(&root, &meta_args));
+            let files = s.spawn(|| git.bytes(&root, &files_args));
+            let meta_out = meta.join().map_err(|_| {
+                AppError::i18n(
+                    "INTERNAL_ERROR",
+                    "git.readerThreadError",
+                    "Git 读取线程异常",
+                )
+            })??;
+            let files_out = files.join().map_err(|_| {
+                AppError::i18n(
+                    "INTERNAL_ERROR",
+                    "git.readerThreadError",
+                    "Git 读取线程异常",
+                )
+            })??;
+            Ok::<_, AppError>((meta_out, files_out))
+        })?;
+
+        struct LogRow {
+            oid: String,
+            short_oid: String,
+            author: String,
+            time: String,
+            subject: String,
+            body: String,
+        }
+        let mut rows: Vec<LogRow> = Vec::new();
+        for record in meta_bytes.split(|b| *b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let fields: Vec<&[u8]> = record.splitn(6, |b| *b == 0x1f).collect();
+            if fields.len() < 6 || fields[0].is_empty() {
+                continue;
+            }
+            rows.push(LogRow {
+                oid: String::from_utf8_lossy(fields[0]).into_owned(),
+                short_oid: String::from_utf8_lossy(fields[1]).into_owned(),
+                author: String::from_utf8_lossy(fields[2])
+                    .trim()
+                    .chars()
+                    .take(120)
+                    .collect(),
+                time: String::from_utf8_lossy(fields[3]).trim().to_string(),
+                subject: String::from_utf8_lossy(fields[4])
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect(),
+                body: String::from_utf8_lossy(fields[5])
+                    .trim()
+                    .chars()
+                    .take(600)
+                    .collect(),
+            });
+        }
+        let truncated = rows.len() > limit;
+        if truncated {
+            rows.truncate(limit);
+        }
+        let known_oids: HashSet<&str> = rows.iter().map(|r| r.oid.as_str()).collect();
+        let mut files_by_oid: std::collections::HashMap<String, (Vec<String>, bool, usize)> =
+            std::collections::HashMap::new();
+        let mut current_oid: Option<String> = None;
+        let mut expect_first_file = false;
+        for token in files_bytes.split(|b| *b == 0) {
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(rest) = token.strip_prefix(&[0x1e]) {
+                if let Ok(oid) = std::str::from_utf8(rest)
+                    && known_oids.contains(oid)
+                {
+                    current_oid = Some(oid.to_string());
+                    expect_first_file = true;
+                } else {
+                    current_oid = None;
+                    expect_first_file = false;
+                }
+                continue;
+            }
+            if let Some(oid) = current_oid.as_deref() {
+                let raw_path = if expect_first_file {
+                    expect_first_file = false;
+                    token.strip_prefix(b"\n").unwrap_or(token)
+                } else {
+                    token
+                };
+                if raw_path.is_empty() {
+                    continue;
+                }
+                if !scope_prefixes.is_empty() && !path_matches_prefixes(raw_path, &scope_prefixes) {
+                    continue;
+                }
+                let entry = files_by_oid
+                    .entry(oid.to_string())
+                    .or_insert_with(|| (Vec::new(), false, 0));
+                if excluded(task, raw_path) {
+                    entry.2 += 1;
+                    continue;
+                }
+                if entry.0.len() < MAX_FILES_PER_COMMIT {
+                    entry.0.push(String::from_utf8_lossy(raw_path).into_owned());
+                } else {
+                    entry.1 = true;
+                }
+            }
+        }
+
+        let commits: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let (files, files_truncated, excluded_count) =
+                    files_by_oid.remove(&r.oid).unwrap_or_default();
+                let mut obj = json!({
+                    "oid": r.oid,
+                    "shortOid": r.short_oid,
+                    "author": r.author,
+                    "time": r.time,
+                    "subject": r.subject,
+                    "files": files,
+                    "filesTruncated": files_truncated,
+                    "excludedFilesCount": excluded_count,
+                });
+                if !r.body.is_empty()
+                    && let Some(m) = obj.as_object_mut()
+                {
+                    m.insert("body".to_string(), json!(r.body));
+                }
+                obj
+            })
+            .collect();
+
+        Ok(json!({
+            "commitOid": anchor_oid,
+            "commits": commits,
+            "truncated": truncated,
+        }))
+    }
+
+    fn context_git_blame(
+        &self,
+        p: &Value,
+        task: &Value,
+        scope: &Value,
+        repo: &str,
+    ) -> Result<Value> {
+        const MAX_BLAME_LINES: u32 = 200;
+        let (root, anchor_opt) = self.resolve_scope_commit_oid(p, scope, repo)?;
+        let key = string(p, "pathKey")?;
+        let raw_path = self.store.path(repo, key)?;
+        let scope_prefixes = scope_dir_prefixes(scope);
+        if !scope_prefixes.is_empty() && !path_matches_prefixes(&raw_path, &scope_prefixes) {
+            return Err(AppError::i18n(
+                "FORBIDDEN_PATH",
+                "reviews.fileNotInReportScope",
+                "文件不属于该报告的审查范围",
+            ));
+        }
+        if excluded(task, &raw_path) {
+            return Err(AppError::i18n(
+                "EXCLUDED_CONTENT",
+                "reviews.fileExcludedByPolicy",
+                "文件被本次任务的发送规则排除",
+            ));
+        }
+        let start_line = optional_line_number(p, "startLine")?;
+        let end_line = optional_line_number(p, "endLine")?;
+        if let (Some(s), Some(e)) = (start_line, end_line)
+            && e < s
+        {
+            return Err(invalid_i18n(
+                "reviews.endLineBeforeStart",
+                "endLine 不能小于 startLine",
+            ));
+        }
+        let display_path = String::from_utf8_lossy(&raw_path).into_owned();
+        let Some(anchor_oid) = anchor_opt else {
+            return Ok(json!({
+                "existsAtCommit": false,
+                "commitOid": Value::Null,
+                "path": display_path,
+                "totalLines": 0,
+                "truncated": false,
+                "commits": {},
+                "lines": [],
+            }));
+        };
+        let git = self.git()?;
+        let entries =
+            git.tree_entries_for_paths(&root, &anchor_oid, std::slice::from_ref(&raw_path))?;
+        let Some((blob_oid, mode)) = entries.get(&raw_path) else {
+            return Ok(json!({
+                "existsAtCommit": false,
+                "commitOid": anchor_oid,
+                "path": display_path,
+                "totalLines": 0,
+                "truncated": false,
+                "commits": {},
+                "lines": [],
+            }));
+        };
+        if mode == "120000" || mode == "160000" {
+            return Err(AppError::i18n(
+                "UNSUPPORTED_CAPABILITY",
+                "reviews.contextNotText",
+                "补充上下文不是普通文本",
+            ));
+        }
+        let size_str = git.text(&root, &["cat-file", "-s", blob_oid])?;
+        let blob_size: usize = size_str.parse().unwrap_or(usize::MAX);
+        if blob_size > crate::git::MAX_BLOB {
+            return Err(AppError::i18n(
+                "CONTENT_LIMIT",
+                "reviews.contextExceedsLimit",
+                "补充文件超出单次上下文限制，未发送截断内容",
+            ));
+        }
+        let blob_bytes = git.bytes(&root, &["cat-file", "blob", blob_oid])?;
+        if blob_bytes.contains(&0) {
+            return Err(AppError::i18n(
+                "UNSUPPORTED_CAPABILITY",
+                "reviews.contextNotText",
+                "补充上下文不是普通文本",
+            ));
+        }
+        let full_text = String::from_utf8(blob_bytes).map_err(|_| {
+            AppError::i18n(
+                "UNSUPPORTED_CAPABILITY",
+                "reviews.contextNotUtf8",
+                "补充上下文不是有效 UTF-8 文本",
+            )
+        })?;
+        let total_lines = full_text.lines().count();
+        let start = start_line.unwrap_or(1).max(1);
+        if total_lines == 0 || (start as usize) > total_lines {
+            return Ok(json!({
+                "existsAtCommit": true,
+                "commitOid": anchor_oid,
+                "path": display_path,
+                "startLine": start,
+                "endLine": total_lines,
+                "totalLines": total_lines,
+                "truncated": false,
+                "commits": {},
+                "lines": [],
+            }));
+        }
+        let total_u32 = u32::try_from(total_lines).unwrap_or(u32::MAX);
+        let requested_end = end_line
+            .unwrap_or_else(|| start.saturating_add(119))
+            .min(total_u32);
+        let capped_end = requested_end.min(start.saturating_add(MAX_BLAME_LINES - 1));
+        let truncated =
+            capped_end < requested_end || (end_line.is_none() && capped_end < total_u32);
+
+        let range_arg = format!("{start},{capped_end}");
+        let args: Vec<std::ffi::OsString> = vec![
+            "blame".into(),
+            "--porcelain".into(),
+            "-L".into(),
+            range_arg.into(),
+            anchor_oid.clone().into(),
+            "--".into(),
+            os(&raw_path),
+        ];
+        let blame_bytes = git.bytes(&root, &args)?;
+        let (commits, lines) = parse_git_blame_porcelain(&blame_bytes);
+
+        Ok(json!({
+            "existsAtCommit": true,
+            "commitOid": anchor_oid,
+            "path": display_path,
+            "startLine": start,
+            "endLine": capped_end,
+            "totalLines": total_lines,
+            "truncated": truncated,
+            "commits": commits,
+            "lines": lines,
+        }))
+    }
+
+    fn context_git_show(
+        &self,
+        p: &Value,
+        task: &Value,
+        scope: &Value,
+        repo: &str,
+    ) -> Result<Value> {
+        const MAX_GIT_SHOW_FILES: usize = 100;
+        const MAX_GIT_SHOW_PATCH_FILES: usize = 50;
+        const MAX_GIT_SHOW_PATCH_BYTES: usize = 64 * 1024;
+        let (root, anchor_opt) = self.resolve_scope_commit_oid(p, scope, repo)?;
+        let raw_oid = string(p, "commitOid")?.trim();
+        valid_short_or_full_oid(raw_oid)?;
+
+        let path_key = optional_string(p, "pathKey")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_path_filter = optional_string(p, "path")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if path_key.is_some() && raw_path_filter.is_some() {
+            return Err(invalid("pathKey"));
+        }
+        let scope_prefixes = scope_dir_prefixes(scope);
+        enum ShowPathFilter {
+            None,
+            Exact(Vec<u8>),
+            Prefix(String),
+        }
+        let filter = if let Some(key) = path_key {
+            let raw = self.store.path(repo, key)?;
+            if !scope_prefixes.is_empty() && !path_matches_prefixes(&raw, &scope_prefixes) {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.fileNotInReportScope",
+                    "文件不属于该报告的审查范围",
+                ));
+            }
+            if excluded(task, &raw) {
+                return Err(AppError::i18n(
+                    "EXCLUDED_CONTENT",
+                    "reviews.fileExcludedByPolicy",
+                    "文件被本次任务的发送规则排除",
+                ));
+            }
+            ShowPathFilter::Exact(raw)
+        } else if let Some(raw_p) = raw_path_filter {
+            let norm = normalize_single_prefix(raw_p)?;
+            if !scope_prefixes.is_empty()
+                && !scope_prefixes
+                    .iter()
+                    .any(|sp| rel_matches_prefix(&norm, sp))
+            {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.fileNotInReportScope",
+                    "文件不属于该报告的审查范围",
+                ));
+            }
+            if excluded(task, norm.as_bytes()) {
+                return Err(AppError::i18n(
+                    "EXCLUDED_CONTENT",
+                    "reviews.fileExcludedByPolicy",
+                    "文件被本次任务的发送规则排除",
+                ));
+            }
+            ShowPathFilter::Prefix(norm)
+        } else {
+            ShowPathFilter::None
+        };
+
+        let git = self.git()?;
+        let verify_out = git.run(
+            &root,
+            &["rev-parse", "--verify", &format!("{raw_oid}^{{commit}}")],
+            None,
+            false,
+        )?;
+        if !verify_out.success {
+            return Err(AppError::i18n(
+                "NOT_FOUND",
+                "reviews.commitNotFound",
+                "未找到指定提交",
+            ));
+        }
+        let verified_oid = String::from_utf8_lossy(&verify_out.stdout)
+            .trim()
+            .to_string();
+        valid_oid(&verified_oid)?;
+
+        let review_mode = task["context"]["reviewMode"].as_str().unwrap_or("staged");
+        if review_mode == "commit" {
+            let Some(anchor_oid) = anchor_opt else {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.commitOutOfScope",
+                    "不能查看超出所选历史提交范围的提交",
+                ));
+            };
+            let anc = git.run(
+                &root,
+                &["merge-base", "--is-ancestor", &verified_oid, &anchor_oid],
+                None,
+                false,
+            )?;
+            if !anc.success {
+                return Err(AppError::i18n(
+                    "FORBIDDEN_PATH",
+                    "reviews.commitOutOfScope",
+                    "不能查看超出所选历史提交范围的提交",
+                ));
+            }
+        }
+
+        let parent = match git.optional(
+            &root,
+            &["rev-parse", "--verify", &format!("{verified_oid}^1")],
+        ) {
+            Some(p_oid) => p_oid,
+            None => git.empty_tree(&root)?,
+        };
+        let meta_bytes = git.bytes(
+            &root,
+            &[
+                "log",
+                "-1",
+                "-z",
+                "--format=%H%x00%h%x00%P%x00%an%x00%aI%x00%s%x00%B",
+                &verified_oid,
+            ],
+        )?;
+        let fields: Vec<&[u8]> = meta_bytes.split(|b| *b == 0).collect();
+        if fields.len() < 7 || fields[0].is_empty() {
+            return Err(AppError::i18n(
+                "GIT_PARSE_ERROR",
+                "git.commitDetailParseFailed",
+                "无法解析提交详情",
+            ));
+        }
+        let short_oid = String::from_utf8_lossy(fields[1]).into_owned();
+        let parents: Vec<String> = String::from_utf8_lossy(fields[2])
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let author: String = String::from_utf8_lossy(fields[3])
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        let time = String::from_utf8_lossy(fields[4]).trim().to_string();
+        let subject: String = String::from_utf8_lossy(fields[5])
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
+        let message: String = String::from_utf8_lossy(fields[6])
+            .trim()
+            .chars()
+            .take(2000)
+            .collect();
+
+        struct ScopedShowChange {
+            path: Vec<u8>,
+            old_path: Option<Vec<u8>>,
+            change: String,
+        }
+
+        let changes = git.changes(&root, &parent, &verified_oid)?;
+        let mut excluded_count = 0usize;
+        let mut out_of_scope_count = 0usize;
+        let mut allowed: Vec<ScopedShowChange> = Vec::new();
+        for c in changes {
+            let new_in_scope =
+                scope_prefixes.is_empty() || path_matches_prefixes(&c.path, &scope_prefixes);
+            let old_in_scope = c.old_path.as_deref().is_some_and(|op| {
+                scope_prefixes.is_empty() || path_matches_prefixes(op, &scope_prefixes)
+            });
+            if !new_in_scope && !old_in_scope {
+                out_of_scope_count += 1;
+                continue;
+            }
+            let is_excl = excluded(task, &c.path)
+                || c.old_path.as_deref().is_some_and(|op| excluded(task, op));
+            if is_excl {
+                excluded_count += 1;
+                continue;
+            }
+            let scoped = match (new_in_scope, old_in_scope, c.old_path) {
+                (true, true, old_path) => ScopedShowChange {
+                    path: c.path,
+                    old_path,
+                    change: c.change,
+                },
+                (true, false, _) => ScopedShowChange {
+                    path: c.path,
+                    old_path: None,
+                    change: if c.change == "renamed" || c.change == "copied" {
+                        "added".to_string()
+                    } else {
+                        c.change
+                    },
+                },
+                (false, true, Some(old_path)) => {
+                    if c.change == "copied" {
+                        out_of_scope_count += 1;
+                        continue;
+                    }
+                    ScopedShowChange {
+                        path: old_path,
+                        old_path: None,
+                        change: "deleted".to_string(),
+                    }
+                }
+                (false, _, None) | (false, false, Some(_)) => {
+                    out_of_scope_count += 1;
+                    continue;
+                }
+            };
+            let matches_filter = match &filter {
+                ShowPathFilter::None => true,
+                ShowPathFilter::Exact(exact) => {
+                    scoped.path == *exact || scoped.old_path.as_deref() == Some(exact.as_slice())
+                }
+                ShowPathFilter::Prefix(pref) => {
+                    let norm_new = String::from_utf8_lossy(&scoped.path).replace('\\', "/");
+                    let norm_old = scoped
+                        .old_path
+                        .as_deref()
+                        .map(|op| String::from_utf8_lossy(op).replace('\\', "/"));
+                    rel_matches_prefix(&norm_new, pref)
+                        || norm_old
+                            .as_deref()
+                            .is_some_and(|o| rel_matches_prefix(o, pref))
+                }
+            };
+            if matches_filter {
+                allowed.push(scoped);
+            }
+        }
+
+        let files_truncated = allowed.len() > MAX_GIT_SHOW_FILES;
+        let files: Vec<Value> = allowed
+            .iter()
+            .take(MAX_GIT_SHOW_FILES)
+            .map(|c| {
+                let mut item = json!({
+                    "path": String::from_utf8_lossy(&c.path),
+                    "change": c.change,
+                });
+                if let Some(ref op) = c.old_path
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    obj.insert("oldPath".to_string(), json!(String::from_utf8_lossy(op)));
+                }
+                item
+            })
+            .collect();
+
+        let (patch, patch_truncated) = if allowed.is_empty() {
+            (String::new(), false)
+        } else {
+            let mut pathspecs: Vec<std::ffi::OsString> = Vec::new();
+            let mut seen_specs: HashSet<Vec<u8>> = HashSet::new();
+            for c in allowed.iter().take(MAX_GIT_SHOW_PATCH_FILES) {
+                if seen_specs.insert(c.path.clone()) {
+                    pathspecs.push(os(&c.path));
+                }
+                if let Some(ref op) = c.old_path
+                    && seen_specs.insert(op.clone())
+                {
+                    pathspecs.push(os(op));
+                }
+            }
+            let mut diff_args: Vec<std::ffi::OsString> = vec![
+                "-c".into(),
+                "diff.external=".into(),
+                "-c".into(),
+                "core.textconv=".into(),
+                "diff".into(),
+                "--no-ext-diff".into(),
+                "--no-textconv".into(),
+                "--unified=3".into(),
+                parent.into(),
+                verified_oid.clone().into(),
+                "--".into(),
+            ];
+            diff_args.extend(pathspecs);
+            let raw_patch = git.bytes(&root, &diff_args)?;
+            let raw_text = String::from_utf8_lossy(&raw_patch).into_owned();
+            let (trimmed, byte_trunc) = truncate_utf8_lines(raw_text, MAX_GIT_SHOW_PATCH_BYTES);
+            (
+                trimmed,
+                byte_trunc || allowed.len() > MAX_GIT_SHOW_PATCH_FILES,
+            )
+        };
+
+        Ok(json!({
+            "oid": verified_oid,
+            "shortOid": short_oid,
+            "parents": parents,
+            "author": author,
+            "time": time,
+            "subject": subject,
+            "message": message,
+            "files": files,
+            "filesTruncated": files_truncated,
+            "excludedFilesCount": excluded_count,
+            "outOfScopeFilesCount": out_of_scope_count,
+            "patch": patch,
+            "patchTruncated": patch_truncated,
+        }))
+    }
+}
+
+fn valid_short_or_full_oid(oid: &str) -> Result<()> {
+    if !(7..=64).contains(&oid.len()) || !oid.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AppError::i18n(
+            "INVALID_ARGUMENT",
+            "reviews.invalidCommitOid",
+            "无效的 Git 提交哈希（需 7–64 位十六进制字符）",
+        ));
+    }
+    Ok(())
+}
+
+fn truncate_utf8_lines(text: String, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(nl) = text[..cut].rfind('\n')
+        && nl > 0
+    {
+        cut = nl + 1;
+    }
+    (text[..cut].to_string(), true)
+}
+
+fn format_unix_timestamp_tz(secs: i64, tz: Option<&str>) -> String {
+    let offset = tz
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.len() == 5
+                && let (Ok(hours), Ok(mins)) =
+                    (trimmed[1..3].parse::<i32>(), trimmed[3..5].parse::<i32>())
+            {
+                let total = hours * 3600 + mins * 60;
+                match trimmed.as_bytes()[0] {
+                    b'+' => chrono::FixedOffset::east_opt(total),
+                    b'-' => chrono::FixedOffset::west_opt(total),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+        .map(|dt| dt.with_timezone(&offset).to_rfc3339())
+        .unwrap_or_else(|| secs.to_string())
+}
+
+fn parse_git_blame_porcelain(raw: &[u8]) -> (BTreeMap<String, Value>, Vec<Value>) {
+    #[derive(Default)]
+    struct BlameCommitMeta {
+        author: String,
+        author_time: Option<i64>,
+        author_tz: Option<String>,
+        summary: String,
+    }
+    let text = String::from_utf8_lossy(raw);
+    let mut meta_map: BTreeMap<String, BlameCommitMeta> = BTreeMap::new();
+    let mut lines: Vec<Value> = Vec::new();
+    let mut current: Option<(String, u32)> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((ref oid, final_line)) = current {
+            if let Some(content) = line.strip_prefix('\t') {
+                let clipped: String = content.chars().take(400).collect();
+                lines.push(json!({
+                    "line": final_line,
+                    "oid": oid,
+                    "text": clipped,
+                }));
+                current = None;
+            } else if let Some(entry) = meta_map.get_mut(oid) {
+                if let Some(v) = line.strip_prefix("author ") {
+                    if entry.author.is_empty() {
+                        entry.author = v.trim().chars().take(120).collect();
+                    }
+                } else if let Some(v) = line.strip_prefix("author-time ") {
+                    if entry.author_time.is_none() {
+                        entry.author_time = v.trim().parse::<i64>().ok();
+                    }
+                } else if let Some(v) = line.strip_prefix("author-tz ") {
+                    if entry.author_tz.is_none() {
+                        entry.author_tz = Some(v.trim().to_string());
+                    }
+                } else if let Some(v) = line.strip_prefix("summary ")
+                    && entry.summary.is_empty()
+                {
+                    entry.summary = v.trim().chars().take(300).collect();
+                }
+            }
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(oid), Some(_orig), Some(final_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if matches!(oid.len(), 40 | 64)
+            && oid.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(final_line) = final_s.parse::<u32>()
+        {
+            meta_map.entry(oid.to_string()).or_default();
+            current = Some((oid.to_string(), final_line));
+        }
+    }
+
+    let commits: BTreeMap<String, Value> = meta_map
+        .into_iter()
+        .map(|(oid, m)| {
+            let short_oid: String = oid.chars().take(7).collect();
+            let time = m
+                .author_time
+                .map(|secs| format_unix_timestamp_tz(secs, m.author_tz.as_deref()))
+                .unwrap_or_default();
+            (
+                oid,
+                json!({
+                    "shortOid": short_oid,
+                    "author": m.author,
+                    "time": time,
+                    "summary": m.summary,
+                }),
+            )
+        })
+        .collect();
+    (commits, lines)
 }
 
 fn effective_tree_source(scope: &Value) -> &'static str {

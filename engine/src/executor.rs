@@ -23,10 +23,10 @@ use crate::{
         blocked_tool_notice_key, now_ms, tool_calls_blocked,
     },
     prompts::{
-        ReviewMode, RuleInferSample, build_context_tools, build_readonly_tools,
-        build_subagent_tool, commit_message_messages, diagram_repair_messages, forbidden_tool_hint,
-        review_system_prompt_for_depth, review_user_task_label, rule_infer_messages,
-        tool_arg_error_hint,
+        ReviewMode, RuleInferSample, build_context_tools, build_git_history_tools,
+        build_readonly_tools, build_skill_file_tools, build_subagent_tool, commit_message_messages,
+        diagram_repair_messages, forbidden_tool_hint, review_system_prompt_with_options,
+        review_user_task_label, rule_infer_messages, tool_arg_error_hint,
     },
     provider::{
         ChatMessage, CompleteOptions, ConcurrencyPool, ProfileConfig, RemoteModelInfo,
@@ -39,7 +39,7 @@ use crate::{
         clean_code_fence, clean_streaming_code_fence, default_review_template,
         extract_message_rule_prompt, is_builtin_default_review_template,
     },
-    skills::SkillStore,
+    skills::{SkillFileEntry, SkillStore},
 };
 use collate_core::{
     error::AppError,
@@ -52,6 +52,7 @@ use sha2::{Digest, Sha256};
 use similar::TextDiff;
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
@@ -439,6 +440,30 @@ struct PendingTurnBatch {
     subagent_batch: PendingSubagentBatch,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveSkillResources {
+    dir: PathBuf,
+    extra_files: Vec<SkillFileEntry>,
+    extra_files_truncated: bool,
+}
+
+impl ActiveSkillResources {
+    fn first_turn_payload(&self) -> Value {
+        const PREVIEW_LIMIT: usize = 80;
+        let preview: Vec<&str> = self
+            .extra_files
+            .iter()
+            .take(PREVIEW_LIMIT)
+            .map(|f| f.path.as_str())
+            .collect();
+        json!({
+            "files": preview,
+            "totalFiles": self.extra_files.len(),
+            "truncated": self.extra_files_truncated || self.extra_files.len() > PREVIEW_LIMIT,
+        })
+    }
+}
+
 /// 内存级审查断点：仅在当前应用进程内保留，失败或手动停止后可从上一个干净轮次或批次断点继续。
 struct ReviewCheckpoint {
     saved_at: Instant,
@@ -452,6 +477,7 @@ struct ReviewCheckpoint {
     review_mode: ReviewMode,
     ai_locale: Locale,
     custom_skill: Option<(String, String, String)>,
+    skill_resources: Option<ActiveSkillResources>,
     requirement: String,
     first_turn_json: String,
     coverage: Coverage,
@@ -535,6 +561,7 @@ struct ReviewLoopInput {
     review_mode: ReviewMode,
     ai_locale: Locale,
     custom_skill: Option<(String, String, String)>,
+    skill_resources: Option<ActiveSkillResources>,
     requirement: String,
     first_turn_json: String,
     coverage: Coverage,
@@ -870,6 +897,25 @@ enum ParsedContextTool {
         query: String,
         prefix: Option<String>,
     },
+    GitLog {
+        repo_id: String,
+        path_key: Option<String>,
+        prefix: Option<String>,
+        limit: Option<u64>,
+        grep: Option<String>,
+    },
+    GitBlame {
+        repo_id: String,
+        path_key: String,
+        start_line: Option<u64>,
+        end_line: Option<u64>,
+    },
+    GitShow {
+        repo_id: String,
+        commit_oid: String,
+        path_key: Option<String>,
+        path: Option<String>,
+    },
 }
 
 impl ParsedContextTool {
@@ -878,6 +924,9 @@ impl ParsedContextTool {
             Self::ListFiles { .. } => "list_files",
             Self::ReadFile { .. } => "read_file",
             Self::SearchCode { .. } => "search_code",
+            Self::GitLog { .. } => "git_log",
+            Self::GitBlame { .. } => "git_blame",
+            Self::GitShow { .. } => "git_show",
         }
     }
 
@@ -886,14 +935,27 @@ impl ParsedContextTool {
             Self::ListFiles { .. } => "context.list",
             Self::ReadFile { .. } => "context.read",
             Self::SearchCode { .. } => "context.search",
+            Self::GitLog { .. } => "context.gitLog",
+            Self::GitBlame { .. } => "context.gitBlame",
+            Self::GitShow { .. } => "context.gitShow",
         }
+    }
+
+    fn is_git_history(&self) -> bool {
+        matches!(
+            self,
+            Self::GitLog { .. } | Self::GitBlame { .. } | Self::GitShow { .. }
+        )
     }
 
     fn repo_id(&self) -> &str {
         match self {
             Self::ListFiles { repo_id, .. }
             | Self::ReadFile { repo_id, .. }
-            | Self::SearchCode { repo_id, .. } => repo_id,
+            | Self::SearchCode { repo_id, .. }
+            | Self::GitLog { repo_id, .. }
+            | Self::GitBlame { repo_id, .. }
+            | Self::GitShow { repo_id, .. } => repo_id,
         }
     }
 
@@ -902,8 +964,26 @@ impl ParsedContextTool {
             Self::ListFiles { source, .. }
             | Self::ReadFile { source, .. }
             | Self::SearchCode { source, .. } => source.as_deref(),
+            Self::GitLog { .. } | Self::GitBlame { .. } | Self::GitShow { .. } => None,
         }
     }
+}
+
+fn parse_skill_file_tool_args(raw: &str) -> Result<(String, Option<u32>, Option<u32>), String> {
+    let obj = parse_tool_args_object(raw)?;
+    let path = normalize_optional_string(obj.get("path"))?
+        .filter(|s| s.chars().count() <= 500)
+        .ok_or_else(|| "path: must be a non-empty relative path (<= 500 chars)".to_string())?;
+    let start_line =
+        normalize_optional_int(obj.get("startLine"), "startLine", 1, 10_000_000)?.map(|n| n as u32);
+    let end_line =
+        normalize_optional_int(obj.get("endLine"), "endLine", 1, 10_000_000)?.map(|n| n as u32);
+    if let (Some(s), Some(e)) = (start_line, end_line)
+        && e < s
+    {
+        return Err("endLine must be >= startLine".to_string());
+    }
+    Ok((path, start_line, end_line))
 }
 
 fn parse_context_tool_args(
@@ -915,6 +995,81 @@ fn parse_context_tool_args(
     let repo_id = normalize_optional_string(obj.get("repoId"))?
         .filter(|s| is_valid_uuid(s))
         .ok_or_else(|| "repoId: must be a valid UUID".to_string())?;
+    if matches!(tool, "git_log" | "git_blame" | "git_show") {
+        return match tool {
+            "git_log" => {
+                let path_key = match normalize_optional_string(obj.get("pathKey"))? {
+                    Some(s) if is_valid_uuid(&s) => Some(s),
+                    Some(_) => return Err("pathKey: must be a valid UUID".to_string()),
+                    None => None,
+                };
+                let prefix = normalize_optional_prefix(obj.get("prefix"))?;
+                if path_key.is_some() && prefix.is_some() {
+                    return Err("pathKey and prefix are mutually exclusive".to_string());
+                }
+                let limit = normalize_optional_int(obj.get("limit"), "limit", 1, 50)?;
+                let grep = match normalize_optional_string(obj.get("grep"))? {
+                    Some(s) => {
+                        let len = s.chars().count();
+                        if !(2..=120).contains(&len) || s.chars().any(char::is_control) {
+                            return Err("grep: must be 2-120 printable chars".to_string());
+                        }
+                        Some(s)
+                    }
+                    None => None,
+                };
+                Ok(ParsedContextTool::GitLog {
+                    repo_id,
+                    path_key,
+                    prefix,
+                    limit,
+                    grep,
+                })
+            }
+            "git_blame" => {
+                let path_key = normalize_optional_string(obj.get("pathKey"))?
+                    .filter(|s| is_valid_uuid(s))
+                    .ok_or_else(|| "pathKey: must be a valid UUID".to_string())?;
+                let start_line =
+                    normalize_optional_int(obj.get("startLine"), "startLine", 1, 10_000_000)?;
+                let end_line =
+                    normalize_optional_int(obj.get("endLine"), "endLine", 1, 10_000_000)?;
+                if let (Some(s), Some(e)) = (start_line, end_line)
+                    && e < s
+                {
+                    return Err("endLine must be >= startLine".to_string());
+                }
+                Ok(ParsedContextTool::GitBlame {
+                    repo_id,
+                    path_key,
+                    start_line,
+                    end_line,
+                })
+            }
+            _ => {
+                let commit_oid = normalize_optional_string(obj.get("commitOid"))?
+                    .filter(|s| {
+                        (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .ok_or_else(|| "commitOid: must be 7-64 hex chars".to_string())?;
+                let path_key = match normalize_optional_string(obj.get("pathKey"))? {
+                    Some(s) if is_valid_uuid(&s) => Some(s),
+                    Some(_) => return Err("pathKey: must be a valid UUID".to_string()),
+                    None => None,
+                };
+                let path = normalize_optional_prefix(obj.get("path"))?;
+                if path_key.is_some() && path.is_some() {
+                    return Err("pathKey and path are mutually exclusive".to_string());
+                }
+                Ok(ParsedContextTool::GitShow {
+                    repo_id,
+                    commit_oid,
+                    path_key,
+                    path,
+                })
+            }
+        };
+    }
     let source = normalize_optional_source(obj.get("source"))?;
     if mode == ReviewMode::Staged && source.as_deref() == Some("head") {
         return Err("source must be \"index\" or \"working\" in staged review".to_string());
@@ -1034,6 +1189,8 @@ struct ReviewRuntime {
     review_id: String,
     review_mode: ReviewMode,
     ai_locale: Locale,
+    allow_git_history: bool,
+    skill_resources: Option<ActiveSkillResources>,
     repo_names: HashMap<String, String>,
     repo_sources: HashMap<String, String>,
     calls: Arc<AtomicUsize>,
@@ -1315,7 +1472,214 @@ impl ReviewRuntime {
             };
         }
 
-        if !matches!(tool_name, "list_files" | "read_file" | "search_code") {
+        if tool_name == "list_skill_files"
+            && let Some(ref sr) = self.skill_resources
+        {
+            if let Err(detail) = parse_tool_args_object(&tool_call.function.arguments) {
+                return ToolExecutionOutcome {
+                    valid: false,
+                    duplicate: false,
+                    protocol_error: Some(collate_error(
+                        "PROVIDER_PROTOCOL_ERROR",
+                        "executor.invalidContextToolArgs",
+                        &[],
+                    )),
+                    content: json!({
+                        "error": {
+                            "code": "INVALID_ARGUMENT",
+                            "message": tool_arg_error_hint("list_skill_files", self.review_mode, &detail, self.ai_locale),
+                        }
+                    })
+                    .to_string(),
+                    kind: Some("search".to_string()),
+                    title: Some("list_skill_files".to_string()),
+                    file_path: None,
+                    status: Some("failed".to_string()),
+                };
+            }
+            {
+                let mut guard = agent_seen_calls.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.insert("list_skill_files:{}".to_string()) {
+                    return ToolExecutionOutcome {
+                        valid: true,
+                        duplicate: true,
+                        protocol_error: None,
+                        content: json!({
+                            "notice": ai_t("desktop", "reportAudit.duplicateToolCallNotice", &[], self.ai_locale),
+                        })
+                        .to_string(),
+                        kind: Some("search".to_string()),
+                        title: Some("list_skill_files".to_string()),
+                        file_path: None,
+                        status: Some("completed".to_string()),
+                    };
+                }
+            }
+            let count_s = self.calls.load(Ordering::SeqCst).to_string();
+            (on_progress_detail)(desktop_t_params(
+                "executor.readingContextStep",
+                &[("count", &count_s)],
+            ));
+            return ToolExecutionOutcome {
+                valid: true,
+                duplicate: false,
+                protocol_error: None,
+                content: json!({
+                    "source": "skill-directory",
+                    "result": {
+                        "files": sr.extra_files,
+                        "totalFiles": sr.extra_files.len(),
+                        "truncated": sr.extra_files_truncated,
+                    }
+                })
+                .to_string(),
+                kind: Some("search".to_string()),
+                title: Some("list_skill_files".to_string()),
+                file_path: None,
+                status: Some("completed".to_string()),
+            };
+        }
+
+        if tool_name == "read_skill_file"
+            && let Some(ref sr) = self.skill_resources
+        {
+            let (rel_path, start_line, end_line) = match parse_skill_file_tool_args(
+                &tool_call.function.arguments,
+            ) {
+                Ok(v) => v,
+                Err(detail) => {
+                    return ToolExecutionOutcome {
+                            valid: false,
+                            duplicate: false,
+                            protocol_error: Some(collate_error(
+                                "PROVIDER_PROTOCOL_ERROR",
+                                "executor.invalidContextToolArgs",
+                                &[],
+                            )),
+                            content: json!({
+                                "error": {
+                                    "code": "INVALID_ARGUMENT",
+                                    "message": tool_arg_error_hint("read_skill_file", self.review_mode, &detail, self.ai_locale),
+                                }
+                            })
+                            .to_string(),
+                            kind: Some("read".to_string()),
+                            title: Some("read_skill_file".to_string()),
+                            file_path: None,
+                            status: Some("failed".to_string()),
+                        };
+                }
+            };
+            let key_payload = json!({
+                "path": rel_path,
+                "startLine": start_line,
+                "endLine": end_line,
+            })
+            .to_string();
+            let call_sig = format!("read_skill_file:{key_payload}");
+            {
+                let mut guard = agent_seen_calls.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.insert(call_sig) {
+                    return ToolExecutionOutcome {
+                        valid: true,
+                        duplicate: true,
+                        protocol_error: None,
+                        content: json!({
+                            "notice": ai_t("desktop", "reportAudit.duplicateToolCallNotice", &[], self.ai_locale),
+                        })
+                        .to_string(),
+                        kind: Some("read".to_string()),
+                        title: Some(format!("read_skill_file {rel_path}")),
+                        file_path: None,
+                        status: Some("completed".to_string()),
+                    };
+                }
+            }
+            let count_s = self.calls.load(Ordering::SeqCst).to_string();
+            (on_progress_detail)(desktop_t_params(
+                "executor.readingContextStep",
+                &[("count", &count_s)],
+            ));
+            let cache_key = format!("skill.read:{key_payload}");
+            let cell = {
+                let mut guard = self.context_cache.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(
+                    guard
+                        .entry(cache_key)
+                        .or_insert_with(|| Arc::new(OnceCell::new())),
+                )
+            };
+            let dir = sr.dir.clone();
+            let rel_for_task = rel_path.clone();
+            let resolved = match cell
+                .get_or_try_init(|| async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        SkillStore::read_skill_file_in_dir(
+                            &dir,
+                            &rel_for_task,
+                            start_line,
+                            end_line,
+                        )
+                    })
+                    .await
+                    .map_err(|_| CachedToolResult {
+                        status: "failed".to_string(),
+                        content: json!({
+                            "error": {
+                                "code": "INTERNAL_ERROR",
+                                "message": "failed to read skill file",
+                            }
+                        }),
+                        file_path: None,
+                        error_code: Some("INTERNAL_ERROR".to_string()),
+                    })?;
+                    match res {
+                        Ok(result) => Ok(CachedToolResult {
+                            status: "completed".to_string(),
+                            content: result,
+                            file_path: None,
+                            error_code: None,
+                        }),
+                        Err(e) => {
+                            let cacheable = is_cacheable_tool_error(&e.code);
+                            let failed = CachedToolResult {
+                                status: "failed".to_string(),
+                                content: json!({
+                                    "error": {
+                                        "code": e.code,
+                                        "message": e.message,
+                                    }
+                                }),
+                                file_path: None,
+                                error_code: Some(e.code),
+                            };
+                            if cacheable { Ok(failed) } else { Err(failed) }
+                        }
+                    }
+                })
+                .await
+            {
+                Ok(v) => v.clone(),
+                Err(v) => v,
+            };
+            return ToolExecutionOutcome {
+                valid: true,
+                duplicate: false,
+                protocol_error: None,
+                content: json!({ "source": "skill-directory", "result": resolved.content })
+                    .to_string(),
+                kind: Some("read".to_string()),
+                title: Some(format!("read_skill_file {rel_path}")),
+                file_path: None,
+                status: Some(resolved.status),
+            };
+        }
+
+        let is_allowed_context_tool =
+            matches!(tool_name, "list_files" | "read_file" | "search_code")
+                || (self.allow_git_history
+                    && matches!(tool_name, "git_log" | "git_blame" | "git_show"));
+        if !is_allowed_context_tool {
             return ToolExecutionOutcome {
                 valid: false,
                 duplicate: false,
@@ -1327,7 +1691,14 @@ impl ReviewRuntime {
                 content: json!({
                     "error": {
                         "code": "FORBIDDEN_TOOL",
-                        "message": forbidden_tool_hint(tool_name, self.review_mode, self.ai_locale, allow_subagent),
+                        "message": forbidden_tool_hint(
+                            tool_name,
+                            self.review_mode,
+                            self.ai_locale,
+                            allow_subagent,
+                            self.allow_git_history,
+                            self.skill_resources.is_some(),
+                        ),
                     }
                 })
                 .to_string(),
@@ -1428,6 +1799,63 @@ impl ReviewRuntime {
                 m.insert("query".to_string(), json!(query));
                 if let Some(p) = prefix {
                     m.insert("prefix".to_string(), json!(p));
+                }
+                Value::Object(m)
+            }
+            ParsedContextTool::GitLog {
+                repo_id,
+                path_key,
+                prefix,
+                limit,
+                grep,
+            } => {
+                let mut m = Map::new();
+                m.insert("repoId".to_string(), json!(repo_id));
+                if let Some(k) = path_key {
+                    m.insert("pathKey".to_string(), json!(k));
+                }
+                if let Some(p) = prefix {
+                    m.insert("prefix".to_string(), json!(p));
+                }
+                if let Some(l) = limit {
+                    m.insert("limit".to_string(), json!(l));
+                }
+                if let Some(g) = grep {
+                    m.insert("grep".to_string(), json!(g));
+                }
+                Value::Object(m)
+            }
+            ParsedContextTool::GitBlame {
+                repo_id,
+                path_key,
+                start_line,
+                end_line,
+            } => {
+                let mut m = Map::new();
+                m.insert("repoId".to_string(), json!(repo_id));
+                m.insert("pathKey".to_string(), json!(path_key));
+                if let Some(s) = start_line {
+                    m.insert("startLine".to_string(), json!(s));
+                }
+                if let Some(e) = end_line {
+                    m.insert("endLine".to_string(), json!(e));
+                }
+                Value::Object(m)
+            }
+            ParsedContextTool::GitShow {
+                repo_id,
+                commit_oid,
+                path_key,
+                path,
+            } => {
+                let mut m = Map::new();
+                m.insert("repoId".to_string(), json!(repo_id));
+                m.insert("commitOid".to_string(), json!(commit_oid));
+                if let Some(k) = path_key {
+                    m.insert("pathKey".to_string(), json!(k));
+                }
+                if let Some(p) = path {
+                    m.insert("path".to_string(), json!(p));
                 }
                 Value::Object(m)
             }
@@ -1557,7 +1985,9 @@ impl ReviewRuntime {
             );
         }
 
-        let source_tag = if is_codebase {
+        let source_tag = if ctx_call.is_git_history() {
+            "git-history"
+        } else if is_codebase {
             if resolved_source == "working" {
                 "codebase-working-tree"
             } else {
@@ -1596,6 +2026,24 @@ impl ReviewRuntime {
                 Some(fp) => format!("read_file {fp}"),
                 None => "read_file".to_string(),
             },
+            ParsedContextTool::GitLog { prefix, grep, .. } => match (prefix, grep) {
+                (Some(p), _) => format!("git_log {p}"),
+                (None, Some(g)) => {
+                    let short: String = g.chars().take(24).collect();
+                    format!("git_log \"{short}\"")
+                }
+                (None, None) => "git_log".to_string(),
+            },
+            ParsedContextTool::GitBlame { .. } => {
+                match resolved.content.get("path").and_then(Value::as_str) {
+                    Some(fp) => format!("git_blame {fp}"),
+                    None => "git_blame".to_string(),
+                }
+            }
+            ParsedContextTool::GitShow { commit_oid, .. } => {
+                let short: String = commit_oid.chars().take(7).collect();
+                format!("git_show {short}")
+            }
         };
 
         ToolExecutionOutcome {
@@ -1603,11 +2051,13 @@ impl ReviewRuntime {
             duplicate: false,
             protocol_error: None,
             content: json!({ "source": source_tag, "result": resolved.content }).to_string(),
-            kind: Some(if ctx_call.tool_name() == "read_file" {
-                "read".to_string()
-            } else {
-                "search".to_string()
-            }),
+            kind: Some(
+                if matches!(ctx_call.tool_name(), "read_file" | "git_blame" | "git_show") {
+                    "read".to_string()
+                } else {
+                    "search".to_string()
+                },
+            ),
             title: Some(title),
             file_path: resolved.file_path.clone(),
             status: Some(resolved.status.clone()),
@@ -3206,23 +3656,37 @@ impl Executor {
         let custom_skill_id = skill_id
             .as_deref()
             .filter(|id| !id.is_empty() && *id != "builtin:multi-agent");
-        let custom_skill = match custom_skill_id {
-            Some(sid) if is_dependency_security_skill_id(sid) => Some((
-                BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
-                dependency_security_skill_name(current_locale()).to_string(),
-                dependency_security_skill_prompt(ai_locale).to_string(),
-            )),
+        let (custom_skill, skill_resources) = match custom_skill_id {
+            Some(sid) if is_dependency_security_skill_id(sid) => (
+                Some((
+                    BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
+                    dependency_security_skill_name(current_locale()).to_string(),
+                    dependency_security_skill_prompt(ai_locale).to_string(),
+                )),
+                None,
+            ),
             Some(sid) => {
-                let (canonical_id, skill_name, skill_prompt) = self
+                let resolved = self
                     .skills
-                    .resolve_native_prompt_async(sid)
+                    .resolve_native_skill_async(sid)
                     .await?
                     .ok_or_else(|| {
                         collate_error("INVALID_ARGUMENT", "executor.nativeSkillUnavailable", &[])
                     })?;
-                Some((canonical_id, skill_name, skill_prompt))
+                let resources = resolved
+                    .dir
+                    .filter(|_| !resolved.extra_files.is_empty())
+                    .map(|dir| ActiveSkillResources {
+                        dir,
+                        extra_files: resolved.extra_files,
+                        extra_files_truncated: resolved.extra_files_truncated,
+                    });
+                (
+                    Some((resolved.id, resolved.name, resolved.prompt)),
+                    resources,
+                )
             }
-            None => None,
+            None => (None, None),
         };
         if cancel.is_cancelled() {
             return Err(collate_error("CANCELLED", "core.cancelled", &[]));
@@ -3602,16 +4066,22 @@ impl Executor {
         {
             obj.insert("dependencyAudit".to_string(), dep_payload);
         }
+        if let Some(ref sr) = skill_resources
+            && let Some(obj) = first_turn_val.as_object_mut()
+        {
+            obj.insert("skillFiles".to_string(), sr.first_turn_payload());
+        }
         let first_turn_json = first_turn_val.to_string();
 
         let messages = vec![
-            ChatMessage::system(review_system_prompt_for_depth(
+            ChatMessage::system(review_system_prompt_with_options(
                 review_mode,
                 &requirement,
                 ai_locale,
                 subagent_enabled,
                 ReviewDepth::Deep,
                 true,
+                skill_resources.is_some(),
             )),
             ChatMessage::user(first_turn_json.clone()),
         ];
@@ -3635,11 +4105,21 @@ impl Executor {
             .ok_or_else(|| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
             .to_string();
 
-        let active_tools = if is_codebase {
+        let allow_git_history = !is_codebase
+            || codebase_manifest
+                .iter()
+                .any(|m| m.target_kind.as_deref() != Some("workspace"));
+        let mut active_tools = if is_codebase {
             build_context_tools(ReviewMode::Codebase, ai_locale)
         } else {
             build_readonly_tools(review_mode, ai_locale)
         };
+        if allow_git_history {
+            active_tools.extend(build_git_history_tools(ai_locale));
+        }
+        if skill_resources.is_some() {
+            active_tools.extend(build_skill_file_tools(ai_locale));
+        }
         let mut lead_tools = Vec::new();
         if tools_enabled {
             lead_tools.extend(active_tools.clone());
@@ -3664,6 +4144,7 @@ impl Executor {
                 review_mode,
                 ai_locale,
                 custom_skill,
+                skill_resources,
                 requirement,
                 first_turn_json,
                 coverage,
@@ -3824,27 +4305,41 @@ impl Executor {
             .skill_id
             .as_deref()
             .filter(|id| !id.is_empty() && *id != "builtin:multi-agent");
-        let custom_skill = match custom_skill_id {
-            Some(sid) if is_dependency_security_skill_id(sid) => Some((
-                BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
-                dependency_security_skill_name(current_locale()).to_string(),
-                dependency_security_skill_prompt_for_depth(
-                    ai_locale,
-                    req.depth == ReviewDepth::Fast,
-                )
-                .to_string(),
-            )),
+        let (custom_skill, skill_resources) = match custom_skill_id {
+            Some(sid) if is_dependency_security_skill_id(sid) => (
+                Some((
+                    BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
+                    dependency_security_skill_name(current_locale()).to_string(),
+                    dependency_security_skill_prompt_for_depth(
+                        ai_locale,
+                        req.depth == ReviewDepth::Fast,
+                    )
+                    .to_string(),
+                )),
+                None,
+            ),
             Some(sid) => {
-                let (canonical_id, skill_name, skill_prompt) = self
+                let resolved = self
                     .skills
-                    .resolve_native_prompt_async(sid)
+                    .resolve_native_skill_async(sid)
                     .await?
                     .ok_or_else(|| {
                         collate_error("INVALID_ARGUMENT", "executor.nativeSkillUnavailable", &[])
                     })?;
-                Some((canonical_id, skill_name, skill_prompt))
+                let resources = resolved
+                    .dir
+                    .filter(|_| !resolved.extra_files.is_empty())
+                    .map(|dir| ActiveSkillResources {
+                        dir,
+                        extra_files: resolved.extra_files,
+                        extra_files_truncated: resolved.extra_files_truncated,
+                    });
+                (
+                    Some((resolved.id, resolved.name, resolved.prompt)),
+                    resources,
+                )
             }
-            None => None,
+            None => (None, None),
         };
 
         let task_id = req
@@ -4326,16 +4821,22 @@ impl Executor {
         {
             obj.insert("dependencyAudit".to_string(), dep_payload);
         }
+        if let Some(ref sr) = skill_resources
+            && let Some(obj) = first_turn_obj.as_object_mut()
+        {
+            obj.insert("skillFiles".to_string(), sr.first_turn_payload());
+        }
         let first_turn_json = first_turn_obj.to_string();
 
         let messages = vec![
-            ChatMessage::system(review_system_prompt_for_depth(
+            ChatMessage::system(review_system_prompt_with_options(
                 review_mode,
                 &requirement,
                 ai_locale,
                 subagent_enabled,
                 req.depth,
                 req.depth == ReviewDepth::Deep,
+                skill_resources.is_some(),
             )),
             ChatMessage::user(first_turn_json.clone()),
         ];
@@ -4369,11 +4870,21 @@ impl Executor {
             }
         };
 
-        let active_tools = if is_codebase {
+        let allow_git_history = !is_codebase
+            || codebase_manifest
+                .iter()
+                .any(|m| m.target_kind.as_deref() != Some("workspace"));
+        let mut active_tools = if is_codebase {
             build_context_tools(ReviewMode::Codebase, ai_locale)
         } else {
             build_readonly_tools(review_mode, ai_locale)
         };
+        if allow_git_history {
+            active_tools.extend(build_git_history_tools(ai_locale));
+        }
+        if skill_resources.is_some() {
+            active_tools.extend(build_skill_file_tools(ai_locale));
+        }
         let mut lead_tools = Vec::new();
         if tools_enabled {
             lead_tools.extend(active_tools.clone());
@@ -4402,6 +4913,7 @@ impl Executor {
                     review_mode,
                     ai_locale,
                     custom_skill,
+                    skill_resources,
                     requirement,
                     first_turn_json,
                     coverage,
@@ -4569,6 +5081,7 @@ impl Executor {
                 review_mode: cp.review_mode,
                 ai_locale: cp.ai_locale,
                 custom_skill: cp.custom_skill,
+                skill_resources: cp.skill_resources,
                 requirement: cp.requirement,
                 first_turn_json: cp.first_turn_json,
                 coverage: cp.coverage,
@@ -4630,6 +5143,7 @@ impl Executor {
             review_mode,
             ai_locale,
             custom_skill,
+            skill_resources,
             requirement,
             first_turn_json,
             coverage,
@@ -4718,6 +5232,7 @@ impl Executor {
             })
         }));
 
+        let allow_git_history = active_tools.iter().any(|t| t.function.name == "git_log");
         let runtime = Arc::new(ReviewRuntime {
             core: self.core.clone(),
             snapshots: snapshots.clone(),
@@ -4725,6 +5240,8 @@ impl Executor {
             review_id: created_review_id.clone(),
             review_mode,
             ai_locale,
+            allow_git_history,
+            skill_resources: skill_resources.clone(),
             repo_names: repo_names.clone(),
             repo_sources: repo_sources.clone(),
             calls: Arc::clone(&calls),
@@ -5934,6 +6451,7 @@ impl Executor {
                     review_mode,
                     ai_locale,
                     custom_skill,
+                    skill_resources,
                     requirement,
                     first_turn_json,
                     coverage,
@@ -8707,6 +9225,7 @@ mod tests {
             review_mode: ReviewMode::Staged,
             ai_locale: Locale::ZhCn,
             custom_skill: None,
+            skill_resources: None,
             requirement: String::new(),
             first_turn_json: String::new(),
             coverage: Coverage {
@@ -8801,6 +9320,7 @@ mod tests {
             review_mode: ReviewMode::Staged,
             ai_locale: Locale::ZhCn,
             custom_skill: None,
+            skill_resources: None,
             requirement: String::new(),
             first_turn_json: "x".repeat(payload_bytes),
             coverage: Coverage {
@@ -10832,6 +11352,7 @@ mod tests {
                 dependency_security_skill_name(Locale::ZhCn).to_string(),
                 dependency_security_skill_prompt(Locale::ZhCn).to_string(),
             )),
+            skill_resources: None,
             requirement: dependency_security_skill_prompt(Locale::ZhCn).to_string(),
             first_turn_json: "{}".to_string(),
             coverage: Coverage {
@@ -11423,6 +11944,8 @@ mod tests {
             review_id: "r1".to_string(),
             review_mode: ReviewMode::Staged,
             ai_locale: Locale::En,
+            allow_git_history: true,
+            skill_resources: None,
             repo_names: HashMap::from([(snap.repo_id.clone(), "repo".to_string())]),
             repo_sources: HashMap::new(),
             calls: Arc::new(AtomicUsize::new(0)),
@@ -11821,6 +12344,309 @@ mod tests {
             out.structured.findings[0].repo, "zebra-repo",
             "omitted finding repo must deterministically fall back to first manifest target"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headless_review_wires_git_history_and_skill_file_tools_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let ws_dir = tmp.path().join("ws");
+        let repo_dir = ws_dir.join("app");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Tester"]);
+        run_git(&["config", "user.email", "tester@example.invalid"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(
+            repo_dir.join("auth.ts"),
+            "export function login() { return true; }\n",
+        )
+        .unwrap();
+        run_git(&["add", "auth.ts"]);
+        run_git(&["commit", "-m", "init auth"]);
+        let c1 = run_git(&["rev-parse", "HEAD"]);
+        std::fs::write(
+            repo_dir.join("auth.ts"),
+            "export function login(token: string) { return token.length > 0; }\n",
+        )
+        .unwrap();
+        run_git(&["add", "auth.ts"]);
+
+        let core = CoreHandle::open(&data_dir).unwrap();
+        let opened = core
+            .call("workspace.open", json!({ "path": ws_dir }))
+            .await
+            .unwrap();
+        let ws_id = opened["workspaceId"].as_str().unwrap().to_string();
+        let repos = core
+            .call("repository.list", json!({ "workspaceId": ws_id }))
+            .await
+            .unwrap();
+        let repo_id = repos[0]["id"].as_str().unwrap().to_string();
+
+        // Install a multi-file skill with rules/auth-check.md
+        let skill_src = tmp.path().join("my-skill");
+        std::fs::create_dir_all(skill_src.join("rules")).unwrap();
+        std::fs::write(
+            skill_src.join("SKILL.md"),
+            "---\nname: Auth Guide\ndescription: Checks auth\n---\n\nConsult rules/auth-check.md.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            skill_src.join("rules/auth-check.md"),
+            "# Auth Rule\nAlways verify token signature.\n",
+        )
+        .unwrap();
+        let skills = Arc::new(SkillStore::new(data_dir.clone()));
+        let installed = skills
+            .import(
+                "folder",
+                Some(skill_src.to_string_lossy().as_ref()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let creds = Arc::new(ProfileCredentialService::new(
+            core.clone(),
+            CredentialVault::new(data_dir.join("secrets")),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let seen_tool_results = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_first_body = Arc::new(Mutex::new(String::new()));
+        let repo_id_srv = repo_id.clone();
+        let c1_srv = c1.clone();
+        let req_count_srv = Arc::clone(&req_count);
+        let seen_results_srv = Arc::clone(&seen_tool_results);
+        let seen_first_srv = Arc::clone(&seen_first_body);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let step = req_count_srv.fetch_add(1, Ordering::SeqCst);
+                let repo_id_c = repo_id_srv.clone();
+                let c1_c = c1_srv.clone();
+                let seen_results_c = Arc::clone(&seen_results_srv);
+                let seen_first_c = Arc::clone(&seen_first_srv);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    if step == 0 {
+                        *seen_first_c.lock().unwrap() = body.to_string();
+                        let parsed: Value = serde_json::from_str(body).unwrap();
+                        let user_msg = parsed["messages"][1]["content"].as_str().unwrap();
+                        let user_json: Value = serde_json::from_str(user_msg).unwrap();
+                        let path_key = user_json["snapshots"][0]["files"][0]["pathKey"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        let payload = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_skill_list",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "list_skill_files",
+                                                "arguments": "{}"
+                                            }
+                                        },
+                                        {
+                                            "index": 1,
+                                            "id": "call_skill_read",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "read_skill_file",
+                                                "arguments": json!({ "path": "rules/auth-check.md" }).to_string()
+                                            }
+                                        },
+                                        {
+                                            "index": 2,
+                                            "id": "call_git_log",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "git_log",
+                                                "arguments": json!({ "repoId": repo_id_c, "limit": 5 }).to_string()
+                                            }
+                                        },
+                                        {
+                                            "index": 3,
+                                            "id": "call_git_blame",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "git_blame",
+                                                "arguments": json!({ "repoId": repo_id_c, "pathKey": path_key, "startLine": 1, "endLine": 5 }).to_string()
+                                            }
+                                        },
+                                        {
+                                            "index": 4,
+                                            "id": "call_git_show",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "git_show",
+                                                "arguments": json!({ "repoId": repo_id_c, "commitOid": &c1_c[..8] }).to_string()
+                                            }
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "total_tokens": 50 }
+                        })
+                        .to_string();
+                        let resp = sse_response(&[&payload]);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let parsed: Value = serde_json::from_str(body).unwrap();
+                        let mut captured = Vec::new();
+                        for msg in parsed["messages"].as_array().unwrap() {
+                            if msg["role"] == "tool"
+                                && let Some(c) = msg["content"].as_str()
+                            {
+                                captured.push(c.to_string());
+                            }
+                        }
+                        *seen_results_c.lock().unwrap() = captured;
+                        let args = json!({
+                            "summary": "Verified with skill rules and git history",
+                            "findings": []
+                        })
+                        .to_string();
+                        let payload = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_submit",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "submit_review_result",
+                                            "arguments": args
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "total_tokens": 30 }
+                        })
+                        .to_string();
+                        let resp = sse_response(&[&payload]);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        creds
+            .save(json!({
+                "name": "SkillGitMock",
+                "config": {
+                    "provider": "compatible",
+                    "baseUrl": format!("http://{addr}/v1"),
+                    "model": "mock-skill-git",
+                    "authMode": "none",
+                    "maxInputBytes": 200000,
+                    "maxOutputTokens": 4096,
+                    "maxToolCalls": 20,
+                    "timeoutSeconds": 10,
+                    "exclusions": [],
+                    "thinking": "default"
+                }
+            }))
+            .await
+            .unwrap();
+
+        let executor = Executor::new(
+            core.clone(),
+            Arc::clone(&creds),
+            Arc::clone(&skills),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        let out = executor
+            .run_review_headless(HeadlessReviewRequest {
+                workspace_id: ws_id,
+                repositories: vec![json!({ "repoId": repo_id })],
+                intent: "Verify skill files + git history".into(),
+                profile_selector: Some("SkillGitMock".into()),
+                model_override: None,
+                skill_id: Some(installed.id.clone()),
+                depth: ReviewDepth::Fast,
+                trigger: "cli".into(),
+                save_policy: ReportSavePolicy::Never,
+                extra_exclusions: Vec::new(),
+                timeout: Some(Duration::from_secs(15)),
+                persist_progress: false,
+                existing_review_id: None,
+                cancel: None,
+                skip_empty_repos: false,
+                on_progress: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.structured.summary,
+            "Verified with skill rules and git history"
+        );
+
+        // Verify first-turn payload advertised skillFiles and all 5 new tools
+        let first_body: Value = serde_json::from_str(&seen_first_body.lock().unwrap()).unwrap();
+        let tool_names: HashSet<&str> = first_body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        for expected in [
+            "list_skill_files",
+            "read_skill_file",
+            "git_log",
+            "git_blame",
+            "git_show",
+        ] {
+            assert!(
+                tool_names.contains(expected),
+                "missing expected tool {expected} in {tool_names:?}"
+            );
+        }
+        let first_user = first_body["messages"][1]["content"].as_str().unwrap();
+        assert!(first_user.contains("rules/auth-check.md"));
+
+        // Verify all 5 tool executions succeeded with real contents
+        let results = seen_tool_results.lock().unwrap().clone();
+        assert_eq!(results.len(), 5);
+        assert!(results[0].contains("rules/auth-check.md"));
+        assert!(results[1].contains("Always verify token signature."));
+        assert!(results[2].contains("init auth"));
+        assert!(results[3].contains(&c1));
+        assert!(results[4].contains("return true;"));
 
         server.abort();
     }

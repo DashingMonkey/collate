@@ -1,8 +1,8 @@
 use crate::{
     i18n::{Locale, ai_t, collate_error, desktop_t, desktop_t_params},
     prompts::{
-        ReviewMode, SubagentAssignment, subagent_first_user_message, subagent_system_prompt,
-        tool_arg_error_hint,
+        ReviewMode, SubagentAssignment, subagent_first_user_message,
+        subagent_system_prompt_with_options, tool_arg_error_hint,
     },
     provider::{
         ChatMessage, CompleteOptions, ProfileConfig, RequestGate, RequestPriority,
@@ -1153,11 +1153,16 @@ async fn run_single_subagent(
                 target_repos: params.target_repos.as_deref(),
                 target_paths: params.target_paths.as_deref(),
             };
+            let has_skill_files = opts
+                .readonly_tools
+                .iter()
+                .any(|t| t.function.name == "read_skill_file");
             let initial_messages = vec![
-                ChatMessage::system(subagent_system_prompt(
+                ChatMessage::system(subagent_system_prompt_with_options(
                     opts.mode,
                     &opts.requirement,
                     opts.ai_locale,
+                    has_skill_files,
                 )),
                 ChatMessage::user(subagent_first_user_message(
                     &assignment,

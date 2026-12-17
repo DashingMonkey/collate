@@ -2378,7 +2378,14 @@ async fn dispatch_rpc(
         "skills.pull" => {
             let id = require_str(&params, "skillId")?;
             let git_bin = state.core.git_executable();
-            let skill = state.skills.pull_with_git(id, git_bin.as_deref()).await?;
+            let catalog_lookup = match state.skills.catalog_id_for_async(id).await {
+                Some(cid) => state.marketplace.lookup_item_pull_caps_async(&cid).await,
+                None => collate_engine::skills::CatalogPullLookup::Unavailable,
+            };
+            let skill = state
+                .skills
+                .pull_with_git_and_catalog(id, git_bin.as_deref(), catalog_lookup)
+                .await?;
             state.events.emit_skills_changed();
             serde_json::to_value(skill).map_err(|e| {
                 AppError::i18n("INTERNAL_ERROR", "generic.operationFailed", e.to_string())

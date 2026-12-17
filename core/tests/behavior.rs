@@ -6438,3 +6438,364 @@ fn working_tree_only_paths_supports_directory_prefixes_and_reports_filter_by_wor
         .collect();
     assert_eq!(listed_ids, vec![docs_rep_id.as_str()]);
 }
+
+#[test]
+fn context_git_history_tools_enforce_exclusions_ancestry_and_workspace_boundaries() {
+    let mut f = Fixture::new(true);
+    let profile = f.profile();
+
+    // Commit 1 already created file.txt ("v1\n"); capture c1 OID.
+    let c1 = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    // Commit 2 modifies file.txt, adds auth.rs and secret .env
+    fs::write(f.repo.join("file.txt"), "v1\nline2\nline3\n").unwrap();
+    fs::write(f.repo.join("auth.rs"), "fn verify() -> bool { true }\n").unwrap();
+    fs::write(f.repo.join(".env"), "API_KEY=super-secret-value\n").unwrap();
+    git(&f.repo, &["add", "file.txt", "auth.rs", ".env"]);
+    git(&f.repo, &["commit", "-m", "feat: add auth verification"]);
+    let c2 = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    // Commit 3 happens AFTER c2 (used to verify Commit-mode ancestry isolation)
+    fs::write(f.repo.join("future.txt"), "future commit\n").unwrap();
+    git(&f.repo, &["add", "future.txt"]);
+    git(&f.repo, &["commit", "-m", "chore: future change"]);
+    let c3 = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    // Stage a brand-new file (exists in staged snapshot, NOT at HEAD c3)
+    fs::write(f.repo.join("brand_new.rs"), "pub fn newly_added() {}\n").unwrap();
+    git(&f.repo, &["add", "brand_new.rs"]);
+
+    // 1) Staged review with .env* exclusion
+    let snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{ "repoId": f.rid, "exclusions": [".env*"] }],
+        }),
+    );
+    let snap_id = snaps[0]["id"].as_str().unwrap().to_string();
+    let new_file_key = snaps[0]["files"][0]["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap_id],
+            "intent": "staged review",
+            "profileId": profile,
+            "policy": { "exclusions": [".env*"] },
+        }),
+    );
+    let rev_id = rev["reviewId"].as_str().unwrap().to_string();
+
+    // context.gitLog filters excluded .env from files list and records excludedFilesCount
+    let log_all = f.call(
+        "context.gitLog",
+        json!({ "reviewId": rev_id, "repoId": f.rid, "limit": 10 }),
+    );
+    assert_eq!(log_all["commitOid"], c3);
+    let commits = log_all["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 3);
+    let c2_entry = commits.iter().find(|c| c["oid"] == c2).unwrap();
+    let c2_files: Vec<&str> = c2_entry["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(c2_files.contains(&"auth.rs"));
+    assert!(!c2_files.contains(&".env"));
+    assert_eq!(c2_entry["excludedFilesCount"], 1);
+
+    // context.gitLog truncated by limit must not bleed overflow commit files into the last kept commit
+    let log_trunc = f.call(
+        "context.gitLog",
+        json!({ "reviewId": rev_id, "repoId": f.rid, "limit": 1 }),
+    );
+    assert_eq!(log_trunc["truncated"], true);
+    let trunc_commits = log_trunc["commits"].as_array().unwrap();
+    assert_eq!(trunc_commits.len(), 1);
+    assert_eq!(trunc_commits[0]["oid"], c3);
+    assert_eq!(trunc_commits[0]["files"], json!(["future.txt"]));
+    assert_eq!(trunc_commits[0]["excludedFilesCount"], 0);
+
+    // context.gitLog with literal grep filter
+    let log_grep = f.call(
+        "context.gitLog",
+        json!({ "reviewId": rev_id, "repoId": f.rid, "grep": "auth verification" }),
+    );
+    assert_eq!(log_grep["commits"].as_array().unwrap().len(), 1);
+    assert_eq!(log_grep["commits"][0]["oid"], c2);
+
+    // context.gitLog rejects excluded prefix
+    let log_excl_err = f
+        .service
+        .handle(
+            "context.gitLog",
+            json!({ "reviewId": rev_id, "repoId": f.rid, "prefix": ".env" }),
+        )
+        .unwrap_err();
+    assert_eq!(log_excl_err.code, "EXCLUDED_CONTENT");
+
+    // context.gitShow accepts short OID, strips excluded .env from files AND patch
+    let show_c2 = f.call(
+        "context.gitShow",
+        json!({ "reviewId": rev_id, "repoId": f.rid, "commitOid": &c2[..8] }),
+    );
+    assert_eq!(show_c2["oid"], c2);
+    assert_eq!(show_c2["excludedFilesCount"], 1);
+    let patch_text = show_c2["patch"].as_str().unwrap();
+    assert!(patch_text.contains("fn verify()"));
+    assert!(!patch_text.contains("super-secret-value"));
+    assert!(!patch_text.contains(".env"));
+
+    // context.gitBlame on newly staged file returns existsAtCommit: false gracefully
+    let blame_new = f.call(
+        "context.gitBlame",
+        json!({ "reviewId": rev_id, "repoId": f.rid, "pathKey": new_file_key }),
+    );
+    assert_eq!(blame_new["existsAtCommit"], false);
+    assert_eq!(blame_new["lines"].as_array().unwrap().len(), 0);
+
+    // context.gitBlame on committed file.txt returns per-line commit attribution
+    let listed = f.call(
+        "context.list",
+        json!({ "reviewId": rev_id, "repoId": f.rid, "source": "index" }),
+    );
+    let file_txt_key = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["path"] == "file.txt")
+        .unwrap()["pathKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blame_txt = f.call(
+        "context.gitBlame",
+        json!({
+            "reviewId": rev_id,
+            "repoId": f.rid,
+            "pathKey": file_txt_key,
+            "startLine": 1,
+            "endLine": 3,
+        }),
+    );
+    assert_eq!(blame_txt["existsAtCommit"], true);
+    let blame_lines = blame_txt["lines"].as_array().unwrap();
+    assert_eq!(blame_lines.len(), 3);
+    assert_eq!(blame_lines[0]["oid"], c1);
+    assert_eq!(blame_lines[1]["oid"], c2);
+    assert_eq!(blame_txt["commits"][&c1]["summary"], "initial");
+    assert_eq!(
+        blame_txt["commits"][&c2]["summary"],
+        "feat: add auth verification"
+    );
+
+    // 2) Historical commit review anchored at c2: gitLog stops at c2, gitShow blocks future c3!
+    let commit_snaps = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{ "repoId": f.rid, "targetKind": "commit", "commitOid": c2, "exclusions": [".env*"] }],
+        }),
+    );
+    let commit_snap_id = commit_snaps[0]["id"].as_str().unwrap().to_string();
+    let commit_rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [commit_snap_id],
+            "intent": "historical commit review",
+            "profileId": profile,
+            "policy": { "exclusions": [".env*"] },
+        }),
+    );
+    let commit_rev_id = commit_rev["reviewId"].as_str().unwrap().to_string();
+
+    let hist_log = f.call(
+        "context.gitLog",
+        json!({ "reviewId": commit_rev_id, "repoId": f.rid, "limit": 10 }),
+    );
+    assert_eq!(hist_log["commitOid"], c2);
+    let hist_oids: Vec<&str> = hist_log["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["oid"].as_str())
+        .collect();
+    assert_eq!(hist_oids, vec![c2.as_str(), c1.as_str()]);
+
+    let future_err = f
+        .service
+        .handle(
+            "context.gitShow",
+            json!({ "reviewId": commit_rev_id, "repoId": f.rid, "commitOid": c3 }),
+        )
+        .unwrap_err();
+    assert_eq!(future_err.code, "FORBIDDEN_PATH");
+    assert_eq!(
+        future_err.i18n_key.as_deref(),
+        Some("reviews.commitOutOfScope")
+    );
+
+    // context.gitShow rejects malformed commit hash with dedicated invalidCommitOid error
+    let bad_oid_err = f
+        .service
+        .handle(
+            "context.gitShow",
+            json!({ "reviewId": rev_id, "repoId": f.rid, "commitOid": "abc" }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_oid_err.code, "INVALID_ARGUMENT");
+    assert_eq!(
+        bad_oid_err.i18n_key.as_deref(),
+        Some("reviews.invalidCommitOid")
+    );
+
+    // Scoped codebase review (paths: ["auth.rs"]) must not count out-of-scope .env in excludedFilesCount
+    let scoped_rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "mode": "codebase",
+            "targets": [{ "repoId": f.rid, "targetKind": "repository", "source": "head", "paths": ["auth.rs"] }],
+            "intent": "scoped codebase review",
+            "profileId": profile,
+            "policy": { "exclusions": [".env*"] },
+        }),
+    );
+    let scoped_rev_id = scoped_rev["reviewId"].as_str().unwrap().to_string();
+    let scoped_log = f.call(
+        "context.gitLog",
+        json!({ "reviewId": scoped_rev_id, "repoId": f.rid, "limit": 10 }),
+    );
+    let scoped_commits = scoped_log["commits"].as_array().unwrap();
+    assert_eq!(scoped_commits.len(), 1);
+    assert_eq!(scoped_commits[0]["oid"], c2);
+    assert_eq!(scoped_commits[0]["files"], json!(["auth.rs"]));
+    assert_eq!(scoped_commits[0]["excludedFilesCount"], 0);
+
+    // Cross-scope rename in context.gitShow must project onto the authorized scope without leaking out-of-scope paths/diffs
+    git(&f.repo, &["reset", "HEAD", "--", "brand_new.rs"]);
+    let _ = fs::remove_file(f.repo.join("brand_new.rs"));
+    fs::create_dir_all(f.repo.join("in_scope")).unwrap();
+    fs::create_dir_all(f.repo.join("out_scope")).unwrap();
+    fs::write(
+        f.repo.join("in_scope/token.rs"),
+        "pub fn verify_token() -> bool {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    a + b + c == 6\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        f.repo.join("out_scope/secret_outside.rs"),
+        "pub fn outside_fn() -> bool {\n    let x = 10;\n    let y = 20;\n    let z = 30;\n    x + y + z == 60\n}\n",
+    )
+    .unwrap();
+    git(
+        &f.repo,
+        &["add", "in_scope/token.rs", "out_scope/secret_outside.rs"],
+    );
+    git(
+        &f.repo,
+        &["commit", "-m", "chore: seed scoped rename fixtures"],
+    );
+
+    fs::remove_file(f.repo.join("in_scope/token.rs")).unwrap();
+    fs::write(
+        f.repo.join("out_scope/moved_token.rs"),
+        "pub fn verify_token() -> bool {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let out_of_scope_edit = 99;\n    a + b + c + out_of_scope_edit > 0\n}\n",
+    )
+    .unwrap();
+    fs::remove_file(f.repo.join("out_scope/secret_outside.rs")).unwrap();
+    fs::write(
+        f.repo.join("in_scope/imported.rs"),
+        "pub fn outside_fn() -> bool {\n    let x = 10;\n    let y = 20;\n    let z = 30;\n    let moved_into_scope = 1;\n    x + y + z + moved_into_scope > 0\n}\n",
+    )
+    .unwrap();
+    git(&f.repo, &["add", "-A"]);
+    git(&f.repo, &["commit", "-m", "refactor: cross-scope renames"]);
+    let c_rename = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    let rename_scope_rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "mode": "codebase",
+            "targets": [{ "repoId": f.rid, "targetKind": "repository", "source": "head", "paths": ["in_scope"] }],
+            "intent": "scoped rename boundary check",
+            "profileId": profile,
+            "policy": { "exclusions": [".env*"] },
+        }),
+    );
+    let rename_scope_rev_id = rename_scope_rev["reviewId"].as_str().unwrap().to_string();
+    let show_rename = f.call(
+        "context.gitShow",
+        json!({ "reviewId": rename_scope_rev_id, "repoId": f.rid, "commitOid": c_rename }),
+    );
+    let rename_files = show_rename["files"].as_array().unwrap();
+    assert_eq!(rename_files.len(), 2);
+    let deleted_entry = rename_files
+        .iter()
+        .find(|item| item["path"] == "in_scope/token.rs")
+        .expect("deleted in-scope file should be listed");
+    assert_eq!(deleted_entry["change"], "deleted");
+    assert!(deleted_entry.get("oldPath").is_none());
+    let added_entry = rename_files
+        .iter()
+        .find(|item| item["path"] == "in_scope/imported.rs")
+        .expect("added in-scope file should be listed");
+    assert_eq!(added_entry["change"], "added");
+    assert!(added_entry.get("oldPath").is_none());
+    let rename_patch = show_rename["patch"].as_str().unwrap();
+    assert!(rename_patch.contains("in_scope/token.rs"));
+    assert!(rename_patch.contains("in_scope/imported.rs"));
+    assert!(rename_patch.contains("moved_into_scope"));
+    assert!(!rename_patch.contains("out_scope"));
+    assert!(!rename_patch.contains("moved_token.rs"));
+    assert!(!rename_patch.contains("secret_outside.rs"));
+    assert!(!rename_patch.contains("out_of_scope_edit"));
+
+    // Out-of-scope commit touching .env must report it as out-of-scope rather than leaking excludedFilesCount
+    let show_out_c2 = f.call(
+        "context.gitShow",
+        json!({ "reviewId": rename_scope_rev_id, "repoId": f.rid, "commitOid": c2 }),
+    );
+    assert_eq!(show_out_c2["files"].as_array().unwrap().len(), 0);
+    assert_eq!(show_out_c2["excludedFilesCount"], 0);
+    assert!(show_out_c2["outOfScopeFilesCount"].as_u64().unwrap() >= 2);
+
+    // 3) Plain non-Git workspace directory rejects Git history queries cleanly
+    let plain_dir = f.workspace.parent().unwrap().join("plain-folder");
+    fs::create_dir_all(&plain_dir).unwrap();
+    fs::write(plain_dir.join("notes.md"), "# notes\n").unwrap();
+    let plain_ws = f.call("workspace.open", json!({ "path": plain_dir }))["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plain_rev = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": plain_ws,
+            "mode": "codebase",
+            "targets": [{ "repoId": plain_ws, "targetKind": "workspace", "source": "working", "paths": [] }],
+            "intent": "plain folder review",
+            "profileId": profile,
+            "policy": { "exclusions": [] },
+        }),
+    );
+    let plain_rev_id = plain_rev["reviewId"].as_str().unwrap().to_string();
+    let plain_err = f
+        .service
+        .handle(
+            "context.gitLog",
+            json!({ "reviewId": plain_rev_id, "repoId": plain_ws }),
+        )
+        .unwrap_err();
+    assert_eq!(plain_err.code, "UNSUPPORTED_CAPABILITY");
+    assert_eq!(
+        plain_err.i18n_key.as_deref(),
+        Some("reviews.workspaceNoGitHistory")
+    );
+}

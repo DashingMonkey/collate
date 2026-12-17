@@ -19,6 +19,9 @@ it('keeps frontend IPC_METHODS in exact sync with Rust Tauri ALLOWED_METHODS and
   expect(rustMethods).not.toContain('core.hello');
   expect(rustMethods).not.toContain('context.read');
   expect(rustMethods).not.toContain('context.collectLockfiles');
+  expect(rustMethods).not.toContain('context.gitLog');
+  expect(rustMethods).not.toContain('context.gitBlame');
+  expect(rustMethods).not.toContain('context.gitShow');
   expect(rustMethods).not.toContain('reviews.finish');
   expect(rustMethods).not.toContain('reviews.completeWithoutReport');
   expect(rustMethods).not.toContain('commits.execute');

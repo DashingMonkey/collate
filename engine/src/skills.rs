@@ -22,6 +22,11 @@ pub const MAX_SKILL_MD_BYTES: u64 = 65_536;
 pub const MAX_COPY_FILES: usize = 2_000;
 pub const MAX_COPY_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_COPY_DEPTH: usize = 32;
+pub const MAX_SKILL_EXTRA_FILES: usize = 200;
+pub const MAX_SKILL_EXTRA_DEPTH: usize = 8;
+pub const MAX_SKILL_FILE_READ_BYTES: usize = 128 * 1024;
+pub const MAX_SKILL_SLICE_BYTES: usize = 48 * 1024;
+pub const MAX_SKILL_SLICE_LINES: usize = 400;
 const REGISTRY_LOCK_NAME: &str = "skills-registry";
 const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -117,6 +122,45 @@ pub struct Skill {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileEntry {
+    pub path: String,
+    pub byte_length: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedSkill {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    /// 磁盘上经校验的技能根目录；内置虚拟技能为 `None`。
+    pub dir: Option<PathBuf>,
+    /// 技能目录内除 `SKILL.md` 之外的附属文件清单（相对路径，已排序）。
+    pub extra_files: Vec<SkillFileEntry>,
+    pub extra_files_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogPullHint {
+    pub caps: Vec<String>,
+    /// 目录项锁定的完整提交哈希（`item.commit_sha`，或完整 40/64 位 `item.git_ref`）。
+    pub expected_commit_sha: Option<String>,
+    pub git_ref: String,
+    pub catalog_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CatalogPullLookup {
+    /// 无新鲜可信目录可用（离线、缓存过期或尚未拉取目录）。
+    #[default]
+    Unavailable,
+    /// 当前新鲜可信目录中已不包含该条目（已下架）。
+    NotInCatalog,
+    /// 当前新鲜可信目录中命中该条目。
+    Found(CatalogPullHint),
+}
+
 #[derive(Debug, Clone)]
 pub struct GitImportOptions<'a> {
     pub git_url: &'a str,
@@ -129,6 +173,7 @@ pub struct GitImportOptions<'a> {
     pub catalog_id: Option<&'a str>,
     pub catalog_tier: Option<&'a str>,
     pub catalog_version: Option<&'a str>,
+    pub catalog_caps: Option<&'a [String]>,
     pub fallback_name: Option<&'a str>,
     pub fallback_description: Option<&'a str>,
     pub dedup_by_catalog: bool,
@@ -168,6 +213,19 @@ fn normalize_skill_cap(raw: &str) -> &str {
         "sandbox" | "沙箱" => "sandbox",
         other => other,
     }
+}
+
+fn normalize_catalog_caps(caps: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<String> = caps
+        .iter()
+        .map(|c| normalize_skill_cap(c.trim()).to_string())
+        .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+        .collect();
+    if out.is_empty() {
+        out.push("readonly".to_string());
+    }
+    out
 }
 
 pub fn parse_frontmatter(md: &str) -> Frontmatter {
@@ -924,6 +982,233 @@ fn read_skill_md_safe(skill_md: &Path, missing_key: &'static str) -> Result<Stri
         ));
     }
     Ok(md)
+}
+
+fn is_ignored_skill_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "node_modules" | ".DS_Store" | "Thumbs.db" | "__pycache__"
+    )
+}
+
+fn list_skill_extra_files(root: &Path) -> (Vec<SkillFileEntry>, bool) {
+    fn walk(
+        root: &Path,
+        current: &Path,
+        depth: usize,
+        out: &mut Vec<SkillFileEntry>,
+        truncated: &mut bool,
+    ) {
+        if depth > MAX_SKILL_EXTRA_DEPTH {
+            *truncated = true;
+            return;
+        }
+        let Ok(read_dir) = fs::read_dir(current) else {
+            return;
+        };
+        let mut entries: Vec<_> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_ignored_skill_entry(&name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                walk(root, &path, depth + 1, out, truncated);
+                if *truncated && out.len() >= MAX_SKILL_EXTRA_FILES {
+                    return;
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.eq_ignore_ascii_case("SKILL.md") {
+                continue;
+            }
+            if out.len() >= MAX_SKILL_EXTRA_FILES {
+                *truncated = true;
+                return;
+            }
+            let byte_length = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+            out.push(SkillFileEntry {
+                path: rel_str,
+                byte_length,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut truncated = false;
+    walk(root, root, 0, &mut out, &mut truncated);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    (out, truncated)
+}
+
+fn normalize_skill_file_path(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 500 || trimmed.contains('\0') {
+        return Err(collate_error(
+            "INVALID_ARGUMENT",
+            "skills.invalidSubpath",
+            &[],
+        ));
+    }
+    let has_win_drive = trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || has_win_drive {
+        return Err(collate_error(
+            "FORBIDDEN_PATH",
+            "skills.fileOutOfScope",
+            &[],
+        ));
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+    let mut stripped = slash_norm.as_str();
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    let segments = validate_subpath_lexical(stripped)?;
+    if segments.is_empty() {
+        return Err(collate_error(
+            "INVALID_ARGUMENT",
+            "skills.invalidSubpath",
+            &[],
+        ));
+    }
+    if segments.iter().any(|s| is_ignored_skill_entry(s)) {
+        return Err(collate_error(
+            "FORBIDDEN_PATH",
+            "skills.fileOutOfScope",
+            &[],
+        ));
+    }
+    Ok(segments.join("/"))
+}
+
+fn read_skill_file_sliced(
+    skill_dir: &Path,
+    raw_path: &str,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+) -> Result<Value, AppError> {
+    if let (Some(s), Some(e)) = (start_line, end_line)
+        && e < s
+    {
+        return Err(collate_error(
+            "INVALID_ARGUMENT",
+            "reviews.endLineBeforeStart",
+            &[],
+        ));
+    }
+    let normalized = normalize_skill_file_path(raw_path)?;
+    let mut probe = skill_dir.to_path_buf();
+    for seg in normalized.split('/') {
+        probe.push(seg);
+        match fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(collate_error(
+                        "FORBIDDEN_PATH",
+                        "skills.fileOutOfScope",
+                        &[],
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(collate_error("NOT_FOUND", "skills.fileNotFound", &[]));
+            }
+            Err(_) => {
+                return Err(collate_error(
+                    "FORBIDDEN_PATH",
+                    "skills.fileOutOfScope",
+                    &[],
+                ));
+            }
+        }
+    }
+    let bytes = collate_core::util::read_beneath(
+        skill_dir,
+        normalized.as_bytes(),
+        MAX_SKILL_FILE_READ_BYTES,
+    )?;
+    if bytes.contains(&0) {
+        return Err(collate_error(
+            "UNSUPPORTED_CAPABILITY",
+            "reviews.contextNotText",
+            &[],
+        ));
+    }
+    let full_text = String::from_utf8(bytes)
+        .map_err(|_| collate_error("UNSUPPORTED_CAPABILITY", "reviews.contextNotUtf8", &[]))?;
+    let all_lines: Vec<&str> = full_text.lines().collect();
+    let total_lines = all_lines.len();
+    let start = (start_line.unwrap_or(1) as usize).max(1);
+    if total_lines == 0 || start > total_lines {
+        return Ok(serde_json::json!({
+            "path": normalized,
+            "byteLength": full_text.len(),
+            "text": "",
+            "totalLines": total_lines,
+            "startLine": start,
+            "endLine": total_lines,
+            "truncated": false,
+            "nextStartLine": Value::Null,
+        }));
+    }
+    let target_end = end_line
+        .map(|e| (e as usize).min(total_lines))
+        .unwrap_or(total_lines)
+        .min(start.saturating_add(MAX_SKILL_SLICE_LINES - 1));
+    let mut out = String::new();
+    let mut actual_end = start - 1;
+    let mut hit_byte_limit = false;
+    for (idx, line) in all_lines[start - 1..target_end].iter().enumerate() {
+        let added = line.len() + usize::from(idx > 0);
+        if idx > 0 && out.len().saturating_add(added) > MAX_SKILL_SLICE_BYTES {
+            hit_byte_limit = true;
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        if out.len().saturating_add(line.len()) > MAX_SKILL_SLICE_BYTES {
+            let mut cut = MAX_SKILL_SLICE_BYTES.saturating_sub(out.len());
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&line[..cut]);
+            actual_end = start + idx;
+            hit_byte_limit = true;
+            break;
+        }
+        out.push_str(line);
+        actual_end = start + idx;
+    }
+    let truncated = hit_byte_limit || actual_end < total_lines;
+    let next_start = (actual_end < total_lines).then_some(actual_end + 1);
+    Ok(serde_json::json!({
+        "path": normalized,
+        "byteLength": full_text.len(),
+        "text": out,
+        "totalLines": total_lines,
+        "startLine": start,
+        "endLine": actual_end,
+        "truncated": truncated,
+        "nextStartLine": next_start,
+    }))
 }
 
 #[derive(Default)]
@@ -1743,6 +2028,94 @@ impl SkillStore {
             .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
     }
 
+    /// 列出技能目录内除 `SKILL.md` 之外的可读常规文件（跳过 `.git`、`node_modules` 与符号链接）。
+    pub fn list_extra_files_in_dir(root: &Path) -> (Vec<SkillFileEntry>, bool) {
+        list_skill_extra_files(root)
+    }
+
+    /// 安全分段读取技能目录内的附属文本文件（通过 `cap_std::fs::Dir` 防止 `..` 与符号链接逃逸）。
+    pub fn read_skill_file_in_dir(
+        skill_dir: &Path,
+        raw_path: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<Value, AppError> {
+        read_skill_file_sliced(skill_dir, raw_path, start_line, end_line)
+    }
+
+    /// 按规范 `id` 优先、其次按稳定 `catalog_id` 解析已启用技能的完整上下文（含目录与附属文件清单）。
+    pub fn resolve_native_skill(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<ResolvedSkill>, AppError> {
+        self.resolve_native_skill_with_locales(
+            identifier,
+            crate::i18n::current_locale(),
+            crate::i18n::current_ai_locale(),
+        )
+    }
+
+    fn resolve_native_skill_with_locales(
+        &self,
+        identifier: &str,
+        ui_locale: crate::i18n::Locale,
+        ai_locale: crate::i18n::Locale,
+    ) -> Result<Option<ResolvedSkill>, AppError> {
+        if crate::dependency_audit::is_dependency_security_skill_id(identifier) {
+            return Ok(Some(ResolvedSkill {
+                id: crate::dependency_audit::BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
+                name: crate::dependency_audit::dependency_security_skill_name(ui_locale)
+                    .to_string(),
+                prompt: crate::dependency_audit::dependency_security_skill_prompt(ai_locale)
+                    .to_string(),
+                dir: None,
+                extra_files: Vec::new(),
+                extra_files_truncated: false,
+            }));
+        }
+        let recs = self.read_registry_snapshot()?;
+        let found = recs
+            .iter()
+            .find(|r| r.skill.id == identifier)
+            .or_else(|| {
+                recs.iter()
+                    .find(|r| r.skill.catalog_id.as_deref() == Some(identifier))
+            })
+            .cloned();
+        let Some(rec) = found else {
+            return Ok(None);
+        };
+        if !rec.skill.enabled {
+            return Ok(None);
+        }
+        let dir = self.validated_dir(&rec)?;
+        let md = fs::read_to_string(dir.join("SKILL.md")).map_err(|e| {
+            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
+        })?;
+        let body = strip_frontmatter(&md);
+        let prompt = if body.is_empty() { md } else { body };
+        let (extra_files, extra_files_truncated) = list_skill_extra_files(&dir);
+        Ok(Some(ResolvedSkill {
+            id: rec.skill.id,
+            name: rec.skill.name,
+            prompt,
+            dir: Some(dir),
+            extra_files,
+            extra_files_truncated,
+        }))
+    }
+
+    pub async fn resolve_native_skill_async(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<ResolvedSkill>, AppError> {
+        let store = self.clone();
+        let identifier = identifier.to_string();
+        tokio::task::spawn_blocking(move || store.resolve_native_skill(&identifier))
+            .await
+            .map_err(|_| collate_error("INTERNAL_ERROR", "generic.operationFailed", &[]))?
+    }
+
     /// 按规范 `id` 优先、其次按稳定 `catalog_id`（如 `official/security-audit`）解析已启用的技能正文，
     /// 返回 `(canonical_id, skill_name, prompt)`，供桌面端与无头 CLI / MCP / Hooks 统一复用。
     pub fn resolve_native_prompt(
@@ -1762,34 +2135,9 @@ impl SkillStore {
         ui_locale: crate::i18n::Locale,
         ai_locale: crate::i18n::Locale,
     ) -> Result<Option<(String, String, String)>, AppError> {
-        if crate::dependency_audit::is_dependency_security_skill_id(identifier) {
-            return Ok(Some((
-                crate::dependency_audit::BUILTIN_DEPENDENCY_SECURITY_SKILL_ID.to_string(),
-                crate::dependency_audit::dependency_security_skill_name(ui_locale).to_string(),
-                crate::dependency_audit::dependency_security_skill_prompt(ai_locale).to_string(),
-            )));
-        }
-        let recs = self.read_registry_snapshot()?;
-        let found = recs
-            .iter()
-            .find(|r| r.skill.id == identifier)
-            .or_else(|| {
-                recs.iter()
-                    .find(|r| r.skill.catalog_id.as_deref() == Some(identifier))
-            })
-            .cloned();
-        let Some(rec) = found else {
-            return Ok(None);
-        };
-        if !rec.skill.enabled {
-            return Ok(None);
-        }
-        let md = fs::read_to_string(self.validated_dir(&rec)?.join("SKILL.md")).map_err(|e| {
-            AppError::i18n("STORAGE_ERROR", "generic.operationFailed", e.to_string())
-        })?;
-        let body = strip_frontmatter(&md);
-        let prompt = if body.is_empty() { md } else { body };
-        Ok(Some((rec.skill.id, rec.skill.name, prompt)))
+        Ok(self
+            .resolve_native_skill_with_locales(identifier, ui_locale, ai_locale)?
+            .map(|s| (s.id, s.name, s.prompt)))
     }
 
     pub async fn resolve_native_prompt_async(
@@ -1960,6 +2308,7 @@ impl SkillStore {
                     catalog_id: None,
                     catalog_tier: None,
                     catalog_version: None,
+                    catalog_caps: None,
                     fallback_name: None,
                     fallback_description: None,
                     dedup_by_catalog: false,
@@ -2184,6 +2533,7 @@ impl SkillStore {
             let catalog_id_for_rec = opts.catalog_id.map(String::from);
             let catalog_tier_for_rec = opts.catalog_tier.map(String::from);
             let catalog_version_for_rec = opts.catalog_version.map(String::from);
+            let catalog_caps_for_rec = opts.catalog_caps.map(normalize_catalog_caps);
 
             let (rec, dir) =
                 tokio::task::spawn_blocking(move || -> Result<(SkillRecord, PathBuf), AppError> {
@@ -2254,7 +2604,7 @@ impl SkillStore {
                             source: "git".to_string(),
                             engine: "native".to_string(),
                             enabled: true,
-                            caps: detect_caps(&md),
+                            caps: catalog_caps_for_rec.unwrap_or_else(|| detect_caps(&md)),
                             origin: Some(origin),
                             git_url: Some(git_url_owned),
                             git_ref: git_ref_owned,
@@ -2437,19 +2787,48 @@ impl SkillStore {
         skill_id: &str,
         git_bin: Option<&Path>,
     ) -> Result<Skill, AppError> {
+        self.pull_with_git_and_catalog(skill_id, git_bin, CatalogPullLookup::Unavailable)
+            .await
+    }
+
+    pub async fn pull_with_git_and_catalog(
+        &self,
+        skill_id: &str,
+        git_bin: Option<&Path>,
+        catalog_lookup: CatalogPullLookup,
+    ) -> Result<Skill, AppError> {
         self.pull_with_git_and_policy(
             skill_id,
             git_bin,
+            catalog_lookup,
             #[cfg(test)]
             false,
         )
         .await
     }
 
+    /// 读取已安装技能的 `catalog_id`（只读快照，不阻塞跨进程写锁），供拉取更新时匹配最新精选元数据。
+    pub async fn catalog_id_for_async(&self, skill_id: &str) -> Option<String> {
+        let store = self.clone();
+        let id = skill_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            store
+                .read_registry_snapshot()
+                .ok()?
+                .into_iter()
+                .find(|r| r.skill.id == id)
+                .and_then(|r| r.skill.catalog_id)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn pull_with_git_and_policy(
         &self,
         skill_id: &str,
         git_bin: Option<&Path>,
+        catalog_lookup: CatalogPullLookup,
         #[cfg(test)] allow_local_url: bool,
     ) -> Result<Skill, AppError> {
         let skill_id_owned = skill_id.to_string();
@@ -2585,13 +2964,49 @@ impl SkillStore {
                 {
                     rec.skill.description = d;
                 }
+                let prev_full_sha = rec.skill.full_commit_sha.clone();
+                let commit_changed = match (prev_full_sha.as_deref(), full_commit_sha.as_deref()) {
+                    (Some(prev), Some(curr)) => !prev.eq_ignore_ascii_case(curr),
+                    (None, None) => false,
+                    _ => true,
+                };
                 rec.skill.git_url = Some(resolved.git_url);
                 rec.skill.git_ref = resolved.git_ref;
                 rec.skill.subpath = resolved.subpath;
                 rec.skill.commit_sha = commit_sha;
                 rec.skill.full_commit_sha = full_commit_sha;
                 rec.skill.origin = Some(resolved.display_url);
-                rec.skill.caps = detect_caps(&md);
+                if rec.skill.catalog_id.is_none() {
+                    rec.skill.caps = detect_caps(&md);
+                } else {
+                    match catalog_lookup {
+                        CatalogPullLookup::Found(ref hint) => {
+                            let revision_matches =
+                                if let Some(ref cat_sha) = hint.expected_commit_sha {
+                                    rec.skill
+                                        .full_commit_sha
+                                        .as_deref()
+                                        .is_some_and(|actual| actual.eq_ignore_ascii_case(cat_sha))
+                                } else {
+                                    rec.skill.git_ref.as_deref() == Some(hint.git_ref.as_str())
+                                        && rec.skill.catalog_version == hint.catalog_version
+                                };
+                            if revision_matches {
+                                rec.skill.caps = normalize_catalog_caps(&hint.caps);
+                            } else if commit_changed || rec.skill.caps.is_empty() {
+                                rec.skill.caps = detect_caps(&md);
+                            }
+                        }
+                        CatalogPullLookup::NotInCatalog => {
+                            rec.skill.caps = detect_caps(&md);
+                        }
+                        CatalogPullLookup::Unavailable => {
+                            if commit_changed || rec.skill.caps.is_empty() {
+                                rec.skill.caps = detect_caps(&md);
+                            }
+                        }
+                    }
+                }
                 rec.skill.dependencies = Some(inspect_skill_dependencies(&dir, &md));
                 rec.skill.updated_at = Utc::now().to_rfc3339();
                 let out = rec.skill.clone();
@@ -3091,6 +3506,7 @@ mod tests {
                     catalog_id: Some("official/empty-sub"),
                     catalog_tier: Some("official"),
                     catalog_version: Some("1.0.0"),
+                    catalog_caps: None,
                     fallback_name: None,
                     fallback_description: None,
                     dedup_by_catalog: true,
@@ -3119,6 +3535,7 @@ mod tests {
                     catalog_id: Some("community/sec-mismatch"),
                     catalog_tier: Some("community"),
                     catalog_version: Some("1.0.0"),
+                    catalog_caps: None,
                     fallback_name: None,
                     fallback_description: None,
                     dedup_by_catalog: true,
@@ -3149,6 +3566,7 @@ mod tests {
                     catalog_id: Some("community/sec-pinned"),
                     catalog_tier: Some("community"),
                     catalog_version: Some("1.0.0"),
+                    catalog_caps: None,
                     fallback_name: Some("Fallback Name"),
                     fallback_description: Some("Fallback Desc"),
                     dedup_by_catalog: true,
@@ -3187,6 +3605,7 @@ mod tests {
                     catalog_id: Some("community/sec-pinned"),
                     catalog_tier: Some("community"),
                     catalog_version: Some("1.0.0"),
+                    catalog_caps: None,
                     fallback_name: None,
                     fallback_description: None,
                     dedup_by_catalog: true,
@@ -3204,7 +3623,7 @@ mod tests {
         // 5) 上游恶意重打 tag v1.0.0 指向 sha2：pull_with_git 必须校验 pinned_commit_sha 并拦截！
         run_git_sync(&repo_dir, &["tag", "-f", "v1.0.0", &sha2]);
         let pull_err = store
-            .pull_with_git_and_policy(&installed.id, None, true)
+            .pull_with_git_and_policy(&installed.id, None, CatalogPullLookup::Unavailable, true)
             .await
             .unwrap_err();
         assert_eq!(
@@ -3226,6 +3645,7 @@ mod tests {
                     catalog_id: Some("official/sec-sha"),
                     catalog_tier: Some("official"),
                     catalog_version: Some("2.0.0"),
+                    catalog_caps: None,
                     fallback_name: None,
                     fallback_description: None,
                     dedup_by_catalog: true,
@@ -3261,6 +3681,7 @@ mod tests {
                     catalog_id: Some("official/huge"),
                     catalog_tier: Some("official"),
                     catalog_version: Some("1.0.0"),
+                    catalog_caps: None,
                     fallback_name: None,
                     fallback_description: None,
                     dedup_by_catalog: true,
@@ -3362,5 +3783,222 @@ mod tests {
         );
         assert_eq!(name2, "Dependency Security Review (Built-in)");
         assert!(prompt2.contains("依赖安全审查"));
+    }
+
+    #[tokio::test]
+    async fn resolve_native_skill_lists_and_reads_bundled_files_safely() {
+        let dir = tempdir().unwrap();
+        let src_skill = dir.path().join("react-skill");
+        fs::create_dir_all(src_skill.join("rules")).unwrap();
+        fs::create_dir_all(src_skill.join("references")).unwrap();
+        fs::write(
+            src_skill.join("SKILL.md"),
+            "---\nname: React Rules\ndescription: Best practices\n---\n\nSee rules/async-parallel.md.\n",
+        )
+        .unwrap();
+        fs::write(
+            src_skill.join("rules/async-parallel.md"),
+            "line 1\nline 2\nline 3\nline 4\n",
+        )
+        .unwrap();
+        fs::write(src_skill.join("references/bin.dat"), b"abc\0def").unwrap();
+
+        let store = SkillStore::new(dir.path().join("data"));
+        let imported = store
+            .import(
+                "folder",
+                Some(src_skill.to_string_lossy().as_ref()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let resolved = store
+            .resolve_native_skill(&imported.id)
+            .unwrap()
+            .expect("skill should resolve");
+        let skill_dir = resolved.dir.as_ref().expect("installed skill has dir");
+        let paths: Vec<&str> = resolved
+            .extra_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["references/bin.dat", "rules/async-parallel.md"]);
+        assert!(!resolved.extra_files_truncated);
+
+        // Sliced read (supports leading "./")
+        let slice = SkillStore::read_skill_file_in_dir(
+            skill_dir,
+            "./rules/async-parallel.md",
+            Some(2),
+            Some(3),
+        )
+        .unwrap();
+        assert_eq!(slice["path"], "rules/async-parallel.md");
+        assert_eq!(slice["text"], "line 2\nline 3");
+        assert_eq!(slice["totalLines"], 4);
+        assert_eq!(slice["truncated"], true);
+        assert_eq!(slice["nextStartLine"], 4);
+
+        // Traversal & absolute paths rejected
+        let trav = SkillStore::read_skill_file_in_dir(skill_dir, "../skills.json", None, None)
+            .unwrap_err();
+        assert_eq!(trav.code, "INVALID_ARGUMENT");
+        let abs =
+            SkillStore::read_skill_file_in_dir(skill_dir, "/etc/passwd", None, None).unwrap_err();
+        assert_eq!(abs.code, "FORBIDDEN_PATH");
+
+        // Missing file -> NOT_FOUND; binary file -> UNSUPPORTED_CAPABILITY
+        let missing =
+            SkillStore::read_skill_file_in_dir(skill_dir, "rules/nope.md", None, None).unwrap_err();
+        assert_eq!(missing.code, "NOT_FOUND");
+        let bin = SkillStore::read_skill_file_in_dir(skill_dir, "references/bin.dat", None, None)
+            .unwrap_err();
+        assert_eq!(bin.code, "UNSUPPORTED_CAPABILITY");
+    }
+
+    #[tokio::test]
+    async fn pull_verifies_catalog_revision_and_handles_drift_delist_and_offline() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("upstream");
+        fs::create_dir_all(repo_dir.join("skills/sec")).unwrap();
+        fs::create_dir_all(repo_dir.join("skills/official")).unwrap();
+        run_git_sync(&repo_dir, &["init", "-b", "main"]);
+        run_git_sync(&repo_dir, &["config", "user.email", "test@collate.dev"]);
+        run_git_sync(&repo_dir, &["config", "user.name", "Collate Test"]);
+
+        // Community skill SKILL.md mentions bash commands (heuristic detect_caps -> ["readonly", "bash"])
+        fs::write(
+            repo_dir.join("skills/sec/SKILL.md"),
+            "---\nname: Curated Sec\ndescription: Audited skill\n---\n\nRun bash `git log` to inspect history.\n",
+        )
+        .unwrap();
+        // Official floating-branch skill initially has readonly-only content
+        fs::write(
+            repo_dir.join("skills/official/SKILL.md"),
+            "---\nname: Official Review\ndescription: Readonly review\n---\n\nCheck code invariants carefully.\n",
+        )
+        .unwrap();
+        run_git_sync(&repo_dir, &["add", "."]);
+        run_git_sync(&repo_dir, &["commit", "-m", "v1"]);
+        let sha1 = run_git_sync(&repo_dir, &["rev-parse", "HEAD"]);
+        run_git_sync(&repo_dir, &["tag", "v1.0.0"]);
+
+        let repo_url = format!("file://{}", repo_dir.display());
+        let local_policy = GitClonePolicy {
+            https_only_protocol: false,
+            allow_local_url: true,
+        };
+        let store = SkillStore::new(tmp.path().join("data"));
+
+        let curated_caps = vec!["readonly".to_string()];
+        let installed = store
+            .import_git_with_options_and_policy(
+                GitImportOptions {
+                    git_url: &repo_url,
+                    git_ref: Some("v1.0.0"),
+                    subpath: Some("skills/sec"),
+                    expected_commit_sha: Some(&sha1),
+                    strict_subpath: true,
+                    https_only_protocol: false,
+                    origin: None,
+                    catalog_id: Some("community/sec-audited"),
+                    catalog_tier: Some("community"),
+                    catalog_version: Some("1.0.0"),
+                    catalog_caps: Some(&curated_caps),
+                    fallback_name: None,
+                    fallback_description: None,
+                    dedup_by_catalog: true,
+                    git_bin: None,
+                },
+                local_policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.caps, vec!["readonly".to_string()]);
+
+        // 1) Offline / stale cache on unchanged pinned commit preserves existing curated caps
+        let pulled_offline = store
+            .pull_with_git_and_policy(&installed.id, None, CatalogPullLookup::Unavailable, true)
+            .await
+            .unwrap();
+        assert_eq!(pulled_offline.caps, vec!["readonly".to_string()]);
+
+        // 2) Version/commit drift in fresh catalog (catalog moved to another commit) must NOT overwrite v1 caps
+        let drift_lookup = CatalogPullLookup::Found(CatalogPullHint {
+            caps: vec!["readonly".to_string(), "write".to_string()],
+            expected_commit_sha: Some("ffffffffffffffffffffffffffffffffffffffff".to_string()),
+            git_ref: "v2.0.0".to_string(),
+            catalog_version: Some("2.0.0".to_string()),
+        });
+        let pulled_drift = store
+            .pull_with_git_and_policy(&installed.id, None, drift_lookup, true)
+            .await
+            .unwrap();
+        assert_eq!(pulled_drift.caps, vec!["readonly".to_string()]);
+
+        // 3) Matching pinned commit in fresh catalog refreshes caps cleanly
+        let matching_lookup = CatalogPullLookup::Found(CatalogPullHint {
+            caps: vec!["readonly".to_string(), "subagent".to_string()],
+            expected_commit_sha: Some(sha1.clone()),
+            git_ref: "v1.0.0".to_string(),
+            catalog_version: Some("1.0.1".to_string()),
+        });
+        let pulled_matched = store
+            .pull_with_git_and_policy(&installed.id, None, matching_lookup, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            pulled_matched.caps,
+            vec!["readonly".to_string(), "subagent".to_string()]
+        );
+
+        // 4) Delisted item (absent from fresh catalog) falls back to detect_caps(&md)
+        let pulled_delisted = store
+            .pull_with_git_and_policy(&installed.id, None, CatalogPullLookup::NotInCatalog, true)
+            .await
+            .unwrap();
+        assert!(pulled_delisted.caps.contains(&"bash".to_string()));
+
+        // 5) Floating-branch official skill whose upstream commit changes while offline re-detects caps from new SKILL.md
+        let official = store
+            .import_git_with_options_and_policy(
+                GitImportOptions {
+                    git_url: &repo_url,
+                    git_ref: Some("main"),
+                    subpath: Some("skills/official"),
+                    expected_commit_sha: None,
+                    strict_subpath: true,
+                    https_only_protocol: false,
+                    origin: None,
+                    catalog_id: Some("official/floating"),
+                    catalog_tier: Some("official"),
+                    catalog_version: Some("1.0.0"),
+                    catalog_caps: Some(&curated_caps),
+                    fallback_name: None,
+                    fallback_description: None,
+                    dedup_by_catalog: true,
+                    git_bin: None,
+                },
+                local_policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(official.caps, vec!["readonly".to_string()]);
+
+        fs::write(
+            repo_dir.join("skills/official/SKILL.md"),
+            "---\nname: Official Review\ndescription: Updated\n---\n\nRun bash `npm test` to verify.\n",
+        )
+        .unwrap();
+        run_git_sync(&repo_dir, &["add", "."]);
+        run_git_sync(&repo_dir, &["commit", "-m", "v2 adds bash"]);
+
+        let official_pulled = store
+            .pull_with_git_and_policy(&official.id, None, CatalogPullLookup::Unavailable, true)
+            .await
+            .unwrap();
+        assert!(official_pulled.caps.contains(&"bash".to_string()));
     }
 }

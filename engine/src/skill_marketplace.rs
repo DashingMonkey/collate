@@ -1,8 +1,8 @@
 use crate::{
     i18n::{Locale, collate_error, current_locale},
     skills::{
-        GitImportOptions, Skill, SkillStore, is_full_commit_sha, normalize_git_identity,
-        validate_subpath_lexical,
+        CatalogPullHint, CatalogPullLookup, GitImportOptions, Skill, SkillStore,
+        is_full_commit_sha, normalize_git_identity, validate_subpath_lexical,
     },
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1254,6 +1254,43 @@ impl SkillMarketplace {
         self.empty_failure_response(warning).await
     }
 
+    /// 查询当前新鲜可信目录（内存目录或未过期的本地缓存）中指定精选条目的能力与版本提示，
+    /// 不回退到可能陈旧的内置快照，供 `skills.pull` 在校验版本/提交一致后同步刷新 `caps`。
+    pub async fn lookup_item_pull_caps_async(&self, item_id: &str) -> CatalogPullLookup {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return CatalogPullLookup::Unavailable;
+        }
+        let now = Utc::now();
+        let fresh_skills = if let Some(reg) = self.lookup_memory_catalog(now) {
+            Some(reg.skills)
+        } else {
+            match self.resolve_local_base_async(now).await {
+                LocalBase::Cache {
+                    cache,
+                    stale: false,
+                } => Some(cache.registry.skills),
+                LocalBase::Cache { stale: true, .. } | LocalBase::Snapshot => None,
+            }
+        };
+        let Some(skills) = fresh_skills else {
+            return CatalogPullLookup::Unavailable;
+        };
+        let Some(item) = skills.into_iter().find(|it| it.id == trimmed) else {
+            return CatalogPullLookup::NotInCatalog;
+        };
+        let expected_commit_sha = item
+            .commit_sha
+            .clone()
+            .or_else(|| is_full_commit_sha(&item.git_ref).then(|| item.git_ref.clone()));
+        CatalogPullLookup::Found(CatalogPullHint {
+            caps: item.caps,
+            expected_commit_sha,
+            git_ref: item.git_ref,
+            catalog_version: item.version,
+        })
+    }
+
     /// 仅从当前生效的单一权威目录查找条目，禁止跨层穿透，确保已下架、过期或拉取失败的技能无法回退旧快照/过期缓存。
     async fn lookup_trusted_item_async(&self, item_id: &str) -> Option<MarketplaceSkillItem> {
         let now = Utc::now();
@@ -1400,6 +1437,7 @@ impl SkillMarketplace {
                 catalog_id: Some(&item.id),
                 catalog_tier: Some(&item.tier),
                 catalog_version: item.version.as_deref(),
+                catalog_caps: Some(&item.caps),
                 fallback_name: fallback_name.as_deref(),
                 fallback_description: fallback_description.as_deref(),
                 dedup_by_catalog: true,
@@ -2372,6 +2410,51 @@ mod tests {
                 .map(|it| it.id)
                 .as_deref(),
             Some("official/fresh-remote")
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_item_pull_caps_uses_fresh_catalog_only() {
+        let dir = tempdir().unwrap();
+        let snapshot = validate_registry_bytes(
+            sample_registry_json("2026-12-01T00:00:00Z", "community/snap-only", None).as_bytes(),
+        )
+        .unwrap();
+        let remote_body =
+            sample_registry_json("2026-12-16T00:00:00Z", "community/fresh-item", None);
+        let (url, _, _) =
+            spawn_mock_http(vec![("200 OK", String::new(), remote_body.into_bytes())]).await;
+
+        let mp = SkillMarketplace::build(
+            dir.path().to_path_buf(),
+            "1.4.0".to_string(),
+            vec![url],
+            snapshot,
+            true,
+        );
+
+        // 冷启动仅内置快照时必须返回 Unavailable，不能用陈旧快照覆盖已安装记录的 caps。
+        assert_eq!(
+            mp.lookup_item_pull_caps_async("community/snap-only").await,
+            CatalogPullLookup::Unavailable
+        );
+
+        // 刷新远端目录后：命中项返回 Found（带 commitSha 与 caps），未命中项返回 NotInCatalog。
+        let _ = mp.list(MarketplaceListMode::Refresh).await.unwrap();
+        match mp.lookup_item_pull_caps_async("community/fresh-item").await {
+            CatalogPullLookup::Found(hint) => {
+                assert_eq!(hint.caps, vec!["readonly".to_string()]);
+                assert_eq!(
+                    hint.expected_commit_sha.as_deref(),
+                    Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678")
+                );
+                assert_eq!(hint.catalog_version.as_deref(), Some("1.0.0"));
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+        assert_eq!(
+            mp.lookup_item_pull_caps_async("community/snap-only").await,
+            CatalogPullLookup::NotInCatalog
         );
     }
 }
