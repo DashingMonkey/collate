@@ -1,6 +1,6 @@
 {
   "name": "collate",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Independent local-first code review workbench for Cursor: fail-open Stop review hook, MCP tools, and shared desktop reports.",
   "author": {
     "name": "Collate contributors"
