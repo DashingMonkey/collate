@@ -1,6 +1,6 @@
 {
   "name": "collate",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Independent local-first code review workbench for Claude Code: read-only Stop gate, MCP tools, and shared desktop reports.",
   "author": {
     "name": "Collate contributors"
