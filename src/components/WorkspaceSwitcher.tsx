@@ -380,19 +380,22 @@ export function WorkspaceSwitcher({
           </ScrollArea>
           <div className="ws-menu-foot">
             {active && canToggleTrust && onToggleTrust && (
-              <button
-                type="button"
-                className={`ws-trust-btn ${activeTrusted ? 'is-trusted' : ''}`}
-                aria-pressed={activeTrusted}
-                title={t('workspace.agentTrustHint')}
-                onClick={() => onToggleTrust(active.id, !activeTrusted)}
-              >
-                {activeTrusted ? <ShieldCheck size={14} /> : <Shield size={14} />}
-                <span>{t('workspace.agentTrustToggle')}</span>
-                <span className={`ws-trust-state ${activeTrusted ? 'on' : ''}`}>
-                  {activeTrusted ? t('workspace.agentTrustOn') : t('workspace.agentTrustOff')}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  className={`ws-trust-btn ${activeTrusted ? 'is-trusted' : ''}`}
+                  aria-pressed={activeTrusted}
+                  title={t('workspace.agentTrustHint')}
+                  onClick={() => onToggleTrust(active.id, !activeTrusted)}
+                >
+                  {activeTrusted ? <ShieldCheck size={14} /> : <Shield size={14} />}
+                  <span>{t('workspace.agentTrustToggle')}</span>
+                  <span className={`ws-trust-state ${activeTrusted ? 'on' : ''}`}>
+                    {activeTrusted ? t('workspace.agentTrustOn') : t('workspace.agentTrustOff')}
+                  </span>
+                </button>
+                <div className="ws-menu-sep" aria-hidden="true" />
+              </>
             )}
             <button
               type="button"

@@ -5365,12 +5365,16 @@
   align-items: center;
   gap: 7px;
   padding: 6px 9px;
-  margin-bottom: 3px;
   border-radius: 5px;
   font-size: var(--text-xs);
   font-weight: 500;
   color: var(--sub);
   background: transparent;
+}
+.ws-menu-sep {
+  height: 1px;
+  margin: 4px -4px;
+  background: var(--line);
 }
 .ws-trust-btn:hover {
   background: var(--hover);
