@@ -1,0 +1,812 @@
+/* =========================================================================
+   Collate Theme · 像素柠黄 / Pixel Lemon (Raft-inspired Neo-Brutalist + Y2K)
+   独立作用域主题皮肤：
+   - 色板变量限定在 [data-accent='pixel-lemon']，专供「像素柠黄」；
+   - 骨架与组件皮肤使用前缀选择器 [data-accent^='pixel-']，后续新增同系列
+     像素主题（如 pixel-mint、pixel-berry）只需定义各自的色板变量即可复用整套
+     新粗野主义 + Y2K 骨架，零 React/DOM 分支侵入，零影响其他主题。
+   ========================================================================= */
+
+:root:not([data-theme='dark'])[data-accent='pixel-lemon'] {
+  --r-sm: 4px;
+  --r-md: 5px;
+  --r-lg: 6px;
+
+  /* 表面阶梯：暖米白方格纸 + 复古奶油工具栏 */
+  --bg: #faf7ee;
+  --chrome: #f3eee0;
+  --sidebar: #f6f2e6;
+  --surface: #ffffff;
+  --surface-hover: #fff8d6;
+  --pop: #ffffff;
+  --input-bg: #ffffff;
+  --code-bg: #f4efe0;
+  --soft: rgba(20, 20, 22, 0.08);
+  --hover: #fff8d6;
+
+  /* 墨线层级 */
+  --line: rgba(20, 20, 22, 0.16);
+  --line-mid: rgba(20, 20, 22, 0.34);
+  --line-strong: #141416;
+  --border-float: #141416;
+
+  /* 文本层级 */
+  --ink: #141416;
+  --sub: #3b3a3f;
+  --muted: #65636b;
+  --faint: #8e8b95;
+
+  /* 主色（高饱和柠黄）与文字强调色（深琥珀棕）解耦，兼顾鲜活感与 WCAG AA 对比度 */
+  --accent: #8a5600;
+  --primary: #ffd43b;
+  --primary-hover: #ffca18;
+  --onprimary: #141416;
+  --accentbg: #fff3bf;
+  --accent-border: #141416;
+
+  /* 语义色 */
+  --ok: #137a47;
+  --ok-soft: #dffce9;
+  --ok-border: #141416;
+
+  --warn: #a15200;
+  --warn-soft: #fff3bf;
+  --warn-border: #141416;
+
+  --bad: #cc2936;
+  --bad-soft: #ffe5e5;
+  --bad-border: #141416;
+
+  --info: #1d4ed8;
+  --info-soft: #e3f7ff;
+
+  /* 像素柠黄专属贴纸色板 */
+  --px-ink: #141416;
+  --px-shadow: #141416;
+  --px-grid: rgba(20, 20, 22, 0.06);
+  --px-rail: #ede6d4;
+  --px-yellow: #ffd43b;
+  --px-yellow-soft: #fff3bf;
+  --px-mint: #7ce8a5;
+  --px-mint-soft: #dffce9;
+  --px-coral: #ff9494;
+  --px-coral-soft: #ffe5e5;
+  --px-sky: #8ce0ff;
+  --px-sky-soft: #e3f7ff;
+  --px-lavender: #d6c2ff;
+  --px-lavender-soft: #f2ebff;
+  --px-bar-bg: #fff3bf;
+
+  /* 零模糊硬偏移阴影 */
+  --shadow: rgba(20, 20, 22, 0.24);
+  --shadow-btn: 2px 2px 0 #141416;
+  --shadow-primary: 3px 3px 0 #141416;
+  --shadow-seg: 2px 2px 0 #141416;
+  --shadow-composer: none;
+  --shadow-pop: 4px 4px 0 #141416;
+  --shadow-drawer: 6px 6px 0 #141416;
+  --shadow-modal: 6px 6px 0 #141416;
+  --backdrop: rgba(20, 20, 22, 0.28);
+
+  /* 滚动条 */
+  --scrollbar-thumb: rgba(20, 20, 22, 0.26);
+  --scrollbar-thumb-hover: rgba(20, 20, 22, 0.44);
+  --scrollbar-thumb-active: #141416;
+  --scrollbar-shadow: rgba(20, 20, 22, 0.14);
+
+  /* 历史图谱泳道色 */
+  --graph-0: #141416;
+  --graph-1: #137a47;
+  --graph-2: #d97706;
+  --graph-3: #6d28d9;
+  --graph-4: #cc2936;
+  --graph-5: #1d4ed8;
+}
+
+:root[data-theme='dark'][data-accent='pixel-lemon'] {
+  --r-sm: 4px;
+  --r-md: 5px;
+  --r-lg: 6px;
+
+  /* 深色表面阶梯：CRT 炭黑 + 暖墨灰 */
+  --bg: #141417;
+  --chrome: #1b1b20;
+  --sidebar: #18181d;
+  --surface: #222229;
+  --surface-hover: #2d2c22;
+  --pop: #24242c;
+  --input-bg: #121215;
+  --code-bg: #17171c;
+  --soft: rgba(245, 242, 232, 0.09);
+  --hover: rgba(255, 212, 59, 0.11);
+
+  --line: rgba(245, 242, 232, 0.18);
+  --line-mid: rgba(245, 242, 232, 0.34);
+  --line-strong: rgba(245, 242, 232, 0.78);
+  --border-float: rgba(245, 242, 232, 0.84);
+
+  --ink: #f5f2e8;
+  --sub: #c6c1b4;
+  --muted: #989386;
+  --faint: #6f6b61;
+
+  --accent: #ffd43b;
+  --primary: #ffd43b;
+  --primary-hover: #ffe066;
+  --onprimary: #141416;
+  --accentbg: rgba(255, 212, 59, 0.18);
+  --accent-border: #ffd43b;
+
+  --ok: #6be39a;
+  --ok-soft: rgba(107, 227, 154, 0.16);
+  --ok-border: #6be39a;
+
+  --warn: #ffd43b;
+  --warn-soft: rgba(255, 212, 59, 0.18);
+  --warn-border: #ffd43b;
+
+  --bad: #ff8787;
+  --bad-soft: rgba(255, 135, 135, 0.16);
+  --bad-border: #ff8787;
+
+  --info: #74d4ff;
+  --info-soft: rgba(116, 212, 255, 0.16);
+
+  /* 深色像素柠黄贴纸色板 */
+  --px-ink: #eae6d9;
+  --px-shadow: #000000;
+  --px-grid: rgba(245, 242, 232, 0.048);
+  --px-rail: #16161b;
+  --px-yellow: #ffd43b;
+  --px-yellow-soft: rgba(255, 212, 59, 0.18);
+  --px-mint: #6be39a;
+  --px-mint-soft: rgba(107, 227, 154, 0.16);
+  --px-coral: #ff8787;
+  --px-coral-soft: rgba(255, 135, 135, 0.16);
+  --px-sky: #74d4ff;
+  --px-sky-soft: rgba(116, 212, 255, 0.16);
+  --px-lavender: #c9b2ff;
+  --px-lavender-soft: rgba(201, 178, 255, 0.16);
+  --px-bar-bg: #27251c;
+
+  --shadow: rgba(0, 0, 0, 0.65);
+  --shadow-btn: 2px 2px 0 #000000;
+  --shadow-primary: 3px 3px 0 #000000;
+  --shadow-seg: 2px 2px 0 #000000;
+  --shadow-composer: none;
+  --shadow-pop: 4px 4px 0 #000000;
+  --shadow-drawer: 6px 6px 0 #000000;
+  --shadow-modal: 6px 6px 0 #000000;
+  --backdrop: rgba(8, 8, 10, 0.62);
+
+  --scrollbar-thumb: rgba(245, 242, 232, 0.22);
+  --scrollbar-thumb-hover: rgba(245, 242, 232, 0.36);
+  --scrollbar-thumb-active: #ffd43b;
+  --scrollbar-shadow: rgba(0, 0, 0, 0.45);
+
+  --graph-0: #ffd43b;
+  --graph-1: #6be39a;
+  --graph-2: #ffae6b;
+  --graph-3: #c9b2ff;
+  --graph-4: #ff8787;
+  --graph-5: #74d4ff;
+}
+
+/* =========================================================================
+   1. 漫画分格骨架：2px 墨线分隔 + 24px 方格纸画布
+   ========================================================================= */
+:root[data-accent^='pixel-'] .titlebar {
+  box-shadow: inset 0 -2px 0 var(--px-ink);
+}
+:root[data-accent^='pixel-'] .brand {
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+:root[data-accent^='pixel-'] .title-divider {
+  width: 2px;
+  background: var(--px-ink);
+  opacity: 0.28;
+}
+:root[data-accent^='pixel-'] .statusbar {
+  box-shadow: inset 0 2px 0 var(--px-ink);
+  font-weight: 600;
+}
+:root[data-accent^='pixel-'] .rail {
+  background: var(--px-rail);
+  border-right: 2px solid var(--px-ink);
+}
+:root[data-accent^='pixel-'] .panel {
+  border-right: 2px solid var(--px-ink);
+}
+:root[data-accent^='pixel-'] .panel-heading {
+  background: var(--chrome);
+  box-shadow: inset 0 -2px 0 var(--px-ink);
+}
+:root[data-accent^='pixel-'] .panel-heading h2 {
+  font-weight: 750;
+}
+:root[data-accent^='pixel-'] .panel-footer {
+  box-shadow: inset 0 2px 0 var(--px-ink);
+}
+:root[data-accent^='pixel-'] .review-toolbar {
+  background: var(--surface);
+  box-shadow: inset 0 -2px 0 var(--px-ink);
+}
+:root[data-accent^='pixel-'] .composer {
+  position: relative;
+  z-index: 2;
+  border-top: 2px solid var(--px-ink);
+  background: var(--chrome);
+}
+:root[data-accent^='pixel-'] .workbench,
+:root[data-accent^='pixel-'] .report-scroll,
+:root[data-accent^='pixel-'] .welcome {
+  background-image:
+    linear-gradient(to right, var(--px-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--px-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* =========================================================================
+   2. 左侧活动栏：实体方块 + 珊瑚红角标
+   ========================================================================= */
+:root[data-accent^='pixel-'] .rail button {
+  border-radius: var(--r-sm);
+  border: 1.5px solid transparent;
+  color: var(--sub);
+}
+:root[data-accent^='pixel-'] .rail button:not(.on):hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--px-ink);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+  color: var(--ink);
+}
+:root[data-accent^='pixel-'] .rail button.on {
+  color: var(--onprimary);
+}
+:root[data-accent^='pixel-'] .rail:not(.has-indicator) button.on {
+  background: var(--primary);
+  border: 2px solid var(--px-ink);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .rail button.on::before {
+  display: none;
+}
+:root[data-accent^='pixel-'] .rail-pill {
+  left: 6px;
+  border-radius: var(--r-sm);
+  background: var(--primary);
+  border: 2px solid var(--px-ink);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .rail-bar {
+  display: none;
+}
+:root[data-accent^='pixel-'] .rail .badge {
+  background: var(--px-coral);
+  color: #141416;
+  border: 1.5px solid #141416;
+  box-shadow: none;
+  font-weight: 800;
+}
+
+/* =========================================================================
+   3. 按钮与物理按压反馈（hover 抬起 + active 按到底）
+   ========================================================================= */
+:root[data-accent^='pixel-'] .btn:not(.ghost) {
+  border: 2px solid var(--px-ink);
+  font-weight: 700;
+  box-shadow: var(--shadow-btn);
+  transition:
+    transform 0.08s ease,
+    box-shadow 0.08s ease,
+    background-color 0.1s ease,
+    border-color 0.1s ease;
+}
+:root[data-accent^='pixel-'] .btn:not(.ghost):hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--px-ink);
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .btn:not(.ghost):active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .btn.primary {
+  background: var(--primary);
+  border-color: var(--px-ink);
+  color: var(--onprimary);
+  font-weight: 750;
+  box-shadow: var(--shadow-primary);
+}
+:root[data-accent^='pixel-'] .btn.primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--px-ink);
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .btn.primary:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .btn.danger {
+  background: var(--px-coral);
+  border-color: var(--px-ink);
+  color: #141416;
+}
+:root[data-accent^='pixel-'] .btn.danger:hover:not(:disabled) {
+  background: #ff7b7b;
+  color: #141416;
+}
+:root[data-accent^='pixel-'] .btn.ghost {
+  border: 1.5px solid transparent;
+  font-weight: 600;
+}
+:root[data-accent^='pixel-'] .btn.ghost:hover:not(:disabled) {
+  border-color: var(--px-ink);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .theme-pill {
+  border: 1.5px solid var(--px-ink);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 650;
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .theme-pill:hover:not(:disabled) {
+  background: var(--px-yellow-soft);
+}
+:root[data-accent^='pixel-'] .xselect:not(.ghost) .xselect-btn {
+  border: 1.5px solid var(--px-ink);
+  font-weight: 600;
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .xselect.ghost .xselect-btn {
+  border: 1.5px solid transparent;
+  font-weight: 700;
+}
+:root[data-accent^='pixel-'] .xselect.ghost .xselect-btn:hover:not(:disabled),
+:root[data-accent^='pixel-'] .xselect.ghost.open .xselect-btn {
+  border-color: var(--px-ink);
+  background: var(--surface);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+
+/* 分段控件：实体滑块 */
+:root[data-accent^='pixel-'] .segmented {
+  border: 1.5px solid var(--px-ink);
+  background: var(--chrome);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .segmented-thumb {
+  background: var(--primary);
+  border: 1.5px solid var(--px-ink);
+  box-shadow: 1.5px 1.5px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .segmented button.active {
+  color: var(--onprimary);
+  font-weight: 700;
+}
+:root[data-accent^='pixel-'] .segmented:not(.has-thumb) button.active {
+  background: var(--primary);
+  border: 1.5px solid var(--px-ink);
+  box-shadow: 1.5px 1.5px 0 var(--px-shadow);
+}
+
+/* =========================================================================
+   4. Y2K 贴纸感徽章、Git 状态块与分支胶囊
+   ========================================================================= */
+:root[data-accent^='pixel-'] .pill {
+  border-radius: 4px;
+  border: 1.5px solid var(--px-ink);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 700;
+}
+:root[data-accent^='pixel-'] .pill.accent {
+  background: var(--px-yellow);
+  color: #141416;
+  border-color: var(--px-ink);
+}
+:root[data-accent^='pixel-'] .pill.ok {
+  background: var(--px-mint);
+  color: #141416;
+  border-color: var(--px-ink);
+}
+:root[data-accent^='pixel-'] .pill.warn {
+  background: var(--px-yellow-soft);
+  color: var(--ink);
+  border-color: var(--px-ink);
+}
+:root[data-accent^='pixel-'] .pill.bad {
+  background: var(--px-coral);
+  color: #141416;
+  border-color: var(--px-ink);
+}
+:root[data-accent^='pixel-'] .panel-heading .count,
+:root[data-accent^='pixel-'] .count-tag {
+  border-radius: 4px;
+  border: 1.5px solid var(--px-ink);
+  background: var(--px-yellow);
+  color: #141416;
+  font-weight: 800;
+}
+:root[data-accent^='pixel-'] .repo-branch {
+  border-radius: 4px;
+  border: 1.5px solid var(--px-ink);
+  background: var(--px-sky-soft);
+  color: var(--ink);
+  font-weight: 700;
+}
+:root[data-accent^='pixel-'] .file-badge {
+  width: 18px;
+  height: 18px;
+  line-height: 15px;
+  border-radius: 3px;
+  border: 1.5px solid var(--px-ink);
+  font-size: 10px;
+  font-weight: 800;
+  background: var(--surface);
+  color: var(--ink);
+}
+:root[data-accent^='pixel-'] .file-badge.modified,
+:root[data-accent^='pixel-'] .file-badge.conflict {
+  background: var(--px-yellow);
+  color: #141416;
+}
+:root[data-accent^='pixel-'] .file-badge.added {
+  background: var(--px-mint);
+  color: #141416;
+}
+:root[data-accent^='pixel-'] .file-badge.untracked {
+  background: var(--px-sky);
+  color: #141416;
+}
+:root[data-accent^='pixel-'] .file-badge.deleted {
+  background: var(--px-coral);
+  color: #141416;
+}
+:root[data-accent^='pixel-'] .file-badge.renamed {
+  background: var(--px-lavender);
+  color: #141416;
+}
+:root[data-accent^='pixel-'] .file-partial {
+  border: 1.5px solid var(--px-ink);
+  background: var(--px-lavender);
+  color: #141416;
+  font-weight: 700;
+}
+
+/* 列表行与历史报告卡片选中态 */
+:root[data-accent^='pixel-'] .change-file.selected,
+:root[data-accent^='pixel-'] .history-file.selected,
+:root[data-accent^='pixel-'] .explorer-row.selected {
+  background: var(--px-yellow-soft);
+  box-shadow: inset 0 0 0 1.5px var(--px-ink);
+}
+:root[data-accent^='pixel-'] .change-file.selected::before,
+:root[data-accent^='pixel-'] .history-file.selected::before,
+:root[data-accent^='pixel-'] .explorer-row.selected::before {
+  background: var(--px-ink);
+}
+:root[data-accent^='pixel-'] .report-history-item {
+  border: 1.5px solid transparent;
+}
+:root[data-accent^='pixel-'] .report-history-item:hover {
+  border-color: var(--px-ink);
+  background: var(--surface);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .report-history-item.active {
+  border-color: var(--px-ink);
+  background: var(--px-yellow-soft);
+  box-shadow: 3px 3px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .repo-tab.active,
+:root[data-accent^='pixel-'] .repo-tab-indicator {
+  background: var(--primary);
+  border: 1.5px solid var(--px-ink);
+  color: var(--onprimary);
+  font-weight: 700;
+  box-shadow: 1.5px 1.5px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .composer-repos.has-indicator .repo-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--onprimary);
+}
+
+/* =========================================================================
+   5. 复古窗体顶栏（零 DOM 改造，纯 CSS 伪元素 + 既有 header）与硬阴影容器
+   ========================================================================= */
+:root[data-accent^='pixel-'] .ready-card,
+:root[data-accent^='pixel-'] .welcome-recent,
+:root[data-accent^='pixel-'] .setting-group-card,
+:root[data-accent^='pixel-'] .lead,
+:root[data-accent^='pixel-'] .lane,
+:root[data-accent^='pixel-'] .batch-run-card,
+:root[data-accent^='pixel-'] .skill,
+:root[data-accent^='pixel-'] .diagram,
+:root[data-accent^='pixel-'] .stream-banner,
+:root[data-accent^='pixel-'] .snapshot-evidence {
+  border: 2px solid var(--px-ink);
+  box-shadow: 4px 4px 0 var(--px-shadow);
+}
+
+/* 审查准备卡顶部复古 Y2K 窗口彩条 + 三色像素圆点 */
+:root[data-accent^='pixel-'] .ready-card::before {
+  content: 'COLLATE // REVIEW';
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px 0 64px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--ink);
+  background-color: var(--px-bar-bg);
+  background-image:
+    radial-gradient(
+      circle,
+      var(--px-coral) 4.2px,
+      var(--px-ink) 4.4px,
+      var(--px-ink) 5.6px,
+      transparent 5.8px
+    ),
+    radial-gradient(
+      circle,
+      var(--px-yellow) 4.2px,
+      var(--px-ink) 4.4px,
+      var(--px-ink) 5.6px,
+      transparent 5.8px
+    ),
+    radial-gradient(circle, var(--px-mint) 4.2px, var(--px-ink) 4.4px, var(--px-ink) 5.6px, transparent 5.8px);
+  background-size: 14px 14px;
+  background-position:
+    10px center,
+    26px center,
+    42px center;
+  background-repeat: no-repeat;
+  border-bottom: 2px solid var(--px-ink);
+}
+
+:root[data-accent^='pixel-'] .welcome-mark,
+:root[data-accent^='pixel-'] .ready-mark {
+  background: var(--primary);
+  color: var(--onprimary);
+  border: 2px solid var(--px-ink);
+  border-radius: 6px;
+  box-shadow: 3px 3px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .welcome-recent-head {
+  background: var(--px-bar-bg);
+  border-bottom: 2px solid var(--px-ink);
+  color: var(--ink);
+  font-weight: 700;
+}
+:root[data-accent^='pixel-'] .ready-foot {
+  background: var(--chrome);
+  border-top: 2px solid var(--px-ink);
+}
+:root[data-accent^='pixel-'] .scope-chip,
+:root[data-accent^='pixel-'] .ready-model-chip {
+  border: 1.5px solid var(--px-ink);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 650;
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .ready-model-chip {
+  background: var(--px-yellow-soft);
+}
+
+/* 弹窗、抽屉与浮层 */
+:root[data-accent^='pixel-'] .modal,
+:root[data-accent^='pixel-'] .diagram-lightbox {
+  border: 2px solid var(--border-float);
+  box-shadow: var(--shadow-modal);
+}
+:root[data-accent^='pixel-'] .modal > header,
+:root[data-accent^='pixel-'] .preview-header {
+  background: var(--px-bar-bg);
+  box-shadow: inset 0 -2px 0 var(--px-ink);
+}
+:root[data-accent^='pixel-'] .modal > header h2 {
+  font-weight: 750;
+}
+:root[data-accent^='pixel-'] .modal-tabs {
+  border-bottom: 2px solid var(--px-ink);
+}
+:root[data-accent^='pixel-'] .modal-tab-indicator,
+:root[data-accent^='pixel-'] .modal-tabs button.active::after {
+  height: 3px;
+  background: var(--px-ink);
+}
+:root[data-theme='dark'][data-accent^='pixel-'] .modal-tab-indicator,
+:root[data-theme='dark'][data-accent^='pixel-'] .modal-tabs button.active::after {
+  background: var(--primary);
+}
+:root[data-accent^='pixel-'] .diff-float {
+  border: 2px solid var(--border-float);
+  box-shadow: var(--shadow-drawer);
+}
+:root[data-accent^='pixel-'] .xselect-menu,
+:root[data-accent^='pixel-'] .repo-menu,
+:root[data-accent^='pixel-'] .info-tooltip,
+:root[data-accent^='pixel-'] .commit-pop,
+:root[data-accent^='pixel-'] .context-menu,
+:root[data-accent^='pixel-'] .usage-pop,
+:root[data-accent^='pixel-'] .model-meta-pop,
+:root[data-accent^='pixel-'] .toast {
+  border: 2px solid var(--border-float);
+  box-shadow: var(--shadow-pop);
+}
+:root[data-accent^='pixel-'] .toast {
+  background: var(--pop);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* 主题选择卡 */
+:root[data-accent^='pixel-'] .accent-choice {
+  border: 1.5px solid var(--px-ink);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .accent-choice.active {
+  background: var(--px-yellow-soft);
+  border: 2px solid var(--px-ink);
+  box-shadow: 3px 3px 0 var(--px-shadow);
+}
+
+/* 输入框与提交框 */
+:root[data-accent^='pixel-'] input:where(:not([type='checkbox']):not([type='radio'])),
+:root[data-accent^='pixel-'] textarea,
+:root[data-accent^='pixel-'] select,
+:root[data-accent^='pixel-'] .filter-box,
+:root[data-accent^='pixel-'] .composer-box {
+  border: 1.5px solid var(--px-ink);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] input:where(:not([type='checkbox']):not([type='radio'])):focus,
+:root[data-accent^='pixel-'] textarea:focus,
+:root[data-accent^='pixel-'] select:focus,
+:root[data-accent^='pixel-'] .filter-box:focus-within,
+:root[data-accent^='pixel-'] .composer-box:focus-within {
+  border-color: var(--px-ink);
+  box-shadow:
+    2px 2px 0 var(--px-shadow),
+    0 0 0 3px var(--px-yellow-soft);
+}
+:root[data-accent^='pixel-'] .filter-box input,
+:root[data-accent^='pixel-'] .filter-box input:focus,
+:root[data-accent^='pixel-'] .composer-box textarea,
+:root[data-accent^='pixel-'] .composer-box textarea:focus,
+:root[data-accent^='pixel-'] .ws-search input,
+:root[data-accent^='pixel-'] .ws-search input:focus,
+:root[data-accent^='pixel-'] .remote-models-head input,
+:root[data-accent^='pixel-'] .remote-models-head input:focus {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+:root[data-accent^='pixel-'] .ws-search,
+:root[data-accent^='pixel-'] .remote-models-head {
+  border-bottom: 1.5px solid var(--px-ink);
+}
+
+/* =========================================================================
+   6. 报告正文 Markdown 复古排版强化
+   ========================================================================= */
+:root[data-accent^='pixel-'] .report-heading {
+  padding-bottom: 10px;
+}
+:root[data-accent^='pixel-'] .report-meta {
+  border-bottom: 2px solid var(--px-ink);
+}
+:root[data-accent^='pixel-'] .markdown pre {
+  border: 2px solid var(--px-ink);
+  background: var(--surface);
+  box-shadow: 3px 3px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .markdown code {
+  border: 1.5px solid var(--px-ink);
+  background: var(--px-yellow-soft);
+  color: var(--ink);
+  font-weight: 600;
+}
+:root[data-accent^='pixel-'] .markdown pre > code {
+  border: 0;
+  background: none;
+  font-weight: 400;
+}
+:root[data-accent^='pixel-'] .markdown table {
+  border: 2px solid var(--px-ink);
+  background: var(--surface);
+  box-shadow: 3px 3px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .markdown th {
+  background: var(--px-bar-bg);
+  color: var(--ink);
+  border-bottom: 2px solid var(--px-ink);
+  font-weight: 700;
+}
+:root[data-accent^='pixel-'] .markdown blockquote {
+  border: 1.5px solid var(--px-ink);
+  border-left: 5px solid var(--px-yellow);
+  background: var(--surface);
+  padding: 8px 14px;
+  border-radius: var(--r-sm);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .inline-link {
+  border: 1.5px solid var(--px-ink);
+  background: var(--px-yellow-soft);
+  color: var(--ink);
+  font-weight: 700;
+  box-shadow: 1.5px 1.5px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .inline-link:hover {
+  background: var(--px-yellow);
+  color: #141416;
+}
+
+/* =========================================================================
+   7. 高对比度局部选中控件（覆盖原硬编码 #fff）
+   ========================================================================= */
+:root[data-accent^='pixel-'] .mp-check.on,
+:root[data-accent^='pixel-'] .dir-check.on,
+:root[data-accent^='pixel-'] .explorer-check.state-selected,
+:root[data-accent^='pixel-'] .model-radio.on,
+:root[data-accent^='pixel-'] .model-params-btn.active {
+  color: var(--onprimary);
+  border-color: var(--px-ink);
+}
+:root[data-accent^='pixel-'] .phase.in_progress {
+  border-color: var(--px-ink);
+  background: var(--px-yellow-soft);
+  color: var(--ink);
+  font-weight: 700;
+}
+:root[data-accent^='pixel-'] .phase.in_progress .pn {
+  color: var(--onprimary);
+  border: 1px solid var(--px-ink);
+}
+:root[data-accent^='pixel-'] .switch {
+  border: 1.5px solid var(--px-ink);
+  background: var(--surface);
+}
+:root[data-accent^='pixel-'] .switch.on {
+  background: var(--primary);
+}
+:root[data-accent^='pixel-'] .switch i {
+  top: 1px;
+  left: 2px;
+  background: var(--px-ink);
+  box-shadow: none;
+}
+:root[data-accent^='pixel-'] .switch.on i {
+  left: 15px;
+  background: #141416;
+}
+:root[data-accent^='pixel-'] .switch.mp-switch i {
+  top: 1px;
+  left: 1px;
+}
+:root[data-accent^='pixel-'] .switch.mp-switch.on i {
+  left: 13px;
+}
+
+/* =========================================================================
+   8. 动效降级支持
+   ========================================================================= */
+@media (prefers-reduced-motion: reduce) {
+  :root[data-accent^='pixel-'] .btn:not(.ghost):hover:not(:disabled),
+  :root[data-accent^='pixel-'] .btn:not(.ghost):active:not(:disabled) {
+    transform: none;
+  }
+}

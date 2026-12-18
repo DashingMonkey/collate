@@ -45,6 +45,10 @@
     "macaron": {
       "name": "Macaron Pink",
       "description": "Sweet and airy"
+    },
+    "pixel-lemon": {
+      "name": "Pixel Lemon",
+      "description": "Retro and playful"
     }
   },
   "locale": {

@@ -1065,6 +1065,8 @@ fn sync_window_border_color(win: &WebviewWindow, dark: bool, accent: &str) {
     let color: u32 = match (dark, accent) {
         (true, "macaron") => 0x00543a4a,
         (false, "macaron") => 0x00d9cbe0,
+        (true, "pixel-lemon") => 0x0030383f,
+        (false, "pixel-lemon") => 0x00161414,
         (true, _) => 0x003d312b,
         (false, _) => 0x00d5d9e0,
     };
@@ -1091,6 +1093,7 @@ fn resolve_shell_accent(shell: Option<&Value>) -> &'static str {
         Some("cyan") => "cyan",
         Some("cobalt") => "cobalt",
         Some("macaron") => "macaron",
+        Some("pixel-lemon") => "pixel-lemon",
         _ => "copper",
     }
 }
@@ -1099,6 +1102,8 @@ fn window_background_color(dark: bool, accent: &str) -> Color {
     match (dark, accent) {
         (true, "macaron") => Color(28, 22, 32, 255),
         (false, "macaron") => Color(255, 251, 253, 255),
+        (true, "pixel-lemon") => Color(20, 20, 23, 255),
+        (false, "pixel-lemon") => Color(250, 247, 238, 255),
         (true, _) => Color(13, 15, 18, 255),
         (false, _) => Color(255, 255, 255, 255),
     }
@@ -2773,6 +2778,10 @@ mod tests {
             "macaron"
         );
         assert_eq!(
+            resolve_shell_accent(Some(&json!({ "accent": "pixel-lemon" }))),
+            "pixel-lemon"
+        );
+        assert_eq!(
             resolve_shell_accent(Some(&json!({ "accent": "other" }))),
             "copper"
         );
@@ -2792,6 +2801,14 @@ mod tests {
         assert_eq!(
             window_background_color(true, "macaron"),
             Color(28, 22, 32, 255)
+        );
+        assert_eq!(
+            window_background_color(false, "pixel-lemon"),
+            Color(250, 247, 238, 255)
+        );
+        assert_eq!(
+            window_background_color(true, "pixel-lemon"),
+            Color(20, 20, 23, 255)
         );
         assert_eq!(native_window_theme(false), Theme::Light);
         assert_eq!(native_window_theme(true), Theme::Dark);

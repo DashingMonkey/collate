@@ -834,12 +834,19 @@ describe('color theme and accent resolution default to light and copper while pr
   });
 
   it('resolves supported accents and falls back safely for unknown values', () => {
-    expect(ACCENT_THEMES.map((item) => item.id)).toEqual(['copper', 'cyan', 'cobalt', 'macaron']);
+    expect(ACCENT_THEMES.map((item) => item.id)).toEqual([
+      'copper',
+      'cyan',
+      'cobalt',
+      'macaron',
+      'pixel-lemon',
+    ]);
     expect(resolveAccent(undefined)).toBe('copper');
     expect(resolveAccent('copper')).toBe('copper');
     expect(resolveAccent('cyan')).toBe('cyan');
     expect(resolveAccent('cobalt')).toBe('cobalt');
     expect(resolveAccent('macaron')).toBe('macaron');
+    expect(resolveAccent('pixel-lemon')).toBe('pixel-lemon');
     expect(resolveAccent('unknown')).toBe('copper');
   });
 });

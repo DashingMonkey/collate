@@ -519,6 +519,51 @@ function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
 }
 
 function getMermaidThemeVariables(theme: 'dark' | 'light', accent: string) {
+  if (accent === 'pixel-lemon') {
+    return theme === 'dark'
+      ? {
+          darkMode: true,
+          background: '#18181d',
+          primaryColor: '#202026',
+          primaryBorderColor: '#ffd43b',
+          primaryTextColor: '#f5f2e8',
+          secondaryColor: '#292931',
+          secondaryBorderColor: '#989386',
+          secondaryTextColor: '#f5f2e8',
+          tertiaryColor: '#18181d',
+          tertiaryBorderColor: '#6f6b61',
+          tertiaryTextColor: '#c6c1b4',
+          lineColor: '#ffd43b',
+          textColor: '#f5f2e8',
+          mainBkg: '#202026',
+          nodeBorder: '#ffd43b',
+          clusterBkg: '#141417',
+          clusterBorder: '#6f6b61',
+          edgeLabelBackground: '#18181d',
+          fontSize: '12px',
+        }
+      : {
+          darkMode: false,
+          background: '#f6f2e6',
+          primaryColor: '#ffffff',
+          primaryBorderColor: '#141416',
+          primaryTextColor: '#141416',
+          secondaryColor: '#fff9db',
+          secondaryBorderColor: '#141416',
+          secondaryTextColor: '#141416',
+          tertiaryColor: '#f3eee0',
+          tertiaryBorderColor: '#3b3a3f',
+          tertiaryTextColor: '#3b3a3f',
+          lineColor: '#141416',
+          textColor: '#141416',
+          mainBkg: '#ffffff',
+          nodeBorder: '#141416',
+          clusterBkg: '#f3eee0',
+          clusterBorder: '#141416',
+          edgeLabelBackground: '#faf7ee',
+          fontSize: '12px',
+        };
+  }
   if (accent === 'macaron' && theme === 'light') {
     return {
       darkMode: false,

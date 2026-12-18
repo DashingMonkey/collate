@@ -7,6 +7,7 @@ import { ensureInteractionTracker } from './motion';
 import App from './App';
 import './styles.css';
 import './workbench.css';
+import './themes/pixel-lemon.css';
 
 ensureInteractionTracker();
 

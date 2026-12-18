@@ -45,6 +45,10 @@
     "macaron": {
       "name": "马卡龙粉",
       "description": "甜美轻盈"
+    },
+    "pixel-lemon": {
+      "name": "像素柠黄",
+      "description": "复古鲜活"
     }
   },
   "locale": {

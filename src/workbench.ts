@@ -54,6 +54,11 @@ export const ACCENT_THEMES: readonly {
     swatches: ['#f69ec0', '#d96492'],
     lightSwatches: ['#f69ec0', '#d45b88'],
   },
+  {
+    id: 'pixel-lemon',
+    swatches: ['#ffd43b', '#141416'],
+    lightSwatches: ['#ffd43b', '#141416'],
+  },
 ];
 
 /** 解析明暗主题偏好：仅显式为 `dark` 时启用深色，其余回退为默认浅色。 */
@@ -62,7 +67,7 @@ export function resolveTheme(value: unknown): ColorTheme {
 }
 
 export function resolveAccent(value: unknown): AccentTheme {
-  if (value === 'cyan' || value === 'cobalt' || value === 'macaron') return value;
+  if (value === 'cyan' || value === 'cobalt' || value === 'macaron' || value === 'pixel-lemon') return value;
   return 'copper';
 }
 
