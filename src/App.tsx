@@ -144,6 +144,7 @@ import {
   resolveCompletionSwitch,
   resolveComposerMaxHeight,
   resolveShiftAnchor,
+  resolveSidebarStatusSummary,
   sanitizeSelectedModels,
   settleSessionBatchTask,
   shouldSuppressPreviewOnClick,
@@ -5558,6 +5559,47 @@ export default function App() {
       </div>
     );
 
+  const sidebarStatusSummary = (() => {
+    const resolved = resolveSidebarStatusSummary({
+      activeWorkspaceId: activeId,
+      collapsed: ui.collapsed,
+      sidebar: ui.sidebar,
+      hasGitRepos,
+      stagedCount: fileCount,
+      unstagedCount,
+      repoCount: effectiveRepos.length,
+      reportCount,
+    });
+    if (!resolved) return null;
+    if (resolved.kind === 'files') {
+      return {
+        icon: <Files size={12} aria-hidden="true" />,
+        text: t('workbench:explorer.footerHint', {
+          mod: platform === 'darwin' ? '⌘' : 'Ctrl',
+        }),
+      };
+    }
+    if (resolved.kind === 'commit') {
+      return {
+        icon: <GitCommitHorizontal size={12} aria-hidden="true" />,
+        text: t('workbench:rail.stagedSummary', {
+          staged: resolved.staged,
+          unstaged: resolved.unstaged,
+        }),
+      };
+    }
+    if (resolved.kind === 'history') {
+      return {
+        icon: <History size={12} aria-hidden="true" />,
+        text: t('common:counts.repos', { count: resolved.repoCount }),
+      };
+    }
+    return {
+      icon: <BookOpen size={12} aria-hidden="true" />,
+      text: t('common:counts.reports', { count: resolved.reportCount }),
+    };
+  })();
+
   return (
     <div
       className={`app platform-${platform}${fullScreen ? ' is-fullscreen' : ''}`}
@@ -5615,7 +5657,8 @@ export default function App() {
           }}
         />
         <button
-          className="icon-btn sm"
+          type="button"
+          className="icon-btn"
           title={t('workbench:workspace.add')}
           aria-label={t('workbench:workspace.add')}
           onClick={() => {
@@ -5634,7 +5677,8 @@ export default function App() {
         </span>
         {activeWorkspace && (
           <button
-            className="icon-btn sm title-reveal-btn"
+            type="button"
+            className="icon-btn title-reveal-btn"
             title={
               platform === 'darwin'
                 ? t('workbench:workspace.revealCurrentMac')
@@ -5840,45 +5884,50 @@ export default function App() {
                 )}
               </h2>
               <span className="spacer" />
-              {ui.sidebar === 'files' && activeId && (
-                <>
-                  <button
-                    className={`icon-btn sm ${ui.showIgnored ? 'toggled' : ''}`}
-                    title={
-                      ui.showIgnored
-                        ? t('workbench:explorer.hideIgnored')
-                        : t('workbench:explorer.showIgnored')
-                    }
-                    aria-label={
-                      ui.showIgnored
-                        ? t('workbench:explorer.hideIgnored')
-                        : t('workbench:explorer.showIgnored')
-                    }
-                    aria-pressed={ui.showIgnored}
-                    onClick={() => useApp.getState().setUi({ showIgnored: !ui.showIgnored })}
-                  >
-                    {ui.showIgnored ? <Eye size={13} /> : <EyeOff size={13} />}
-                  </button>
-                  <button
-                    className="icon-btn sm"
-                    title={t('workbench:explorer.collapseAll')}
-                    aria-label={t('workbench:explorer.collapseAll')}
-                    disabled={!explorerHasExpanded}
-                    onClick={() => setExplorerCollapseToken((n) => n + 1)}
-                  >
-                    <ChevronsDownUp size={13} />
-                  </button>
-                </>
-              )}
-              <button
-                className="icon-btn sm"
-                title={panelRefreshLabel}
-                aria-label={panelRefreshLabel}
-                disabled={!activeId || panelRefreshing}
-                onClick={() => void refreshSidebarPanel()}
-              >
-                <RefreshCw size={13} className={panelRefreshing ? 'spin' : ''} />
-              </button>
+              <div className="panel-heading-acts">
+                {ui.sidebar === 'files' && activeId && (
+                  <>
+                    <button
+                      type="button"
+                      className={`icon-btn ${ui.showIgnored ? 'toggled' : ''}`}
+                      title={
+                        ui.showIgnored
+                          ? t('workbench:explorer.hideIgnored')
+                          : t('workbench:explorer.showIgnored')
+                      }
+                      aria-label={
+                        ui.showIgnored
+                          ? t('workbench:explorer.hideIgnored')
+                          : t('workbench:explorer.showIgnored')
+                      }
+                      aria-pressed={ui.showIgnored}
+                      onClick={() => useApp.getState().setUi({ showIgnored: !ui.showIgnored })}
+                    >
+                      {ui.showIgnored ? <Eye size={14} /> : <EyeOff size={14} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={t('workbench:explorer.collapseAll')}
+                      aria-label={t('workbench:explorer.collapseAll')}
+                      disabled={!explorerHasExpanded}
+                      onClick={() => setExplorerCollapseToken((n) => n + 1)}
+                    >
+                      <ChevronsDownUp size={14} />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={panelRefreshLabel}
+                  aria-label={panelRefreshLabel}
+                  disabled={!activeId || panelRefreshing}
+                  onClick={() => void refreshSidebarPanel()}
+                >
+                  <RefreshCw size={14} className={panelRefreshing ? 'spin' : ''} />
+                </button>
+              </div>
             </header>
 
             {ui.sidebar === 'files' && activeId && (
@@ -6158,46 +6207,6 @@ export default function App() {
                 onComposerHeightChange={(composerHeight) => useApp.getState().setUi({ composerHeight })}
               />
             )}
-
-            <footer className="panel-footer">
-              {ui.sidebar === 'files' ? (
-                <>
-                  <Files size={13} />
-                  <span>
-                    {t('workbench:explorer.footerHint', {
-                      mod: platform === 'darwin' ? '⌘' : 'Ctrl',
-                    })}
-                  </span>
-                </>
-              ) : ui.sidebar === 'commit' ? (
-                <>
-                  <GitCommitHorizontal size={13} />
-                  <span>
-                    {hasGitRepos
-                      ? t('workbench:rail.stagedSummary', { staged: fileCount, unstaged: unstagedCount })
-                      : gitAvailable
-                        ? t('workbench:rail.folderModeFooter')
-                        : t('workbench:rail.gitUnavailableFooter')}
-                  </span>
-                </>
-              ) : ui.sidebar === 'history' ? (
-                <>
-                  <History size={13} />
-                  <span>
-                    {hasGitRepos
-                      ? t('common:counts.repos', { count: effectiveRepos.length })
-                      : gitAvailable
-                        ? t('workbench:rail.folderModeFooter')
-                        : t('workbench:rail.gitUnavailableFooter')}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <BookOpen size={13} />
-                  <span>{t('common:counts.reports', { count: reportCount })}</span>
-                </>
-              )}
-            </footer>
           </div>
         </aside>
 
@@ -6280,7 +6289,7 @@ export default function App() {
                     (isSettledBatchTaskView && !activeBatchTaskRunning && !running)) && (
                     <button
                       type="button"
-                      className="icon-btn sm wb-back-btn"
+                      className="icon-btn wb-back-btn"
                       aria-label={
                         running && !isViewingSameBatchResume
                           ? t('workbench:workbench.backToLiveReview')
@@ -6870,10 +6879,18 @@ export default function App() {
               : t('workbench:workbench.gitConnected')
             : t('workbench:workbench.gitUnavailableFolderStatus')}
         </button>
-        <span className="spacer" />
+        {sidebarStatusSummary && (
+          <>
+            <span className="sb-sep" aria-hidden="true" />
+            <span className="sb-summary" title={sidebarStatusSummary.text}>
+              {sidebarStatusSummary.icon}
+              <span>{sidebarStatusSummary.text}</span>
+            </span>
+          </>
+        )}
         {hasBackgroundReview && (
-          <span>
-            <Play size={10} />
+          <span className="sb-right">
+            <Play size={10} aria-hidden="true" />
             {t('workbench:workbench.backgroundReviewRunning')}
           </span>
         )}

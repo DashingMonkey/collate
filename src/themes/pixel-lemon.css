@@ -202,7 +202,8 @@
   font-weight: 800;
   letter-spacing: 0.02em;
 }
-:root[data-accent^='pixel-'] .title-divider {
+:root[data-accent^='pixel-'] .title-divider,
+:root[data-accent^='pixel-'] .sb-sep {
   width: 2px;
   background: var(--px-ink);
   opacity: 0.28;
@@ -224,9 +225,6 @@
 }
 :root[data-accent^='pixel-'] .panel-heading h2 {
   font-weight: 750;
-}
-:root[data-accent^='pixel-'] .panel-footer {
-  box-shadow: inset 0 2px 0 var(--px-ink);
 }
 :root[data-accent^='pixel-'] .review-toolbar {
   background: var(--surface);
@@ -394,6 +392,11 @@
   background: var(--primary);
   border: 1.5px solid var(--px-ink);
   box-shadow: 1.5px 1.5px 0 var(--px-shadow);
+}
+:root[data-accent^='pixel-'] .batch-report-tabs .segmented-thumb,
+:root[data-accent^='pixel-'] .batch-report-tabs:not(.has-thumb) > button.active {
+  border-radius: 2.5px;
+  box-shadow: none;
 }
 
 /* =========================================================================
@@ -615,6 +618,11 @@
 :root[data-accent^='pixel-'] .preview-header {
   background: var(--px-bar-bg);
   box-shadow: inset 0 -2px 0 var(--px-ink);
+}
+:root[data-accent^='pixel-'] .preview-header .diff-tools button.toggled {
+  background: var(--primary);
+  color: var(--onprimary);
+  border: 1.5px solid var(--px-ink);
 }
 :root[data-accent^='pixel-'] .modal > header h2 {
   font-weight: 750;

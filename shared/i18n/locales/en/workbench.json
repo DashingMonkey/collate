@@ -69,8 +69,6 @@
     "noGitReposHistoryHint": "No Git repositories found, so commit history is unavailable. Review source files directly from Explorer.",
     "configureGitBtn": "Configure Git",
     "rescanReposBtn": "Rescan",
-    "folderModeFooter": "Folder mode",
-    "gitUnavailableFooter": "Git not detected",
     "stagedSummary": "{{staged}} staged · {{unstaged}} unstaged",
     "scanLimitationsTitle_one": "{{count}} scan limitation",
     "scanLimitationsTitle_other": "{{count}} scan limitations",

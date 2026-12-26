@@ -69,8 +69,6 @@
     "noGitReposHistoryHint": "当前目录未发现 Git 仓库，暂无提交历史；可在「文件」面板直接审查源码。",
     "configureGitBtn": "配置 Git",
     "rescanReposBtn": "重新扫描",
-    "folderModeFooter": "文件夹模式",
-    "gitUnavailableFooter": "未检测到 Git",
     "stagedSummary": "{{staged}} 暂存 · {{unstaged}} 未暂存",
     "scanLimitationsTitle_one": "扫描有 {{count}} 项限制",
     "scanLimitationsTitle_other": "扫描有 {{count}} 项限制",

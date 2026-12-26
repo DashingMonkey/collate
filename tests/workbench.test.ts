@@ -90,6 +90,7 @@ import {
   resolveComposerMaxHeight,
   resolveHistoryExpandedRepos,
   resolveShiftAnchor,
+  resolveSidebarStatusSummary,
   resolveTheme,
   resolveWorkspaceNodeTargets,
   sanitizeSelectedModels,
@@ -968,6 +969,106 @@ describe('CJK typography and tag vertical centering CSS contracts', () => {
     const filePartialBlock = workbench.match(/\.file-partial\s*\{([^}]+)\}/)?.[1] ?? '';
     expect(filePartialBlock).toContain('display: inline-flex');
     expect(filePartialBlock).not.toContain('var(--mono)');
+  });
+});
+
+describe('workbench chrome layout and statusbar contracts', () => {
+  it('keeps cross-column headers aligned at 44px, controls at --ctrl-h-sm, and removes panel-footer across stylesheets and App', async () => {
+    const fs = await import('node:fs/promises');
+    const styles = await fs.readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+    const workbench = await fs.readFile(new URL('../src/workbench.css', import.meta.url), 'utf8');
+    const pixel = await fs.readFile(new URL('../src/themes/pixel-lemon.css', import.meta.url), 'utf8');
+    const app = await fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
+
+    const getBlocks = (css: string, selectorPattern: string) =>
+      [...css.matchAll(new RegExp(`^${selectorPattern}\\s*\\{([^}]+)\\}`, 'gm'))].map((m) => m[1]);
+
+    const panelHeadingBlocks = getBlocks(workbench, '\\.panel-heading');
+    const reviewToolbarBlocks = getBlocks(workbench, '\\.review-toolbar');
+    const previewHeaderBlocks = getBlocks(workbench, '\\.preview-header');
+    expect(panelHeadingBlocks).toHaveLength(1);
+    expect(reviewToolbarBlocks).toHaveLength(1);
+    expect(previewHeaderBlocks).toHaveLength(1);
+    expect(panelHeadingBlocks[0]).toMatch(/(?:^|[;\s])height:\s*44px\b/);
+    expect(reviewToolbarBlocks[0]).toMatch(/(?:^|[;\s])height:\s*44px\b/);
+    expect(previewHeaderBlocks[0]).toMatch(/(?:^|[;\s])height:\s*44px\b/);
+    expect(pixel).not.toMatch(/\.(?:panel-heading|review-toolbar|preview-header)\s*\{[^}]*\bheight\s*:/);
+
+    const railBlocks = getBlocks(workbench, '\\.rail');
+    expect(railBlocks).toHaveLength(1);
+    expect(railBlocks[0]).toMatch(/(?:^|[;\s])padding:\s*5px 0 8px\b/);
+
+    const previewBtnBlocks = getBlocks(
+      workbench,
+      '\\.preview-header\\s+\\.diff-tools\\s+button,\\s+\\.preview-header\\s*>\\s*button',
+    );
+    expect(previewBtnBlocks).toHaveLength(1);
+    expect(previewBtnBlocks[0]).toMatch(/(?:^|[;\s])width:\s*28px\b/);
+    expect(previewBtnBlocks[0]).toMatch(/(?:^|[;\s])height:\s*28px\b/);
+    expect(previewBtnBlocks[0]).toMatch(/(?:^|[;\s])flex:\s*none\b/);
+
+    const ghostSelectBlocks = getBlocks(styles, '\\.xselect\\.ghost\\s+\\.xselect-btn');
+    const scopeSelectBlocks = getBlocks(styles, '\\.xselect\\.scope\\s+\\.xselect-btn');
+    const themePillBlocks = getBlocks(styles, '\\.theme-pill');
+    const reviewBtnBlocks = getBlocks(workbench, '\\.review-button');
+    expect(ghostSelectBlocks).toHaveLength(1);
+    expect(scopeSelectBlocks).toHaveLength(1);
+    expect(themePillBlocks).toHaveLength(1);
+    expect(reviewBtnBlocks).toHaveLength(1);
+    expect(ghostSelectBlocks[0]).toMatch(/(?:^|[;\s])height:\s*var\(--ctrl-h-sm\)/);
+    expect(scopeSelectBlocks[0]).toMatch(/(?:^|[;\s])height:\s*var\(--ctrl-h-sm\)/);
+    expect(themePillBlocks[0]).toMatch(/(?:^|[;\s])height:\s*var\(--ctrl-h-sm\)/);
+    expect(reviewBtnBlocks[0]).toMatch(/(?:^|[;\s])height:\s*var\(--ctrl-h-sm\)/);
+
+    expect(workbench).not.toMatch(/\.panel-footer\b/);
+    expect(pixel).not.toMatch(/\.panel-footer\b/);
+    expect(app).not.toMatch(/className=["'][^"']*panel-footer/);
+    expect(workbench).not.toMatch(/\.btn\.allcode\b/);
+    expect(getBlocks(workbench, '\\.sb-summary')).toHaveLength(1);
+  });
+
+  it('derives sidebar statusbar summaries consistently across workspace, collapse, and git states', () => {
+    const base = {
+      activeWorkspaceId: 'ws-1',
+      collapsed: false,
+      hasGitRepos: true,
+      stagedCount: 3,
+      unstagedCount: 5,
+      repoCount: 2,
+      reportCount: 12,
+    };
+
+    expect(resolveSidebarStatusSummary({ ...base, activeWorkspaceId: '', sidebar: 'commit' })).toBeNull();
+    expect(resolveSidebarStatusSummary({ ...base, collapsed: true, sidebar: 'files' })).toBeNull();
+    expect(resolveSidebarStatusSummary({ ...base, collapsed: true, sidebar: 'commit' })).toBeNull();
+    expect(resolveSidebarStatusSummary({ ...base, collapsed: true, sidebar: 'history' })).toBeNull();
+    expect(resolveSidebarStatusSummary({ ...base, collapsed: true, sidebar: 'reports' })).toBeNull();
+
+    expect(resolveSidebarStatusSummary({ ...base, sidebar: 'files' })).toEqual({ kind: 'files' });
+    expect(resolveSidebarStatusSummary({ ...base, sidebar: 'commit' })).toEqual({
+      kind: 'commit',
+      staged: 3,
+      unstaged: 5,
+    });
+    expect(resolveSidebarStatusSummary({ ...base, sidebar: 'history' })).toEqual({
+      kind: 'history',
+      repoCount: 2,
+    });
+    expect(resolveSidebarStatusSummary({ ...base, sidebar: 'reports' })).toEqual({
+      kind: 'reports',
+      reportCount: 12,
+    });
+
+    // Non-Git folder workspace omits duplicate commit/history summaries already shown on .sb-btn
+    expect(resolveSidebarStatusSummary({ ...base, hasGitRepos: false, sidebar: 'commit' })).toBeNull();
+    expect(resolveSidebarStatusSummary({ ...base, hasGitRepos: false, sidebar: 'history' })).toBeNull();
+    expect(resolveSidebarStatusSummary({ ...base, hasGitRepos: false, sidebar: 'files' })).toEqual({
+      kind: 'files',
+    });
+    expect(resolveSidebarStatusSummary({ ...base, hasGitRepos: false, sidebar: 'reports' })).toEqual({
+      kind: 'reports',
+      reportCount: 12,
+    });
   });
 });
 

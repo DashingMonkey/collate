@@ -1044,7 +1044,7 @@ svg {
   border-color: transparent;
   background: transparent;
   font-weight: 600;
-  height: 26px;
+  height: var(--ctrl-h-sm);
   padding: 0 7px;
 }
 .xselect.ghost .xselect-btn:hover:not(:disabled),
@@ -1069,7 +1069,7 @@ svg {
   border-color: var(--line-strong);
 }
 .xselect.scope .xselect-btn {
-  height: var(--ctrl-h);
+  height: var(--ctrl-h-sm);
   max-width: 210px;
 }
 .xselect.scope .xselect-menu {
@@ -1509,7 +1509,7 @@ svg {
   flex: none;
 }
 .theme-pill {
-  height: 26px;
+  height: var(--ctrl-h-sm);
   padding: 0 9px;
   border-radius: var(--r-sm);
   color: var(--sub);

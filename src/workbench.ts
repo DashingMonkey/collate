@@ -2668,3 +2668,39 @@ export function touchReportKeepAlive(
   }
   return next;
 }
+
+export type SidebarTabId = 'files' | 'commit' | 'history' | 'reports';
+
+export type SidebarStatusSummary =
+  | { kind: 'files' }
+  | { kind: 'commit'; staged: number; unstaged: number }
+  | { kind: 'history'; repoCount: number }
+  | { kind: 'reports'; reportCount: number };
+
+/**
+ * 解析底部状态栏中的侧栏上下文摘要：
+ * - 未打开工作区或侧栏折叠时返回 null，避免泄露不可见面板的过时局部统计；
+ * - 提交/历史面板在无 Git 仓库时返回 null，避免与左侧 Git/文件夹状态按钮文案重复。
+ */
+export function resolveSidebarStatusSummary(params: {
+  activeWorkspaceId: string;
+  collapsed: boolean;
+  sidebar: SidebarTabId;
+  hasGitRepos: boolean;
+  stagedCount: number;
+  unstagedCount: number;
+  repoCount: number;
+  reportCount: number;
+}): SidebarStatusSummary | null {
+  if (!params.activeWorkspaceId || params.collapsed) return null;
+  if (params.sidebar === 'files') return { kind: 'files' };
+  if (params.sidebar === 'commit') {
+    return params.hasGitRepos
+      ? { kind: 'commit', staged: params.stagedCount, unstaged: params.unstagedCount }
+      : null;
+  }
+  if (params.sidebar === 'history') {
+    return params.hasGitRepos ? { kind: 'history', repoCount: params.repoCount } : null;
+  }
+  return { kind: 'reports', reportCount: params.reportCount };
+}

@@ -676,6 +676,7 @@ export function Preview({
                     : `${changeIndex + 1} / ${changeTotal}`}
             </span>
             <button
+              type="button"
               aria-label={t('workbench:preview.prevChange')}
               title={t('workbench:preview.prevChangeTitle')}
               disabled={!changeTotal}
@@ -684,6 +685,7 @@ export function Preview({
               <ChevronUp size={15} />
             </button>
             <button
+              type="button"
               aria-label={t('workbench:preview.nextChange')}
               title={t('workbench:preview.nextChangeTitle')}
               disabled={!changeTotal}
@@ -693,8 +695,14 @@ export function Preview({
             </button>
             <span className="title-divider" />
             <button
+              type="button"
               className={collapseUnchanged ? 'toggled' : ''}
               aria-pressed={collapseUnchanged}
+              aria-label={
+                collapseUnchanged
+                  ? t('workbench:preview.expandUnchanged')
+                  : t('workbench:preview.collapseUnchanged')
+              }
               title={
                 collapseUnchanged
                   ? t('workbench:preview.expandUnchanged')
@@ -705,8 +713,14 @@ export function Preview({
               {collapseUnchanged ? <UnfoldVertical size={15} /> : <FoldVertical size={15} />}
             </button>
             <button
+              type="button"
               className={showWhitespace ? 'toggled' : ''}
               aria-pressed={showWhitespace}
+              aria-label={
+                showWhitespace
+                  ? t('workbench:preview.ignoreWhitespace')
+                  : t('workbench:preview.showWhitespace')
+              }
               title={
                 showWhitespace
                   ? t('workbench:preview.ignoreWhitespace')
@@ -716,18 +730,20 @@ export function Preview({
             >
               <Space size={15} />
             </button>
+            <button
+              type="button"
+              className={inline ? 'toggled' : ''}
+              aria-pressed={inline}
+              aria-label={inline ? t('workbench:preview.sideBySideDiff') : t('workbench:preview.inlineDiff')}
+              title={inline ? t('workbench:preview.sideBySideDiff') : t('workbench:preview.inlineDiff')}
+              onClick={() => setInline(!inline)}
+            >
+              <ArrowLeftRight size={15} />
+            </button>
           </div>
         )}
-        {isTextDiff && (
-          <button
-            className={inline ? 'toggled' : ''}
-            title={inline ? t('workbench:preview.sideBySideDiff') : t('workbench:preview.inlineDiff')}
-            onClick={() => setInline(!inline)}
-          >
-            <ArrowLeftRight size={15} />
-          </button>
-        )}
         <button
+          type="button"
           aria-label={t('workbench:preview.closePreview')}
           title={t('workbench:preview.closePreviewTitle')}
           onClick={close}
