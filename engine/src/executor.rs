@@ -11,8 +11,8 @@ use crate::{
     },
     findings::{
         FailOnThreshold, StructuredReview, build_submit_review_result_tool,
-        extract_trailing_findings_comment, filter_blocking_findings, parse_structured_review_json,
-        render_structured_markdown,
+        extract_trailing_findings_comment, filter_blocking_findings, normalize_repo_rel_path,
+        parse_structured_review_json, render_structured_markdown,
     },
     i18n::{
         Locale, ai_t, collate_error, current_ai_locale, current_locale, desktop_t, desktop_t_params,
@@ -389,6 +389,8 @@ pub struct HeadlessReviewRequest {
     pub cancel: Option<CancellationToken>,
     /// 多仓批量审查时自动跳过没有变更的干净仓库（仅当全部仓库都干净时才返回 EMPTY_* 错误）。
     pub skip_empty_repos: bool,
+    /// 可选的上下文仓库白名单；传入时仅允许列表内仓库进入 `context.repositories` 与只读工具访问范围。
+    pub context_repo_ids: Option<Vec<String>>,
     /// 可选实时进度回调（0.0..=1.0）。
     pub on_progress: Option<HeadlessProgressCallback>,
 }
@@ -407,6 +409,15 @@ pub struct HeadlessReviewOutcome {
     pub usage: Map<String, Value>,
     pub tool_calls: usize,
     pub duration_ms: u64,
+    /// 本次审查实际提供给模型（未命中排除/二进制/子模块省略）的归一化相对路径集合。
+    #[serde(default)]
+    pub provided_paths: Vec<String>,
+    /// 本次审查实际生效的完整排除规则集合（Profile 排除规则 + extra_exclusions）。
+    #[serde(default)]
+    pub effective_exclusions: Vec<String>,
+    /// 本次审查实际使用的审查规则版本 ID。
+    #[serde(default)]
+    pub review_rule_version_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2841,6 +2852,16 @@ impl Executor {
             .filter(|a| !a.is_empty() && a.len() <= 100)
             .cloned()
             .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        if repositories
+            .iter()
+            .any(|r| r.get("indexFile").is_some_and(|v| !v.is_null()))
+        {
+            return Err(collate_error(
+                "INVALID_ARGUMENT",
+                "generic.invalidArgument",
+                &[],
+            ));
+        }
         let intent = params
             .get("intent")
             .and_then(Value::as_str)
@@ -2944,6 +2965,16 @@ impl Executor {
             .filter(|a| !a.is_empty() && a.len() <= 100)
             .cloned()
             .ok_or_else(|| collate_error("INVALID_ARGUMENT", "generic.invalidArgument", &[]))?;
+        if repositories
+            .iter()
+            .any(|r| r.get("indexFile").is_some_and(|v| !v.is_null()))
+        {
+            return Err(collate_error(
+                "INVALID_ARGUMENT",
+                "generic.invalidArgument",
+                &[],
+            ));
+        }
         let intent = params
             .get("intent")
             .and_then(Value::as_str)
@@ -3617,6 +3648,9 @@ impl Executor {
                 usage: Map::new(),
                 tool_calls: 0,
                 duration_ms,
+                provided_paths: Vec::new(),
+                effective_exclusions: Vec::new(),
+                review_rule_version_id: None,
             });
         }
         self.emit_task_snapshot(&running);
@@ -3705,6 +3739,9 @@ impl Executor {
         let codebase_manifest: Vec<CodebaseManifestRepo>;
 
         if is_codebase {
+            let include_untracked = !repositories
+                .iter()
+                .any(|r| r.get("includeUntracked").and_then(Value::as_bool) == Some(false));
             created_val = self
                 .core
                 .call(
@@ -3716,7 +3753,10 @@ impl Executor {
                         "targets": repositories,
                         "intent": intent,
                         "profileId": profile.id,
-                        "policy": { "exclusions": profile.config.exclusions },
+                        "policy": {
+                            "exclusions": profile.config.exclusions,
+                            "includeUntracked": include_untracked,
+                        },
                     }),
                 )
                 .await?;
@@ -3824,6 +3864,9 @@ impl Executor {
                 let mut t = running.task.lock().unwrap_or_else(|e| e.into_inner());
                 t.snapshot_ids = Some(snap_ids.clone());
             }
+            let include_untracked = !repositories
+                .iter()
+                .any(|r| r.get("includeUntracked").and_then(Value::as_bool) == Some(false));
             created_val = self
                 .core
                 .call(
@@ -3834,7 +3877,10 @@ impl Executor {
                         "snapshotIds": snap_ids,
                         "intent": intent,
                         "profileId": profile.id,
-                        "policy": { "exclusions": profile.config.exclusions },
+                        "policy": {
+                            "exclusions": profile.config.exclusions,
+                            "includeUntracked": include_untracked,
+                        },
                     }),
                 )
                 .await?;
@@ -4273,6 +4319,42 @@ impl Executor {
         Ok((prof.id.clone(), resolved_model))
     }
 
+    /// 解析无头审查实际生效的 `(profile_id, model, effective_exclusions, review_rule_version_id)`，
+    /// 供 Hook 会话指纹与共享 PASS 缓存校验与执行期保持严格一致。
+    pub async fn resolve_review_policy_inputs(
+        &self,
+        workspace_id: Option<&str>,
+        profile_selector: Option<&str>,
+        model_override: Option<&str>,
+        extra_exclusions: &[String],
+    ) -> Result<(String, String, Vec<String>, String), AppError> {
+        let (profile_id, resolved_model) = self
+            .resolve_profile_and_model(workspace_id, profile_selector, model_override)
+            .await?;
+        let profile = self
+            .load_profile(&profile_id, Some(&resolved_model))
+            .await?;
+        let mut exclusions = profile.config.exclusions;
+        for pat in extra_exclusions {
+            if !exclusions.contains(pat) {
+                exclusions.push(pat.clone());
+            }
+        }
+        let rule_val = self
+            .core
+            .call(
+                "rules.get",
+                json!({ "repoId": Value::Null, "kind": "review" }),
+            )
+            .await?;
+        let rule_version_id = rule_val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok((profile_id, resolved_model, exclusions, rule_version_id))
+    }
+
     /// 同步无头执行一次代码审查（供 `collate review`、`collate hook`、`collate mcp` 共用）。
     /// 保证在返回前完整收口（零悬空后台子代理任务），并严格遵守 `depth`、`timeout` 与 `save_policy`。
     pub async fn run_review_headless(
@@ -4360,25 +4442,32 @@ impl Executor {
         let review_mode: ReviewMode;
         let snap_ids: Vec<String>;
 
+        let include_untracked = !req
+            .repositories
+            .iter()
+            .any(|r| r.get("includeUntracked").and_then(Value::as_bool) == Some(false));
+        let review_policy = json!({
+            "exclusions": profile.config.exclusions,
+            "includeUntracked": include_untracked,
+        });
+
         if is_codebase {
             review_mode = ReviewMode::Codebase;
             snapshots = Vec::new();
             snap_ids = Vec::new();
-            created_val = self
-                .core
-                .call(
-                    "reviews.create",
-                    json!({
-                        "reviewId": task_id,
-                        "workspaceId": req.workspace_id,
-                        "mode": "codebase",
-                        "targets": req.repositories,
-                        "intent": req.intent,
-                        "profileId": profile.id,
-                        "policy": { "exclusions": profile.config.exclusions },
-                    }),
-                )
-                .await?;
+            let mut create_params = json!({
+                "reviewId": task_id,
+                "workspaceId": req.workspace_id,
+                "mode": "codebase",
+                "targets": req.repositories,
+                "intent": req.intent,
+                "profileId": profile.id,
+                "policy": review_policy,
+            });
+            if let Some(ref allowed_repos) = req.context_repo_ids {
+                create_params["contextRepoIds"] = json!(allowed_repos);
+            }
+            created_val = self.core.call("reviews.create", create_params).await?;
             let manifest_val = created_val.get("manifest").cloned().ok_or_else(|| {
                 AppError::i18n(
                     "STORAGE_ERROR",
@@ -4437,22 +4526,37 @@ impl Executor {
             coverage = cov;
             source_payload = Value::Array(payload_vec);
             snap_ids = snapshots.iter().map(|s| s.id.clone()).collect();
-            created_val = self
-                .core
-                .call(
-                    "reviews.create",
-                    json!({
-                        "reviewId": task_id,
-                        "workspaceId": req.workspace_id,
-                        "snapshotIds": snap_ids,
-                        "intent": req.intent,
-                        "profileId": profile.id,
-                        "policy": { "exclusions": profile.config.exclusions },
-                    }),
-                )
-                .await?;
+            let mut create_params = json!({
+                "reviewId": task_id,
+                "workspaceId": req.workspace_id,
+                "snapshotIds": snap_ids,
+                "intent": req.intent,
+                "profileId": profile.id,
+                "policy": review_policy,
+            });
+            if let Some(ref allowed_repos) = req.context_repo_ids {
+                create_params["contextRepoIds"] = json!(allowed_repos);
+            }
+            created_val = self.core.call("reviews.create", create_params).await?;
             codebase_manifest = Vec::new();
         }
+        let review_rule_version_id = created_val
+            .pointer("/rule/id")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let effective_exclusions = profile.config.exclusions.clone();
+        let mut provided_paths: Vec<String> = coverage
+            .provided
+            .iter()
+            .filter_map(|item| {
+                let snap = snapshots.iter().find(|s| s.id == item.snapshot_id)?;
+                let file = snap.files.iter().find(|f| f.path_key == item.path_key)?;
+                let norm = normalize_repo_rel_path(&file.display_path);
+                (!norm.is_empty()).then_some(norm)
+            })
+            .collect();
+        provided_paths.sort();
+        provided_paths.dedup();
         let created_review_id = created_val
             .get("reviewId")
             .and_then(Value::as_str)
@@ -4671,7 +4775,7 @@ impl Executor {
                     self.finalize_failed_review(&running, err.clone()).await;
                     return Err(err);
                 }
-                let Some(outcome) = headless_out
+                let Some(mut outcome) = headless_out
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
@@ -4680,6 +4784,9 @@ impl Executor {
                     self.finalize_failed_review(&running, err.clone()).await;
                     return Err(err);
                 };
+                outcome.provided_paths = provided_paths;
+                outcome.effective_exclusions = effective_exclusions;
+                outcome.review_rule_version_id = review_rule_version_id;
                 return Ok(outcome);
             }
             dependency_vuln_table =
@@ -4959,7 +5066,7 @@ impl Executor {
             return Err(err);
         }
 
-        let Some(outcome) = headless_out
+        let Some(mut outcome) = headless_out
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
@@ -4968,6 +5075,9 @@ impl Executor {
             self.finalize_failed_review(&running, err.clone()).await;
             return Err(err);
         };
+        outcome.provided_paths = provided_paths;
+        outcome.effective_exclusions = effective_exclusions;
+        outcome.review_rule_version_id = review_rule_version_id;
         Ok(outcome)
     }
 
@@ -6176,6 +6286,9 @@ impl Executor {
                                 usage: next_usage,
                                 tool_calls: total_calls_now,
                                 duration_ms,
+                                provided_paths: Vec::new(),
+                                effective_exclusions: Vec::new(),
+                                review_rule_version_id: None,
                             });
                     }
                     self.emit_task_snapshot(&running);
@@ -10056,6 +10169,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await
@@ -10096,6 +10210,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await
@@ -10223,6 +10338,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await
@@ -10347,6 +10463,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await
@@ -10433,6 +10550,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await
@@ -10920,6 +11038,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await
@@ -11515,6 +11634,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await
@@ -12137,6 +12257,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: Some(HeadlessProgressCallback(Arc::new(move |pct, msg| {
                     progress_sink.lock().unwrap().push((pct, msg));
                 }))),
@@ -12334,6 +12455,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await
@@ -12607,6 +12729,7 @@ mod tests {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: false,
+                context_repo_ids: None,
                 on_progress: None,
             })
             .await

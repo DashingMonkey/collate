@@ -1,10 +1,12 @@
 use crate::{
     cmd_trust::is_repo_trusted,
     format::{
-        OutputFormat, render_empty_sarif, render_review_output_with_workspace, select_blocking,
+        OutputFormat, ReviewVerdict, compute_verdict, render_empty_sarif,
+        render_review_output_with_workspace, select_blocking,
     },
     hook_state::{
-        SharedPassEntry, build_file_hash_map, compute_content_hash, compute_paths_hash,
+        SharedPassEntry, build_file_hash_map, compute_content_hash_from_file_hashes,
+        compute_exclusions_hash, compute_paths_hash, filter_file_hashes_by_provided,
         record_shared_pass, scan_worktree_baseline,
     },
     runtime::{CliRuntime, canonicalize_safe_target_dir, prepare_review_specs, resolve_target_dir},
@@ -266,22 +268,20 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
             }
             matched
         };
-        let content_hash = compute_content_hash(head.as_deref(), &paths_for_hash, &baseline);
         let file_hashes = build_file_hash_map(&paths_for_hash, &baseline);
-        let paths_subset_hash = if effective_only_paths.is_empty() {
-            "*".to_string()
-        } else {
-            compute_paths_hash(&paths_for_hash)
-        };
         Some((
             common_ident.to_string(),
             head.unwrap_or_else(|| "UNBORN".to_string()),
-            content_hash,
             file_hashes,
-            paths_subset_hash,
         ))
     } else {
         None
+    };
+
+    let context_repo_ids = if target_repos.is_empty() {
+        None
+    } else {
+        Some(target_repos.iter().map(|r| r.id.clone()).collect())
     };
 
     let outcome = match runtime
@@ -306,6 +306,7 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
             existing_review_id: None,
             cancel: None,
             skip_empty_repos: prepared.skip_empty_repos,
+            context_repo_ids,
             on_progress: None,
         })
         .await
@@ -324,7 +325,9 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
                         json!({
                             "workspace": workspace_summary,
                             "scope": scope_label,
+                            "verdict": "pass",
                             "passed": true,
+                            "structuredParseFailed": false,
                             "empty": true,
                             "summary": e.message,
                             "findings": [],
@@ -351,7 +354,7 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
     };
 
     let blocking = select_blocking(&outcome, eff.fail_on, eff.min_confidence, None);
-    let parse_failed = outcome.structured.structured_parse_failed;
+    let verdict = compute_verdict(&outcome, &blocking);
     let rendered = render_review_output_with_workspace(
         format,
         &scope_label,
@@ -362,46 +365,52 @@ pub async fn run_review(args: ReviewArgs) -> i32 {
     );
     println!("{rendered}");
 
-    if parse_failed {
+    if verdict == ReviewVerdict::Inconclusive {
         eprintln!(
             "collate review: warning: structured findings could not be parsed from model output."
         );
     }
 
     // 仅当结构化解析成功、无拦截缺陷（且未在 --fail-on none 下忽略已检出缺陷）时，
-    // 使用审查前采样的工作区快照哈希写入共享 PASS 缓存，供后续 Agent Stop Hook 免重复调用大模型。
-    let should_cache_pass = !parse_failed
-        && blocking.is_empty()
+    // 仅将本次实际覆盖（coverage.provided）的冻结文件哈希写入共享 PASS 缓存，供后续 Agent Stop Hook 免重复调用大模型。
+    let should_cache_pass = verdict == ReviewVerdict::Pass
         && !(eff.fail_on == FailOnThreshold::None && !outcome.structured.findings.is_empty());
-    if should_cache_pass
-        && let Some((common_ident, head_oid, content_hash, file_hashes, paths_subset_hash)) =
-            pre_pass_basis
-    {
-        let _ = record_shared_pass(
-            &runtime.data_root,
-            &common_ident,
-            SharedPassEntry {
-                content_hash,
-                head_oid,
-                file_hashes,
-                depth: eff.mode,
-                fail_on: eff.fail_on,
-                min_confidence: eff.min_confidence,
-                profile: outcome.profile_id.clone(),
-                model: outcome.model.clone(),
-                skill: eff.skill.clone().unwrap_or_default(),
-                paths_subset_hash,
-                created_at: chrono::Utc::now().to_rfc3339(),
-            },
-        );
+    if should_cache_pass && let Some((common_ident, head_oid, raw_file_hashes)) = pre_pass_basis {
+        let covered_hashes =
+            filter_file_hashes_by_provided(&raw_file_hashes, &outcome.provided_paths);
+        if !covered_hashes.is_empty() {
+            let covered_paths: Vec<String> = covered_hashes.keys().cloned().collect();
+            let content_hash = compute_content_hash_from_file_hashes(&head_oid, &covered_hashes);
+            let paths_subset_hash = compute_paths_hash(&covered_paths);
+            let _ = record_shared_pass(
+                &runtime.data_root,
+                &common_ident,
+                SharedPassEntry {
+                    content_hash,
+                    head_oid,
+                    file_hashes: covered_hashes,
+                    depth: eff.mode,
+                    fail_on: eff.fail_on,
+                    min_confidence: eff.min_confidence,
+                    profile: outcome.profile_id.clone(),
+                    model: outcome.model.clone(),
+                    skill: eff.skill.clone().unwrap_or_default(),
+                    exclusions_hash: compute_exclusions_hash(&outcome.effective_exclusions),
+                    review_rule_version_id: outcome
+                        .review_rule_version_id
+                        .clone()
+                        .unwrap_or_default(),
+                    paths_subset_hash,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                },
+            );
+        }
     }
 
-    if parse_failed && eff.fail_on != FailOnThreshold::None {
-        3
-    } else if blocking.is_empty() {
-        0
-    } else {
-        1
+    match verdict {
+        ReviewVerdict::Inconclusive if eff.fail_on != FailOnThreshold::None => 3,
+        ReviewVerdict::Fail => 1,
+        _ => 0,
     }
 }
 

@@ -328,6 +328,7 @@ pub fn prepare_review_specs(
                     "repoId": r.id,
                     "targetKind": "repository",
                     "source": "working",
+                    "includeUntracked": include_untracked,
                     "paths": paths,
                 })
             })

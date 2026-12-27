@@ -11,11 +11,13 @@ export function ResetConfirmModal({
   busy,
   onCancel,
   onConfirm,
+  onRefresh,
 }: {
   target: ResetTarget;
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  onRefresh?: () => void;
 }) {
   const { t } = useTranslation(['workbench', 'common']);
   const ref = useRef<HTMLDialogElement>(null);
@@ -25,6 +27,7 @@ export function ResetConfirmModal({
   });
   const handleClose = () => requestClose(onCancel, () => !busy);
   const isHard = target.mode === 'hard';
+  const hasConflicts = isHard && target.untrackedConflicts.length > 0;
   return (
     <dialog
       ref={ref}
@@ -64,6 +67,30 @@ export function ResetConfirmModal({
         <p className="git-modal-note danger">
           {t(isHard ? 'workbench:gitModals.hardResetNote' : 'workbench:gitModals.softResetNote')}
         </p>
+        {hasConflicts && (
+          <>
+            <p className="git-modal-note danger">
+              {t('workbench:gitModals.hardResetConflictNote', {
+                count: target.untrackedConflicts.length,
+              })}
+            </p>
+            <ScrollArea axis="both" viewportAs="ul" viewportClassName="git-modal-path-list">
+              {target.untrackedConflicts.slice(0, 8).map((path) => (
+                <li key={path} title={path}>
+                  {path}
+                </li>
+              ))}
+            </ScrollArea>
+            {target.untrackedConflicts.length > 8 && (
+              <p className="git-modal-note warn">
+                {t('workbench:gitModals.hardResetDirtyMore', {
+                  count: target.untrackedConflicts.length - 8,
+                })}
+              </p>
+            )}
+            <p className="git-modal-note warn">{t('workbench:gitModals.hardResetConflictHint')}</p>
+          </>
+        )}
         {isHard && target.discardPaths.length > 0 && (
           <>
             <p className="git-modal-note danger">
@@ -92,14 +119,26 @@ export function ResetConfirmModal({
         <button type="button" className="btn" data-modal-safe-action disabled={busy} onClick={handleClose}>
           {t('common:actions.cancel')}
         </button>
-        <button type="button" className="btn danger" disabled={busy} onClick={onConfirm}>
-          {busy ? <span className="spinner sm" /> : <RotateCcw size={13} />}
-          {busy
-            ? t('workbench:gitModals.executing')
-            : isHard && target.discardPaths.length > 0
-              ? t('workbench:gitModals.runHardResetDirty', { count: target.discardPaths.length })
-              : t(isHard ? 'workbench:gitModals.runHardReset' : 'workbench:gitModals.runSoftReset')}
-        </button>
+        {hasConflicts && onRefresh ? (
+          <button type="button" className="btn primary" disabled={busy} onClick={onRefresh}>
+            {busy ? <span className="spinner sm" /> : <RotateCcw size={13} />}
+            {t('workbench:gitModals.refreshResetPreview')}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn danger"
+            disabled={busy || hasConflicts}
+            onClick={onConfirm}
+          >
+            {busy ? <span className="spinner sm" /> : <RotateCcw size={13} />}
+            {busy
+              ? t('workbench:gitModals.executing')
+              : isHard && target.discardPaths.length > 0
+                ? t('workbench:gitModals.runHardResetDirty', { count: target.discardPaths.length })
+                : t(isHard ? 'workbench:gitModals.runHardReset' : 'workbench:gitModals.runSoftReset')}
+          </button>
+        )}
       </footer>
     </dialog>
   );

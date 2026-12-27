@@ -137,7 +137,6 @@ import {
   registerBatchRetry,
   removeScopeTargets,
   replaceScopeTargets,
-  resetDiscardPaths,
   resolveActiveReportId,
   resolveBatchToolbarTabs,
   resolveBatchVisibleTasks,
@@ -304,7 +303,7 @@ function RepositoryChanges({
   onRemoveRepoReview: (repoId: string) => void;
   onPushFailed: (context: PushFailContext) => void;
   onPushSucceeded: (repoId: string) => void;
-  onRequestReset: (target: ResetTarget) => void;
+  onRequestReset: (repo: Repository, mode: 'soft' | 'hard') => void;
   onStagingChanged: () => void;
 }) {
   const { t } = useTranslation(['workbench', 'common']);
@@ -853,6 +852,7 @@ function RepositoryChanges({
             repoId: repository.id,
             repoName: repository.displayName,
             branchName: latest?.branchName,
+            branchRef: latest?.expected.branchRef ?? null,
             operation: result,
             headOid: latest?.expected.headOid,
             fromCommit: false,
@@ -1052,14 +1052,7 @@ function RepositoryChanges({
                     onClick={() => {
                       setMenu(false);
                       if (!status?.expected.headOid) return;
-                      onRequestReset({
-                        repoId: repository.id,
-                        repoName: repository.displayName,
-                        branchName: status.branchName || 'detached HEAD',
-                        headOid: status.expected.headOid,
-                        mode: 'soft',
-                        discardPaths: [],
-                      });
+                      onRequestReset(repository, 'soft');
                     }}
                   >
                     {t('workbench:changes.resetSoftAction')}
@@ -1070,14 +1063,7 @@ function RepositoryChanges({
                     onClick={() => {
                       setMenu(false);
                       if (!status?.expected.headOid) return;
-                      onRequestReset({
-                        repoId: repository.id,
-                        repoName: repository.displayName,
-                        branchName: status.branchName || 'detached HEAD',
-                        headOid: status.expected.headOid,
-                        mode: 'hard',
-                        discardPaths: resetDiscardPaths(status.entries),
-                      });
+                      onRequestReset(repository, 'hard');
                     }}
                   >
                     {t('workbench:changes.resetHardAction')}
@@ -2114,6 +2100,10 @@ export default function App() {
     [settledBatchByWorkspace, setSettledBatchByWorkspace] = useState<Record<string, string>>({}),
     [settledBatchIds, setSettledBatchIds] = useState<Set<string>>(() => new Set());
   const pushRetrySeqRef = useRef(0);
+  const resetSeqRef = useRef(0);
+  const resetBusyRef = useRef(false);
+  const resetTargetRef = useRef<ResetTarget | null>(resetTarget);
+  resetTargetRef.current = resetTarget;
   const panelRefreshSeqRef = useRef(0);
   /** 记录本会话主动发起的审查任务 ID，用于任务完成时准确自动打开新报告且免疫轮询竞态。 */
   const sessionReviewTasksRef = useRef<Set<string>>(new Set());
@@ -2306,7 +2296,12 @@ export default function App() {
         : current,
     );
     setRuleRepo((current) => (current && !validIds.has(current.id) ? null : current));
-    setResetTarget((current) => (current && !validIds.has(current.repoId) ? null : current));
+    if (resetTargetRef.current && !validIds.has(resetTargetRef.current.repoId)) {
+      resetSeqRef.current++;
+      resetBusyRef.current = false;
+      setResetBusy(false);
+      setResetTarget(null);
+    }
     setPushFailQueue((prev) => {
       const next = prev.filter((item) => validIds.has(item.repoId));
       return next.length === prev.length ? prev : next;
@@ -3332,6 +3327,9 @@ export default function App() {
     setRepoTreeLoading({});
     setExpandedDirRepos(new Set());
     setDirQueries({});
+    resetSeqRef.current++;
+    resetBusyRef.current = false;
+    setResetBusy(false);
     setResetTarget(null);
     setPushFailQueue([]);
     setPushModalBusy(null);
@@ -4195,10 +4193,89 @@ export default function App() {
     });
   }, []);
 
-  const handleConfirmReset = useCallback(async () => {
-    if (!resetTarget || resetBusy) return;
+  const prepareResetTarget = useCallback(
+    async (repoId: string, repoName: string, mode: 'soft' | 'hard'): Promise<ResetTarget> => {
+      const plan = await call(window.collate.git.prepareReset({ repoId, mode }));
+      return {
+        planId: plan.planId,
+        repoId: plan.repoId,
+        repoName,
+        branchName: plan.branchName || 'detached HEAD',
+        branchRef: plan.branchRef,
+        headOid: plan.headOid,
+        targetOid: plan.targetOid,
+        mode: plan.mode,
+        discardPaths: plan.discardPaths,
+        untrackedConflicts: plan.untrackedConflicts,
+      };
+    },
+    [],
+  );
+
+  const handleRequestReset = useCallback(
+    async (repository: Repository, mode: 'soft' | 'hard') => {
+      if (resetBusyRef.current) return;
+      const token = ++resetSeqRef.current;
+      const store = useApp.getState();
+      resetBusyRef.current = true;
+      setResetBusy(true);
+      store.setBusy(repository.id, true);
+      try {
+        const target = await prepareResetTarget(repository.id, repository.displayName, mode);
+        if (token !== resetSeqRef.current) return;
+        setResetTarget(target);
+      } catch (e) {
+        if (token !== resetSeqRef.current) return;
+        store.notify('error', formatAppError(e, i18n.t), {
+          title: i18n.t('workbench:changes.resetFailedTitle', { name: repository.displayName }),
+        });
+      } finally {
+        store.setBusy(repository.id, false);
+        if (token === resetSeqRef.current) {
+          resetBusyRef.current = false;
+          setResetBusy(false);
+        }
+      }
+    },
+    [prepareResetTarget],
+  );
+
+  const handleRefreshResetPlan = useCallback(async () => {
+    if (!resetTarget || resetBusyRef.current) return;
+    const token = ++resetSeqRef.current;
     const target = resetTarget;
     const store = useApp.getState();
+    resetBusyRef.current = true;
+    setResetBusy(true);
+    store.setBusy(target.repoId, true);
+    try {
+      await store.refresh(target.repoId).catch(() => {});
+      if (token !== resetSeqRef.current) return;
+      const refreshed = await prepareResetTarget(target.repoId, target.repoName, target.mode);
+      if (token !== resetSeqRef.current) return;
+      setResetTarget(refreshed);
+    } catch (e) {
+      if (token !== resetSeqRef.current) return;
+      setResetTarget(null);
+      store.notify('error', formatAppError(e, i18n.t), {
+        title: i18n.t('workbench:changes.resetFailedTitle', { name: target.repoName }),
+      });
+    } finally {
+      store.setBusy(target.repoId, false);
+      if (token === resetSeqRef.current) {
+        resetBusyRef.current = false;
+        setResetBusy(false);
+      }
+    }
+  }, [resetTarget, prepareResetTarget]);
+
+  const handleConfirmReset = useCallback(async () => {
+    if (!resetTarget || resetBusyRef.current) return;
+    if (resetTarget.mode === 'hard' && resetTarget.untrackedConflicts.length > 0) return;
+    const token = ++resetSeqRef.current;
+    const target = resetTarget;
+    const store = useApp.getState();
+    resetBusyRef.current = true;
     setResetBusy(true);
     store.setBusy(target.repoId, true);
     try {
@@ -4208,12 +4285,14 @@ export default function App() {
           operationId: crypto.randomUUID(),
           mode: target.mode,
           expectedHeadOid: target.headOid,
+          planId: target.planId,
           confirmDiscard: target.mode === 'hard' && target.discardPaths.length > 0,
           confirmDiscardCount: target.discardPaths.length,
         }),
       );
       useApp.setState((s) => ({ operations: { ...s.operations, [target.repoId]: result } }));
       await store.refresh(target.repoId).catch(() => {});
+      if (token !== resetSeqRef.current) return;
       if (result.state === 'completed') {
         setResetTarget(null);
         clearPushFailForRepo(target.repoId);
@@ -4226,15 +4305,19 @@ export default function App() {
             : i18n.t('workbench:changes.resetSoftDone', { short }),
         );
       } else {
-        if (result.error?.code === 'WORKTREE_DIRTY') {
-          // 打开弹窗时的状态快照已过期：留在弹窗里，用刷新后的清单让用户再次确认。
-          const fresh = useApp.getState().statuses[target.repoId];
-          if (fresh) {
-            setResetTarget({
-              ...target,
-              headOid: fresh.expected.headOid ?? target.headOid,
-              discardPaths: resetDiscardPaths(fresh.entries),
-            });
+        if (
+          result.error?.code === 'WORKTREE_DIRTY' ||
+          result.error?.code === 'STATE_CHANGED' ||
+          result.error?.code === 'UNTRACKED_CONFLICT'
+        ) {
+          // 预览与执行之间分支、改动集合或本地未跟踪冲突发生变化：向后端重新生成计划并留在弹窗内重新确认。
+          try {
+            const refreshed = await prepareResetTarget(target.repoId, target.repoName, target.mode);
+            if (token !== resetSeqRef.current) return;
+            setResetTarget(refreshed);
+          } catch {
+            if (token !== resetSeqRef.current) return;
+            setResetTarget(null);
           }
           store.notify(
             'error',
@@ -4257,13 +4340,17 @@ export default function App() {
         );
       }
     } catch (e) {
+      if (token !== resetSeqRef.current) return;
       store.setError(e);
       setResetTarget(null);
     } finally {
-      setResetBusy(false);
       store.setBusy(target.repoId, false);
+      if (token === resetSeqRef.current) {
+        resetBusyRef.current = false;
+        setResetBusy(false);
+      }
     }
-  }, [resetTarget, resetBusy, clearPushFailForRepo, returnToStagedReady]);
+  }, [resetTarget, clearPushFailForRepo, returnToStagedReady, prepareResetTarget]);
 
   const handlePushModalRetry = useCallback(async () => {
     if (!activePushFail || pushModalBusy) return;
@@ -4302,6 +4389,7 @@ export default function App() {
                   repoId: current.repoId,
                   repoName: current.repoName,
                   branchName: refreshed?.branchName ?? current.branchName,
+                  branchRef: refreshed ? refreshed.expected.branchRef : current.branchRef,
                   operation: next,
                   headOid: current.commitOid ?? refreshed?.expected.headOid,
                   redoMessage: current.redoMessage,
@@ -4336,6 +4424,7 @@ export default function App() {
           operationId: crypto.randomUUID(),
           mode: 'soft',
           expectedHeadOid: targetOid,
+          expectedBranchRef: current.branchRef,
         }),
       );
       useApp.setState((s) => ({ operations: { ...s.operations, [current.repoId]: result } }));
@@ -4416,6 +4505,7 @@ export default function App() {
                   repoId: operation.repoId,
                   repoName: repoName(operation.repoId),
                   branchName: latest?.branchName,
+                  branchRef: latest?.expected.branchRef ?? null,
                   operation,
                   headOid: latest?.expected.headOid,
                   redoMessage: submittedTexts.get(operation.repoId),
@@ -6035,7 +6125,7 @@ export default function App() {
                       onRemoveRepoReview={removeReviewRepo}
                       onPushFailed={enqueuePushFail}
                       onPushSucceeded={clearPushFailForRepo}
-                      onRequestReset={setResetTarget}
+                      onRequestReset={(repo, mode) => void handleRequestReset(repo, mode)}
                       onStagingChanged={handleStagingChanged}
                     />
                   ))}
@@ -6905,8 +6995,14 @@ export default function App() {
         <ResetConfirmModal
           target={resetTarget}
           busy={resetBusy}
-          onCancel={() => setResetTarget(null)}
+          onCancel={() => {
+            resetSeqRef.current++;
+            resetBusyRef.current = false;
+            setResetBusy(false);
+            setResetTarget(null);
+          }}
           onConfirm={() => void handleConfirmReset()}
+          onRefresh={() => void handleRefreshResetPlan()}
         />
       )}
       {activePushFail && (

@@ -2114,16 +2114,21 @@ export function buildExplorerGitDecorations(
 }
 
 export interface ResetTarget {
+  planId: string;
   repoId: string;
   repoName: string;
   branchName: string;
+  branchRef: string | null;
   headOid: string;
+  targetOid: string;
   mode: 'soft' | 'hard';
   /** Hard Reset 会一并丢弃的已跟踪改动；Soft Reset 为空。 */
   discardPaths: string[];
+  /** 与目标提交路径冲突的本地未跟踪/被忽略文件或目录；非空时默认中止 Hard Reset。 */
+  untrackedConflicts: string[];
 }
 
-/** Hard Reset 会丢弃的已跟踪改动（未跟踪文件不受影响）。 */
+/** 从状态列表中筛选已跟踪改动路径（供单测与辅助展示；实际重置前以 Core `git.prepareReset` 计划为准）。 */
 export function resetDiscardPaths(entries: RepositoryStatus['entries']): string[] {
   return entries.filter((entry) => entry.indexStatus !== '?').map((entry) => entry.displayPath);
 }
@@ -2132,6 +2137,7 @@ export interface PushFailContext {
   repoId: string;
   repoName: string;
   branchName: string;
+  branchRef: string | null;
   operation: GitOperation;
   commitOid: string | null;
   redoMessage: string | null;
@@ -2153,6 +2159,7 @@ export function buildPushFailContext(params: {
   repoId: string;
   repoName: string;
   branchName?: string | null;
+  branchRef?: string | null;
   operation: GitOperation;
   headOid?: string | null;
   redoMessage?: string | null;
@@ -2160,6 +2167,12 @@ export function buildPushFailContext(params: {
   aheadCount?: number | null;
 }): PushFailContext {
   const branchName = params.branchName || 'detached HEAD';
+  const branchRef =
+    params.branchRef !== undefined
+      ? params.branchRef
+      : branchName && branchName !== 'detached HEAD'
+        ? `refs/heads/${branchName}`
+        : null;
   const noUpstream = params.operation.error?.code === 'UPSTREAM_REQUIRED';
   const upstreamCommand =
     noUpstream && branchName && branchName !== 'detached HEAD' ? `git push -u origin ${branchName}` : null;
@@ -2167,6 +2180,7 @@ export function buildPushFailContext(params: {
     repoId: params.repoId,
     repoName: params.repoName,
     branchName,
+    branchRef,
     operation: params.operation,
     commitOid: params.fromCommit ? (params.operation.actualCommitOid ?? params.headOid ?? null) : null,
     redoMessage: params.redoMessage?.trim() ? params.redoMessage : null,

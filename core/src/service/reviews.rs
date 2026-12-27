@@ -275,19 +275,22 @@ impl Service {
         repo: &str,
         source: &str,
         tree_oid: Option<&str>,
+        include_untracked: bool,
     ) -> Result<Vec<Vec<u8>>> {
         let root = Git::paths(&self.store, repo)?.root;
         let mut paths: Vec<Vec<u8>> = if source == "working" {
-            let bytes = self.git()?.bytes(
-                &root,
+            let ls_args: &[&str] = if include_untracked {
                 &[
                     "ls-files",
                     "--cached",
                     "--others",
                     "--exclude-standard",
                     "-z",
-                ],
-            )?;
+                ]
+            } else {
+                &["ls-files", "--cached", "-z"]
+            };
+            let bytes = self.git()?.bytes(&root, ls_args)?;
             let deleted_bytes = self.git()?.bytes(&root, &["ls-files", "--deleted", "-z"])?;
             let deleted: HashSet<&[u8]> = deleted_bytes
                 .split(|b| *b == 0)
@@ -384,7 +387,7 @@ impl Service {
             } else {
                 None
             };
-            let listed = self.list_repo_paths(repo, source, tree_oid.as_deref())?;
+            let listed = self.list_repo_paths(repo, source, tree_oid.as_deref(), true)?;
             (head_oid, listed, false)
         };
         let mut total_files = 0u32;
@@ -470,6 +473,20 @@ impl Service {
                         }
                         None => None,
                     };
+                let allowed_context_repo_ids: Option<HashSet<String>> = match p.get("contextRepoIds")
+                {
+                    None | Some(Value::Null) => None,
+                    Some(_) => {
+                        let ids = strings(p, "contextRepoIds")?;
+                        if ids.is_empty() {
+                            return Err(invalid("contextRepoIds"));
+                        }
+                        Some(ids.into_iter().collect())
+                    }
+                };
+                let policy_include_untracked = p["policy"]["includeUntracked"]
+                    .as_bool()
+                    .unwrap_or(true);
                 if optional_string(p, "mode") == Some("codebase") {
                     let targets = p["targets"]
                         .as_array()
@@ -494,6 +511,19 @@ impl Service {
                         if !seen.insert(repo_id) {
                             return Err(invalid_i18n("snapshot.duplicateRepo", "重复仓库"));
                         }
+                        if let Some(ref allowed) = allowed_context_repo_ids
+                            && !allowed.contains(repo_id)
+                        {
+                            return Err(AppError::i18n(
+                                "FORBIDDEN_PATH",
+                                "reviews.repoOutOfScope",
+                                "模型不能访问任务范围外的仓库",
+                            ));
+                        }
+                        let target_include_untracked = target
+                            .get("includeUntracked")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(policy_include_untracked);
                         let target_kind =
                             optional_string(target, "targetKind").unwrap_or("repository");
                         if !["repository", "workspace"].contains(&target_kind) {
@@ -572,8 +602,12 @@ impl Service {
                                     )
                                     .with_params([("repo", descriptor.display_name.clone())]));
                             }
-                            let listed =
-                                self.list_repo_paths(repo_id, source, tree_oid.as_deref())?;
+                            let listed = self.list_repo_paths(
+                                repo_id,
+                                source,
+                                tree_oid.as_deref(),
+                                target_include_untracked,
+                            )?;
                             (
                                 descriptor.display_name.clone(),
                                 head_oid,
@@ -640,6 +674,7 @@ impl Service {
                             "name": display_name,
                             "targetKind": target_kind,
                             "source": source,
+                            "includeUntracked": target_include_untracked,
                             "headOid": head_oid,
                             "treeOid": tree_oid,
                             "paths": prefixes,
@@ -718,8 +753,32 @@ impl Service {
                     _ => "staged",
                 };
                 let git = self.git()?;
+                let ws_repos = self.repositories(ws)?;
+                if let Some(ref allowed) = allowed_context_repo_ids {
+                    let ws_repo_ids: HashSet<&str> =
+                        ws_repos.iter().map(|r| r.id.as_str()).collect();
+                    if allowed.iter().any(|rid| !ws_repo_ids.contains(rid.as_str())) {
+                        return Err(AppError::i18n(
+                            "FORBIDDEN_PATH",
+                            "snapshot.repoNotInWorkspace",
+                            "仓库不属于当前工作空间",
+                        ));
+                    }
+                    if snaps.iter().any(|s| !allowed.contains(&s.repo_id)) {
+                        return Err(AppError::i18n(
+                            "FORBIDDEN_PATH",
+                            "reviews.repoOutOfScope",
+                            "模型不能访问任务范围外的仓库",
+                        ));
+                    }
+                }
                 let mut context_repos = Vec::new();
-                for repo in self.repositories(ws)? {
+                for repo in ws_repos {
+                    if let Some(ref allowed) = allowed_context_repo_ids
+                        && !allowed.contains(&repo.id)
+                    {
+                        continue;
+                    }
                     let (tree_oid, tree_source, head_oid) = if let Some(snap) =
                         snaps.iter().find(|s| s.repo_id == repo.id)
                     {
@@ -1655,6 +1714,22 @@ impl Service {
                     self.git()?
                         .tree_file(&self.store, &root, tree, path_bytes)?
                 } else {
+                    if scope["targetKind"].as_str() != Some("workspace")
+                        && fs::symlink_metadata(root.join(os(path_bytes))).is_ok()
+                    {
+                        let include_untracked = scope_include_untracked(&fake_task, scope);
+                        if !self.git()?.is_working_path_eligible(
+                            &root,
+                            path_bytes,
+                            include_untracked,
+                        )? {
+                            return Err(AppError::i18n(
+                                "EXCLUDED_CONTENT",
+                                "reviews.fileExcludedByPolicy",
+                                "文件被本次任务的发送规则排除",
+                            ));
+                        }
+                    }
                     self.read_working(&root, path_bytes)?
                 };
                 if scope["targetKind"].as_str() == Some("workspace") && content.mode == "120000" {
@@ -1698,10 +1773,12 @@ impl Service {
     fn context_paths(
         &self,
         repo: &str,
+        task: &Value,
         scope: &Value,
         source: &str,
         extra_prefix: Option<&str>,
     ) -> Result<(Vec<Vec<u8>>, bool)> {
+        let include_untracked = scope_include_untracked(task, scope);
         let scope_prefixes = scope_dir_prefixes(scope);
         let (mut paths, truncated) = if scope["targetKind"].as_str() == Some("workspace") {
             let ws_root = self.workspace_root(repo)?;
@@ -1737,7 +1814,10 @@ impl Service {
             } else {
                 Some(string(scope, "treeOid")?)
             };
-            (self.list_repo_paths(repo, source, tree_oid)?, false)
+            (
+                self.list_repo_paths(repo, source, tree_oid, include_untracked)?,
+                false,
+            )
         };
         if !scope_prefixes.is_empty() {
             paths.retain(|p| path_matches_prefixes(p, &scope_prefixes));
@@ -1805,7 +1885,7 @@ impl Service {
         let extra_prefix = normalize_optional_prefix(optional_string(p, "prefix"))?;
         if method == "context.list" {
             let (mut paths, paths_truncated) =
-                self.context_paths(repo, &scope, source, extra_prefix.as_deref())?;
+                self.context_paths(repo, &task, &scope, source, extra_prefix.as_deref())?;
             if let Some(ref pref) = extra_prefix {
                 let single = vec![pref.clone()];
                 paths.retain(|item| path_matches_prefixes(item, &single));
@@ -1935,7 +2015,8 @@ impl Service {
             }
 
             let scope_prefixes = scope_dir_prefixes(&scope);
-            let (mut paths, paths_truncated) = self.context_paths(repo, &scope, source, None)?;
+            let (mut paths, paths_truncated) =
+                self.context_paths(repo, &task, &scope, source, None)?;
             paths.retain(|item| {
                 safe_relative(item).is_ok()
                     && is_supported_lockfile_path(item)
@@ -2339,7 +2420,7 @@ impl Service {
                 const WORKING_SEARCH_MAX_FILES: usize = 5_000;
                 const WORKING_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
                 let (mut paths, paths_truncated) =
-                    self.context_paths(repo, &scope, source, extra_prefix.as_deref())?;
+                    self.context_paths(repo, &task, &scope, source, extra_prefix.as_deref())?;
                 if let Some(ref pref) = extra_prefix {
                     let single = vec![pref.clone()];
                     paths.retain(|item| path_matches_prefixes(item, &single));
@@ -2508,6 +2589,23 @@ impl Service {
             (hash, mode, bytes)
         } else {
             let root = self.resolve_scope_root(scope, repo)?;
+            if source == "working"
+                && scope["targetKind"].as_str() != Some("workspace")
+                && safe_relative(&path).is_ok()
+                && fs::symlink_metadata(root.join(os(&path))).is_ok()
+            {
+                let include_untracked = scope_include_untracked(task, scope);
+                if !self
+                    .git()?
+                    .is_working_path_eligible(&root, &path, include_untracked)?
+                {
+                    return Err(AppError::i18n(
+                        "EXCLUDED_CONTENT",
+                        "reviews.fileExcludedByPolicy",
+                        "文件被本次任务的发送规则排除",
+                    ));
+                }
+            }
             let stored = if source == "working" {
                 Git::working_file_persisted(&self.store, &root, &path)?
             } else {
@@ -2704,6 +2802,23 @@ impl Service {
             return Ok(content);
         }
         let root = self.resolve_scope_root(scope, repo)?;
+        if source == "working"
+            && scope["targetKind"].as_str() != Some("workspace")
+            && safe_relative(&path).is_ok()
+            && fs::symlink_metadata(root.join(os(&path))).is_ok()
+        {
+            let include_untracked = scope_include_untracked(task, scope);
+            if !self
+                .git()?
+                .is_working_path_eligible(&root, &path, include_untracked)?
+            {
+                return Err(AppError::i18n(
+                    "EXCLUDED_CONTENT",
+                    "reviews.fileExcludedByPolicy",
+                    "文件被本次任务的发送规则排除",
+                ));
+            }
+        }
         let mut content = if source == "working" {
             self.read_working(&root, &path)?
         } else {
@@ -3855,6 +3970,17 @@ fn path_matches_prefixes(path: &[u8], prefixes: &[String]) -> bool {
     }
     let norm = String::from_utf8_lossy(path).replace('\\', "/");
     prefixes.iter().any(|p| rel_matches_prefix(&norm, p))
+}
+
+fn scope_include_untracked(task: &Value, scope: &Value) -> bool {
+    scope
+        .get("includeUntracked")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            task.pointer("/context/policy/includeUntracked")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true)
 }
 
 fn excluded(task: &Value, path: &[u8]) -> bool {

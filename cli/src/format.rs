@@ -9,6 +9,42 @@ pub const MAX_HOOK_FEEDBACK_BYTES: usize = 12 * 1024;
 pub const MAX_HOOK_FEEDBACK_FINDINGS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    Pass,
+    Fail,
+    Inconclusive,
+}
+
+impl ReviewVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    pub fn text_label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Inconclusive => "INCONCLUSIVE",
+        }
+    }
+}
+
+/// 统一计算审查结论：解析失败优先判定为不可判定（Inconclusive），其次按阻断列表区分 PASS / FAIL。
+pub fn compute_verdict(outcome: &HeadlessReviewOutcome, blocking: &[&Finding]) -> ReviewVerdict {
+    if outcome.structured.structured_parse_failed {
+        ReviewVerdict::Inconclusive
+    } else if blocking.is_empty() {
+        ReviewVerdict::Pass
+    } else {
+        ReviewVerdict::Fail
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Text,
     PromptOnly,
@@ -65,7 +101,8 @@ fn render_text(
     workspace: Option<&Value>,
 ) -> String {
     let c = &outcome.structured.severity_counts;
-    let status = if blocking.is_empty() { "PASS" } else { "FAIL" };
+    let verdict = compute_verdict(outcome, blocking);
+    let status = verdict.text_label();
     let mut lines = Vec::new();
     lines.push(format!(
         "Collate Review [{status}] (scope={scope}, mode={}, model={}, {:.1}s)",
@@ -96,6 +133,13 @@ fn render_text(
         c.low,
         blocking.len()
     ));
+    if verdict == ReviewVerdict::Inconclusive {
+        lines.push(String::new());
+        lines.push(
+            "Structured findings could not be parsed from model output; result is inconclusive."
+                .to_string(),
+        );
+    }
     if !outcome.structured.summary.is_empty() {
         lines.push(String::new());
         lines.push(outcome.structured.summary.clone());
@@ -125,6 +169,10 @@ fn render_text(
 
 /// CodeRabbit 风格低 Token 文本格式，专为外部 AI Agent 消费。
 fn render_prompt_only(outcome: &HeadlessReviewOutcome, blocking: &[&Finding]) -> String {
+    if compute_verdict(outcome, blocking) == ReviewVerdict::Inconclusive {
+        return "Collate review: INCONCLUSIVE (structured findings could not be parsed from model output)."
+            .to_string();
+    }
     let items: Vec<&Finding> = if !blocking.is_empty() {
         blocking.to_vec()
     } else {
@@ -163,6 +211,7 @@ fn render_json(
     blocking: &[&Finding],
     workspace: Option<&Value>,
 ) -> String {
+    let verdict = compute_verdict(outcome, blocking);
     let mut payload = json!({
         "reviewId": outcome.review_id,
         "reportId": outcome.report_id,
@@ -170,7 +219,8 @@ fn render_json(
         "mode": outcome.depth.as_str(),
         "profileId": outcome.profile_id,
         "model": outcome.model,
-        "passed": blocking.is_empty() && !outcome.structured.structured_parse_failed,
+        "verdict": verdict.as_str(),
+        "passed": verdict == ReviewVerdict::Pass,
         "summary": outcome.structured.summary,
         "severityCounts": outcome.structured.severity_counts,
         "structuredParseFailed": outcome.structured.structured_parse_failed,
@@ -245,6 +295,21 @@ fn render_sarif(outcome: &HeadlessReviewOutcome) -> String {
             })
         })
         .collect();
+    let invocations = if outcome.structured.structured_parse_failed {
+        json!([{
+            "executionSuccessful": false,
+            "toolExecutionNotifications": [{
+                "level": "error",
+                "message": {
+                    "text": "Structured findings could not be parsed from model output; review result is inconclusive."
+                }
+            }]
+        }])
+    } else {
+        json!([{
+            "executionSuccessful": true
+        }])
+    };
     let doc = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -255,6 +320,7 @@ fn render_sarif(outcome: &HeadlessReviewOutcome) -> String {
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             },
+            "invocations": invocations,
             "results": results,
         }]
     });
@@ -401,6 +467,9 @@ mod tests {
             usage: serde_json::Map::new(),
             tool_calls: 1,
             duration_ms: 1200,
+            provided_paths: Vec::new(),
+            effective_exclusions: Vec::new(),
+            review_rule_version_id: None,
         }
     }
 
@@ -481,5 +550,78 @@ mod tests {
                 .contains("</collate_review_findings>")
         );
         assert_eq!(mixed.matches("<\\/collate_review_findings>").count(), 2);
+    }
+
+    #[test]
+    fn parse_failure_renders_inconclusive_consistently_across_text_prompt_only_and_json() {
+        let mut out = sample_outcome();
+        out.structured = StructuredReview::parse_failed();
+
+        assert_eq!(compute_verdict(&out, &[]), ReviewVerdict::Inconclusive);
+
+        let text = render_review_output(OutputFormat::Text, "uncommitted", &out, &[], Locale::En);
+        assert!(text.contains("Collate Review [INCONCLUSIVE]"), "{text}");
+        assert!(!text.contains("[PASS]"), "{text}");
+        assert!(text.to_ascii_lowercase().contains("inconclusive"), "{text}");
+
+        let prompt_only =
+            render_review_output(OutputFormat::PromptOnly, "uncommitted", &out, &[], Locale::En);
+        assert!(prompt_only.contains("INCONCLUSIVE"), "{prompt_only}");
+        assert!(
+            !prompt_only.contains("no actionable findings"),
+            "{prompt_only}"
+        );
+
+        let j: Value = serde_json::from_str(&render_review_output(
+            OutputFormat::Json,
+            "uncommitted",
+            &out,
+            &[],
+            Locale::En,
+        ))
+        .unwrap();
+        assert_eq!(j["verdict"], "inconclusive");
+        assert_eq!(j["passed"], false);
+        assert_eq!(j["structuredParseFailed"], true);
+
+        let sarif_fail: Value = serde_json::from_str(&render_review_output(
+            OutputFormat::Sarif,
+            "uncommitted",
+            &out,
+            &[],
+            Locale::En,
+        ))
+        .unwrap();
+        assert_eq!(
+            sarif_fail["runs"][0]["invocations"][0]["executionSuccessful"],
+            false
+        );
+        assert_eq!(
+            sarif_fail["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 正常无阻断问题仍为 PASS。
+        out.structured = StructuredReview::from_parts("All good".into(), Vec::new());
+        assert_eq!(compute_verdict(&out, &[]), ReviewVerdict::Pass);
+        let pass_text =
+            render_review_output(OutputFormat::Text, "uncommitted", &out, &[], Locale::En);
+        assert!(pass_text.contains("Collate Review [PASS]"), "{pass_text}");
+        let pass_prompt =
+            render_review_output(OutputFormat::PromptOnly, "uncommitted", &out, &[], Locale::En);
+        assert_eq!(pass_prompt, "Collate review: no actionable findings.");
+        let pass_json: Value = serde_json::from_str(&render_review_output(
+            OutputFormat::Json,
+            "uncommitted",
+            &out,
+            &[],
+            Locale::En,
+        ))
+        .unwrap();
+        assert_eq!(pass_json["verdict"], "pass");
+        assert_eq!(pass_json["passed"], true);
     }
 }

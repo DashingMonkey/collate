@@ -6799,3 +6799,869 @@ fn context_git_history_tools_enforce_exclusions_ancestry_and_workspace_boundarie
         Some("reviews.workspaceNoGitHistory")
     );
 }
+
+#[test]
+fn reset_hard_aborts_on_untracked_ignored_and_dir_file_conflicts_preserving_local_data() {
+    let mut f = Fixture::new(true);
+
+    // 1. 同名未跟踪文件冲突：父提交含 original.txt，HEAD 删除它，磁盘新建未跟踪 original.txt。
+    fs::write(f.repo.join("original.txt"), "v1\n").unwrap();
+    git(&f.repo, &["add", "original.txt"]);
+    git(&f.repo, &["commit", "-m", "add original"]);
+    let parent_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    git(&f.repo, &["rm", "original.txt"]);
+    git(&f.repo, &["commit", "-m", "delete original"]);
+    let head_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    fs::write(f.repo.join("original.txt"), "local-only\n").unwrap();
+
+    let plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(plan["untrackedConflicts"], json!(["original.txt"]));
+
+    // 带 planId 与不带 planId 调用都必须中止并保留本地文件内容。
+    let aborted = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_oid,
+            "planId": plan["planId"],
+        }),
+    );
+    assert_eq!(aborted["state"], "failed", "{aborted}");
+    assert_eq!(aborted["error"]["code"], "UNTRACKED_CONFLICT");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), head_oid);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("original.txt")).unwrap(),
+        "local-only\n"
+    );
+
+    let aborted_legacy = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_oid,
+        }),
+    );
+    assert_eq!(aborted_legacy["state"], "failed", "{aborted_legacy}");
+    assert_eq!(aborted_legacy["error"]["code"], "UNTRACKED_CONFLICT");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("original.txt")).unwrap(),
+        "local-only\n"
+    );
+
+    // 2. 被 .gitignore 忽略的同名文件冲突：同样必须中止并保留本地内容。
+    fs::write(f.repo.join(".gitignore"), "original.txt\n").unwrap();
+    git(&f.repo, &["add", ".gitignore"]);
+    git(&f.repo, &["commit", "-m", "ignore original"]);
+    // 再删一次 tracked_ignored.txt 以确保父提交有它且 HEAD 无它，同时受 .gitignore 忽略。
+    fs::write(f.repo.join("ignored.local"), "committed-v1\n").unwrap();
+    git(&f.repo, &["add", "-f", "ignored.local"]);
+    git(&f.repo, &["commit", "-m", "add ignored.local"]);
+    fs::write(f.repo.join(".gitignore"), "original.txt\nignored.local\n").unwrap();
+    git(&f.repo, &["rm", "ignored.local"]);
+    git(&f.repo, &["add", ".gitignore"]);
+    git(&f.repo, &["commit", "-m", "remove and ignore ignored.local"]);
+    let ign_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    fs::write(f.repo.join("ignored.local"), "local-ignored-secret\n").unwrap();
+
+    let ign_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert!(
+        ign_plan["untrackedConflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "ignored.local"),
+        "{ign_plan}"
+    );
+    let ign_aborted = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": ign_head,
+            "planId": ign_plan["planId"],
+        }),
+    );
+    assert_eq!(ign_aborted["error"]["code"], "UNTRACKED_CONFLICT");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("ignored.local")).unwrap(),
+        "local-ignored-secret\n"
+    );
+    fs::remove_file(f.repo.join("ignored.local")).unwrap();
+
+    // 3. 目录变文件冲突：目标提交有 sub/keep.txt（需要目录 sub/），磁盘存在未跟踪普通文件 sub。
+    fs::create_dir_all(f.repo.join("sub")).unwrap();
+    fs::write(f.repo.join("sub/keep.txt"), "keep\n").unwrap();
+    git(&f.repo, &["add", "sub/keep.txt"]);
+    git(&f.repo, &["commit", "-m", "add sub/keep.txt"]);
+    git(&f.repo, &["rm", "-r", "sub"]);
+    git(&f.repo, &["commit", "-m", "rm sub"]);
+    let dir_vs_file_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    fs::write(f.repo.join("sub"), "local-file-blocking-dir\n").unwrap();
+
+    let df_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert!(
+        df_plan["untrackedConflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "sub"),
+        "{df_plan}"
+    );
+    let df_aborted = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": dir_vs_file_head,
+            "planId": df_plan["planId"],
+        }),
+    );
+    assert_eq!(df_aborted["error"]["code"], "UNTRACKED_CONFLICT");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("sub")).unwrap(),
+        "local-file-blocking-dir\n"
+    );
+    fs::remove_file(f.repo.join("sub")).unwrap();
+
+    // 4. 文件变目录冲突（含已跟踪目录内夹带未跟踪文件）：目标提交有文件 slot，HEAD 改为目录 slot/tracked.txt，
+    //    且磁盘 slot/ 内存在未跟踪文件 slot/local_note.txt。
+    fs::write(f.repo.join("slot"), "slot-as-file\n").unwrap();
+    git(&f.repo, &["add", "slot"]);
+    git(&f.repo, &["commit", "-m", "add slot file"]);
+    let slot_parent = git(&f.repo, &["rev-parse", "HEAD"]);
+    git(&f.repo, &["rm", "slot"]);
+    fs::create_dir_all(f.repo.join("slot")).unwrap();
+    fs::write(f.repo.join("slot/tracked.txt"), "tracked-child\n").unwrap();
+    git(&f.repo, &["add", "slot/tracked.txt"]);
+    git(&f.repo, &["commit", "-m", "replace slot file with dir"]);
+    let slot_head = git(&f.repo, &["rev-parse", "HEAD"]);
+    fs::write(f.repo.join("slot/local_note.txt"), "do-not-delete\n").unwrap();
+
+    let fd_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert!(
+        fd_plan["untrackedConflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "slot/local_note.txt"),
+        "{fd_plan}"
+    );
+    let fd_aborted = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": slot_head,
+            "planId": fd_plan["planId"],
+        }),
+    );
+    assert_eq!(fd_aborted["error"]["code"], "UNTRACKED_CONFLICT");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("slot/local_note.txt")).unwrap(),
+        "do-not-delete\n"
+    );
+
+    // 移走冲突文件后，重新预览应无冲突且 Hard Reset 正常成功。
+    fs::remove_file(f.repo.join("slot/local_note.txt")).unwrap();
+    let clean_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(clean_plan["untrackedConflicts"], json!([]));
+    assert_eq!(clean_plan["targetOid"], slot_parent);
+    let ok_op = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": slot_head,
+            "planId": clean_plan["planId"],
+        }),
+    );
+    assert_eq!(ok_op["state"], "completed", "{ok_op}");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), slot_parent);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("slot")).unwrap(),
+        "slot-as-file\n"
+    );
+    assert_ne!(parent_oid, slot_parent);
+}
+
+#[test]
+fn reset_plan_rejects_swapped_file_same_count_reedit_same_oid_branch_switch_and_replay() {
+    let mut f = Fixture::new(true);
+    fs::write(f.repo.join("a.txt"), "a1\n").unwrap();
+    fs::write(f.repo.join("b.txt"), "b1\n").unwrap();
+    git(&f.repo, &["add", "a.txt", "b.txt"]);
+    git(&f.repo, &["commit", "-m", "add a and b"]);
+    let parent_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    fs::write(f.repo.join("a.txt"), "a2\n").unwrap();
+    git(&f.repo, &["add", "a.txt"]);
+    git(&f.repo, &["commit", "-m", "update a"]);
+    let head_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    // 1. 同数换文件：弹窗看到丢弃 a.txt（1 个），确认前恢复 a.txt 并修改 b.txt（仍为 1 个）。
+    fs::write(f.repo.join("a.txt"), "a3\n").unwrap();
+    let plan_swap = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(plan_swap["discardPaths"], json!(["a.txt"]));
+
+    git(&f.repo, &["checkout", "--", "a.txt"]);
+    fs::write(f.repo.join("b.txt"), "b_modified_later\n").unwrap();
+    let swap_res = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_oid,
+            "planId": plan_swap["planId"],
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(swap_res["state"], "failed", "{swap_res}");
+    assert_eq!(swap_res["error"]["code"], "STATE_CHANGED");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), head_oid);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("b.txt")).unwrap(),
+        "b_modified_later\n"
+    );
+
+    // 计划是一次性的：即使改回原样，复旧 planId 也必须失败。
+    git(&f.repo, &["checkout", "--", "b.txt"]);
+    fs::write(f.repo.join("a.txt"), "a3\n").unwrap();
+    let replay_res = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_oid,
+            "planId": plan_swap["planId"],
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(replay_res["state"], "failed", "{replay_res}");
+    assert_eq!(replay_res["error"]["code"], "STATE_CHANGED");
+    assert_eq!(
+        replay_res["error"]["i18nKey"].as_str(),
+        Some("git.resetPlanExpired")
+    );
+
+    // 2. 同路径再次编辑（同长度 3 字节 "a3\n" -> "a4\n"）：必须识别内容变化并拒绝。
+    let plan_reedit = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    fs::write(f.repo.join("a.txt"), "a4\n").unwrap();
+    let reedit_res = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_oid,
+            "planId": plan_reedit["planId"],
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(reedit_res["state"], "failed", "{reedit_res}");
+    assert_eq!(reedit_res["error"]["code"], "STATE_CHANGED");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), head_oid);
+    assert_eq!(fs::read_to_string(f.repo.join("a.txt")).unwrap(), "a4\n");
+
+    // 3. 同 OID 切分支：创建指向同一提交的 sibling 分支，在主分支准备计划后切换到 sibling，必须拒绝写入。
+    let main_branch = git(&f.repo, &["symbolic-ref", "--short", "HEAD"]);
+    git(&f.repo, &["branch", "same-oid-branch"]);
+    let plan_branch = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    git(&f.repo, &["checkout", "same-oid-branch"]);
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), head_oid);
+
+    let branch_res = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_oid,
+            "planId": plan_branch["planId"],
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(branch_res["state"], "failed", "{branch_res}");
+    assert_eq!(branch_res["error"]["code"], "STATE_CHANGED");
+    assert_eq!(git(&f.repo, &["rev-parse", "same-oid-branch"]), head_oid);
+    assert_eq!(git(&f.repo, &["rev-parse", &main_branch]), head_oid);
+    assert_eq!(fs::read_to_string(f.repo.join("a.txt")).unwrap(), "a4\n");
+
+    // 4. 切回主分支并用新计划确认执行：成功回退，且同 operationId + 同 planId 幂等重放仍返回原结果不误报过期。
+    git(&f.repo, &["checkout", &main_branch]);
+
+    // 显式传入空字符串或非字符串 planId 必须报错 INVALID_ARGUMENT，绝不静默降级为无计划模式。
+    let empty_plan_err = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_oid,
+            "planId": "",
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(empty_plan_err["state"], "failed", "{empty_plan_err}");
+    assert_eq!(empty_plan_err["error"]["code"], "INVALID_ARGUMENT");
+
+    let fresh_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    let ok_params = json!({
+        "repoId": f.rid,
+        "operationId": id(),
+        "mode": "hard",
+        "expectedHeadOid": head_oid,
+        "planId": fresh_plan["planId"],
+        "confirmDiscard": true,
+        "confirmDiscardCount": 1,
+    });
+    let ok_res = f.call("git.reset", ok_params.clone());
+    assert_eq!(ok_res["state"], "completed", "{ok_res}");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), parent_oid);
+    assert_eq!(fs::read_to_string(f.repo.join("a.txt")).unwrap(), "a1\n");
+    // 相同 operationId + 相同 planId 重放必须幂等返回原完成记录，绝不重复消费计划或继续回退。
+    assert_eq!(f.call("git.reset", ok_params), ok_res);
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), parent_oid);
+}
+
+#[test]
+fn reset_hard_handles_case_insensitive_conflicts_and_case_only_renames_accurately() {
+    let mut f = Fixture::new(true);
+    // 实测当前临时目录所在文件系统是否大小写不敏感。
+    fs::write(f.repo.join("__case_probe_a__"), "x").unwrap();
+    let fs_is_case_insensitive = f.repo.join("__CASE_PROBE_A__").exists();
+    fs::remove_file(f.repo.join("__case_probe_a__")).unwrap();
+    if !fs_is_case_insensitive {
+        return;
+    }
+    git(&f.repo, &["config", "core.ignorecase", "true"]);
+
+    // 场景 C（误杀防护）：父提交有 Sub/a.txt，HEAD 执行仅改目录大小写重命名 Sub -> sub（工作区完全干净），
+    // Hard Reset 不得误报 UNTRACKED_CONFLICT。
+    fs::create_dir_all(f.repo.join("Sub")).unwrap();
+    fs::write(f.repo.join("Sub/a.txt"), "v1\n").unwrap();
+    git(&f.repo, &["add", "Sub/a.txt"]);
+    git(&f.repo, &["commit", "-m", "add Sub/a.txt"]);
+    let sub_parent = git(&f.repo, &["rev-parse", "HEAD"]);
+    git(&f.repo, &["mv", "Sub", "sub_tmp"]);
+    git(&f.repo, &["mv", "sub_tmp", "sub"]);
+    git(&f.repo, &["commit", "-m", "case-only rename dir Sub -> sub"]);
+    let sub_head = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    let clean_case_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(
+        clean_case_plan["untrackedConflicts"],
+        json!([]),
+        "case-only dir rename must not false-positive as untracked conflict: {clean_case_plan}"
+    );
+    let ok_case_reset = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": sub_head,
+            "planId": clean_case_plan["planId"],
+        }),
+    );
+    assert_eq!(ok_case_reset["state"], "completed", "{ok_case_reset}");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), sub_parent);
+
+    // 场景 A（漏检防护）：父提交与 HEAD 均跟踪 case_dir/keep.txt，用户删除 case_dir/ 并新建不同大小写的未跟踪文件 CASE_DIR。
+    fs::create_dir_all(f.repo.join("case_dir")).unwrap();
+    fs::write(f.repo.join("case_dir/keep.txt"), "keep-v1\n").unwrap();
+    git(&f.repo, &["add", "case_dir/keep.txt"]);
+    git(&f.repo, &["commit", "-m", "add case_dir/keep.txt"]);
+    fs::write(f.repo.join("case_dir/keep.txt"), "keep-v2\n").unwrap();
+    git(&f.repo, &["add", "case_dir/keep.txt"]);
+    git(&f.repo, &["commit", "-m", "update case_dir/keep.txt"]);
+    let head_a = git(&f.repo, &["rev-parse", "HEAD"]);
+    fs::remove_dir_all(f.repo.join("case_dir")).unwrap();
+    fs::write(f.repo.join("CASE_DIR"), "local-CASE_DIR-file\n").unwrap();
+
+    let plan_a = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert!(
+        plan_a["untrackedConflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("case_dir"))),
+        "cross-case file CASE_DIR blocking tracked dir case_dir/ must be detected: {plan_a}"
+    );
+    let abort_a = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_a,
+            "planId": plan_a["planId"],
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(abort_a["error"]["code"], "UNTRACKED_CONFLICT");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("CASE_DIR")).unwrap(),
+        "local-CASE_DIR-file\n"
+    );
+    fs::remove_file(f.repo.join("CASE_DIR")).unwrap();
+    git(&f.repo, &["checkout", "--", "case_dir/keep.txt"]);
+
+    // 场景 B（漏检防护）：父提交与 HEAD 均跟踪文件 slot，用户删除 slot 并新建目录 SLOT/local.txt。
+    fs::write(f.repo.join("slot"), "slot-v1\n").unwrap();
+    git(&f.repo, &["add", "slot"]);
+    git(&f.repo, &["commit", "-m", "add slot"]);
+    fs::write(f.repo.join("slot"), "slot-v2\n").unwrap();
+    git(&f.repo, &["add", "slot"]);
+    git(&f.repo, &["commit", "-m", "update slot"]);
+    let head_b = git(&f.repo, &["rev-parse", "HEAD"]);
+    fs::remove_file(f.repo.join("slot")).unwrap();
+    fs::create_dir_all(f.repo.join("SLOT")).unwrap();
+    fs::write(f.repo.join("SLOT/local.txt"), "local-slot-child\n").unwrap();
+
+    let plan_b = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert!(
+        plan_b["untrackedConflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("slot/local.txt"))),
+        "cross-case dir SLOT/local.txt blocking tracked file slot must be detected: {plan_b}"
+    );
+    let abort_b = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_b,
+            "planId": plan_b["planId"],
+            "confirmDiscard": true,
+            "confirmDiscardCount": 1,
+        }),
+    );
+    assert_eq!(abort_b["error"]["code"], "UNTRACKED_CONFLICT");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("SLOT/local.txt")).unwrap(),
+        "local-slot-child\n"
+    );
+    fs::remove_dir_all(f.repo.join("SLOT")).unwrap();
+    git(&f.repo, &["checkout", "--", "slot"]);
+
+    // 场景 D（误杀防护）：文件/目录类型切换叠加大小写变更（父提交有 DirCase/keep.txt，HEAD 改为已跟踪文件 dircase）。
+    fs::create_dir_all(f.repo.join("DirCase")).unwrap();
+    fs::write(f.repo.join("DirCase/keep.txt"), "dir-file\n").unwrap();
+    git(&f.repo, &["add", "DirCase/keep.txt"]);
+    git(&f.repo, &["commit", "-m", "add DirCase/keep.txt"]);
+    git(&f.repo, &["rm", "-r", "DirCase"]);
+    fs::write(f.repo.join("dircase"), "now-a-tracked-file\n").unwrap();
+    git(&f.repo, &["add", "dircase"]);
+    git(&f.repo, &["commit", "-m", "replace DirCase dir with tracked file dircase"]);
+
+    let plan_d = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(
+        plan_d["untrackedConflicts"],
+        json!([]),
+        "tracked file/dir type switch with case change must not false-positive: {plan_d}"
+    );
+
+    // 场景 E（去重防护）：目标提交有 Foo.txt，HEAD 删除它，磁盘存在不同大小写的未跟踪文件 foo.txt；
+    // 同一物理文件只应上报 1 次（保留磁盘实际拼写 foo.txt），不得把 foo.txt 与 Foo.txt 重复计数为 2。
+    fs::write(f.repo.join("Foo.txt"), "v1\n").unwrap();
+    git(&f.repo, &["add", "Foo.txt"]);
+    git(&f.repo, &["commit", "-m", "add Foo.txt"]);
+    git(&f.repo, &["rm", "Foo.txt"]);
+    git(&f.repo, &["commit", "-m", "remove Foo.txt"]);
+    fs::write(f.repo.join("foo.txt"), "local-lowercase\n").unwrap();
+    let plan_e = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(
+        plan_e["untrackedConflicts"],
+        json!(["foo.txt"]),
+        "case-insensitive conflict must be deduplicated to disk spelling once: {plan_e}"
+    );
+    fs::remove_file(f.repo.join("foo.txt")).unwrap();
+}
+
+#[test]
+fn reset_hard_treats_submodule_gitlink_directory_as_non_conflicting_but_blocks_file_collision() {
+    let mut f = Fixture::new(true);
+    let sub_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    // 在父提交中写入一个 160000 gitlink 条目 `libs/submod`，然后在 HEAD 中将其移除。
+    git(
+        &f.repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_oid},libs/submod"),
+        ],
+    );
+    git(&f.repo, &["commit", "-m", "add submodule gitlink"]);
+    let parent_with_gitlink = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    git(&f.repo, &["rm", "--cached", "libs/submod"]);
+    git(&f.repo, &["commit", "-m", "remove submodule gitlink"]);
+    let head_without_gitlink = git(&f.repo, &["rev-parse", "HEAD"]);
+
+    // 1. 磁盘上存在同名目录 libs/submod 及内部未跟踪文件：git reset --hard 恢复 160000 gitlink 时不会覆盖该目录，不得误拦截。
+    fs::create_dir_all(f.repo.join("libs/submod")).unwrap();
+    fs::write(f.repo.join("libs/submod/local_keep.txt"), "keep-submod\n").unwrap();
+
+    let dir_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(
+        dir_plan["untrackedConflicts"],
+        json!([]),
+        "existing directory at 160000 gitlink path must not be treated as a destructive conflict: {dir_plan}"
+    );
+
+    // 2. 但若磁盘上存在同名普通文件 libs/submod（非目录），恢复 gitlink 会发生冲突，必须拦截并保留本地文件。
+    fs::remove_dir_all(f.repo.join("libs/submod")).unwrap();
+    fs::write(f.repo.join("libs/submod"), "regular-file-at-gitlink\n").unwrap();
+
+    let file_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(file_plan["untrackedConflicts"], json!(["libs/submod"]));
+    let aborted = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_without_gitlink,
+            "planId": file_plan["planId"],
+        }),
+    );
+    assert_eq!(aborted["error"]["code"], "UNTRACKED_CONFLICT");
+    assert_eq!(
+        fs::read_to_string(f.repo.join("libs/submod")).unwrap(),
+        "regular-file-at-gitlink\n"
+    );
+
+    // 3. 恢复为目录形态后，Hard Reset 成功回退到 parent_with_gitlink 且保留目录内本地文件！
+    fs::remove_file(f.repo.join("libs/submod")).unwrap();
+    fs::create_dir_all(f.repo.join("libs/submod")).unwrap();
+    fs::write(f.repo.join("libs/submod/local_keep.txt"), "keep-submod\n").unwrap();
+    let ok_plan = f.call(
+        "git.prepareReset",
+        json!({ "repoId": f.rid, "mode": "hard" }),
+    );
+    assert_eq!(ok_plan["untrackedConflicts"], json!([]));
+    let ok_res = f.call(
+        "git.reset",
+        json!({
+            "repoId": f.rid,
+            "operationId": id(),
+            "mode": "hard",
+            "expectedHeadOid": head_without_gitlink,
+            "planId": ok_plan["planId"],
+        }),
+    );
+    assert_eq!(ok_res["state"], "completed", "{ok_res}");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), parent_with_gitlink);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("libs/submod/local_keep.txt")).unwrap(),
+        "keep-submod\n"
+    );
+}
+
+#[test]
+fn reviews_create_with_context_repo_ids_isolates_sibling_repositories() {
+    let mut f = Fixture::new(true);
+    let sibling = f.workspace.join("sibling-secret");
+    init(&sibling);
+    fs::write(sibling.join("secret.rs"), "pub const SECRET: &str = \"B_ONLY\";\n").unwrap();
+    git(&sibling, &["add", "secret.rs"]);
+    git(&sibling, &["commit", "-m", "init sibling secret"]);
+
+    let repos = f.call("repository.list", json!({"workspaceId": f.ws}));
+    let sibling_id = repos
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["displayName"] == "sibling-secret")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    f.staged("v2\n");
+    let snap = f.capture();
+    let profile = f.profile();
+
+    // 传入 contextRepoIds=[f.rid]：context.repositories 仅包含授权仓库，兄弟仓被完全排除且所有取证接口均拒绝。
+    let restricted = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap["id"]],
+            "profileId": profile,
+            "intent": "hook scoped review",
+            "contextRepoIds": [f.rid],
+            "policy": { "exclusions": [] },
+        }),
+    );
+    let ctx_repos = restricted["context"]["repositories"].as_array().unwrap();
+    assert_eq!(ctx_repos.len(), 1);
+    assert_eq!(ctx_repos[0]["repoId"], f.rid);
+
+    for (method, extra) in [
+        ("context.list", json!({})),
+        ("context.search", json!({ "query": "SECRET" })),
+        ("context.gitLog", json!({})),
+    ] {
+        let mut params = extra;
+        params["reviewId"] = restricted["reviewId"].clone();
+        params["repoId"] = json!(sibling_id);
+        let err = f.service.handle(method, params).unwrap_err();
+        assert_eq!(err.code, "FORBIDDEN_PATH", "{method} must reject sibling repo");
+    }
+
+    // 未传 contextRepoIds（手动跨仓审查）仍保留访问兄弟仓库的能力。
+    let open_review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snap["id"]],
+            "profileId": profile,
+            "intent": "manual cross-repo review",
+            "policy": { "exclusions": [] },
+        }),
+    );
+    assert_eq!(
+        open_review["context"]["repositories"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn no_untracked_and_gitignored_rm_cached_exclude_disk_content_from_snapshot_and_context() {
+    let mut f = Fixture::new(true);
+    fs::write(f.repo.join("local.txt"), "v1-tracked\n").unwrap();
+    fs::write(f.repo.join("keep.txt"), "keep-tracked\n").unwrap();
+    git(&f.repo, &["add", "local.txt", "keep.txt"]);
+    git(&f.repo, &["commit", "-m", "add local and keep"]);
+
+    // 停止跟踪 local.txt 并修改磁盘内容，另创建一个普通未跟踪文件 scratch.txt。
+    git(&f.repo, &["rm", "--cached", "local.txt"]);
+    fs::write(f.repo.join("local.txt"), "LOCAL_RM_CACHED_SECRET\n").unwrap();
+    fs::write(f.repo.join("scratch.txt"), "SCRATCH_UNTRACKED_SECRET\n").unwrap();
+
+    // Case A: includeUntracked = false —— 快照把 local.txt 按 deleted 捕获（不读磁盘），忽略 scratch.txt。
+    let snaps_no_ut = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "working-tree",
+                "includeUntracked": false,
+            }]
+        }),
+    );
+    let files_no_ut = snaps_no_ut[0]["files"].as_array().unwrap();
+    assert_eq!(files_no_ut.len(), 1, "{files_no_ut:?}");
+    assert_eq!(files_no_ut[0]["displayPath"], "local.txt");
+    assert_eq!(files_no_ut[0]["change"], "deleted");
+    assert_eq!(files_no_ut[0]["after"]["kind"], "absent");
+    let local_key = files_no_ut[0]["pathKey"].as_str().unwrap().to_string();
+
+    let profile = f.profile();
+    let review = f.call(
+        "reviews.create",
+        json!({
+            "workspaceId": f.ws,
+            "snapshotIds": [snaps_no_ut[0]["id"]],
+            "profileId": profile,
+            "intent": "no-untracked review",
+            "policy": { "exclusions": [], "includeUntracked": false },
+        }),
+    );
+    let rev_id = review["reviewId"].as_str().unwrap().to_string();
+
+    // context.list / context.search / context.read 在 working 源下都不得暴露 scratch.txt 或已停止跟踪的 local.txt。
+    let listed = f.call(
+        "context.list",
+        json!({ "reviewId": rev_id, "repoId": f.rid, "source": "working" }),
+    );
+    let listed_paths: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["path"].as_str())
+        .collect();
+    assert!(listed_paths.contains(&"keep.txt"));
+    assert!(!listed_paths.contains(&"scratch.txt"), "{listed_paths:?}");
+    assert!(!listed_paths.contains(&"local.txt"), "{listed_paths:?}");
+
+    let searched = f.call(
+        "context.search",
+        json!({ "reviewId": rev_id, "repoId": f.rid, "source": "working", "query": "SECRET" }),
+    );
+    assert_eq!(
+        searched["matches"].as_array().unwrap().len(),
+        0,
+        "untracked and rm --cached files must not appear in working search: {searched}"
+    );
+
+    let read_local_err = f
+        .service
+        .handle(
+            "context.read",
+            json!({ "reviewId": rev_id, "repoId": f.rid, "source": "working", "pathKey": local_key }),
+        )
+        .unwrap_err();
+    assert_eq!(read_local_err.code, "EXCLUDED_CONTENT");
+
+    let scratch_key = f.service.store.token(&f.rid, b"scratch.txt").unwrap();
+    let read_scratch_err = f
+        .service
+        .handle(
+            "context.read",
+            json!({ "reviewId": rev_id, "repoId": f.rid, "source": "working", "pathKey": scratch_key }),
+        )
+        .unwrap_err();
+    assert_eq!(read_scratch_err.code, "EXCLUDED_CONTENT");
+
+    // 归档报告后，reports.readFile 同样不得绕过 --no-untracked 边界读取 scratch.txt 或 local.txt 磁盘内容。
+    let finished = f.call(
+        "reviews.finish",
+        json!({
+            "reviewId": rev_id,
+            "expectedVersion": 1,
+            "rawMarkdown": "# Review\n",
+            "coverage": {
+                "complete": true,
+                "provided": [{ "snapshotId": snaps_no_ut[0]["id"], "pathKey": local_key }],
+                "omitted": [],
+                "limitations": [],
+            },
+            "metadata": {},
+        }),
+    );
+    let report_id = finished["reportId"].as_str().unwrap().to_string();
+    let rep_keep = f.call(
+        "reports.readFile",
+        json!({ "reportId": report_id, "repoId": f.rid, "path": "keep.txt" }),
+    );
+    assert_eq!(rep_keep["text"], "keep-tracked\n");
+    for blocked_path in ["local.txt", "scratch.txt"] {
+        let rep_err = f
+            .service
+            .handle(
+                "reports.readFile",
+                json!({ "reportId": report_id, "repoId": f.rid, "path": blocked_path }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            rep_err.code, "EXCLUDED_CONTENT",
+            "reports.readFile must block {blocked_path} under includeUntracked=false"
+        );
+    }
+
+    // Case B: includeUntracked = true，但 local.txt 新近加入 .gitignore ——
+    // local.txt 仍必须按 deleted 捕获（不得读取被 .gitignore 忽略的磁盘正文），而未忽略的 scratch.txt 正常纳入。
+    fs::write(f.repo.join(".gitignore"), "local.txt\n").unwrap();
+    let snaps_ign = f.call(
+        "snapshot.captureBatch",
+        json!({
+            "workspaceId": f.ws,
+            "repositories": [{
+                "repoId": f.rid,
+                "targetKind": "working-tree",
+                "includeUntracked": true,
+            }]
+        }),
+    );
+    let files_ign = snaps_ign[0]["files"].as_array().unwrap();
+    let local_ign = files_ign
+        .iter()
+        .find(|item| item["displayPath"] == "local.txt")
+        .expect("local.txt should appear as staged deletion");
+    assert_eq!(local_ign["change"], "deleted");
+    assert_eq!(local_ign["after"]["kind"], "absent");
+    assert!(
+        files_ign.iter().any(|item| item["displayPath"] == "scratch.txt"),
+        "non-ignored untracked scratch.txt should still be included when includeUntracked=true"
+    );
+
+    // 验证 snapshot.captureBatch 拒绝非法 indexFile（路径穿越、非 staged 模式、空串）。
+    for bad_spec in [
+        json!({ "repoId": f.rid, "targetKind": "working-tree", "indexFile": "/tmp/idx" }),
+        json!({ "repoId": f.rid, "indexFile": "/tmp/../etc/passwd" }),
+        json!({ "repoId": f.rid, "indexFile": "" }),
+    ] {
+        let err = f
+            .service
+            .handle(
+                "snapshot.captureBatch",
+                json!({ "workspaceId": f.ws, "repositories": [bad_spec] }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+    }
+}

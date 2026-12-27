@@ -102,6 +102,12 @@ pub struct SharedPassEntry {
     pub profile: String,
     pub model: String,
     pub skill: String,
+    /// 生效的排除规则集合摘要（变更排除规则时必须使旧缓存失效）。
+    #[serde(default)]
+    pub exclusions_hash: String,
+    /// 生效的审查规则版本 ID（变更审查规则时必须使旧缓存失效）。
+    #[serde(default)]
+    pub review_rule_version_id: String,
     #[serde(default)]
     pub paths_subset_hash: String,
     pub created_at: String,
@@ -227,7 +233,9 @@ pub fn record_shared_pass(
             && e.paths_subset_hash == entry.paths_subset_hash
             && e.profile == entry.profile
             && e.model == entry.model
-            && e.skill == entry.skill)
+            && e.skill == entry.skill
+            && e.exclusions_hash == entry.exclusions_hash
+            && e.review_rule_version_id == entry.review_rule_version_id)
     });
     cache.entries.push(entry);
     if cache.entries.len() > MAX_SHARED_PASS_ENTRIES {
@@ -253,7 +261,50 @@ pub fn build_file_hash_map(
     out
 }
 
-/// 检查是否存在严格不弱于当前 Hook 策略的共享 PASS 缓存（满足 `depth`、`fail_on`、`min_confidence` 与逐文件内容签名一致）。
+/// 仅保留本次审查实际覆盖（`coverage.provided`）的文件路径签名，避免把排除/省略文件计入 PASS 缓存。
+pub fn filter_file_hashes_by_provided(
+    file_hashes: &BTreeMap<String, String>,
+    provided_paths: &[String],
+) -> BTreeMap<String, String> {
+    let provided: HashSet<&str> = provided_paths.iter().map(String::as_str).collect();
+    file_hashes
+        .iter()
+        .filter(|(p, _)| provided.contains(p.as_str()))
+        .map(|(p, sig)| (p.clone(), sig.clone()))
+        .collect()
+}
+
+/// 由已冻结的逐文件签名映射计算与 `compute_content_hash` 同构的内容摘要。
+pub fn compute_content_hash_from_file_hashes(
+    head_oid: &str,
+    file_hashes: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(head_oid.as_bytes());
+    hasher.update(b"\0");
+    for (p, sig) in file_hashes {
+        hasher.update(p.as_bytes());
+        hasher.update(b"=");
+        hasher.update(sig.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex_lower(&hasher.finalize())
+}
+
+/// 计算生效排除规则集合的规范化摘要（排序去重，不受声明顺序影响）。
+pub fn compute_exclusions_hash(exclusions: &[String]) -> String {
+    let mut norm: Vec<String> = exclusions
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    norm.sort();
+    norm.dedup();
+    digest(norm.join("\n").as_bytes())
+}
+
+/// 检查是否存在严格不弱于当前 Hook 策略的共享 PASS 缓存（满足 `depth`、`fail_on`、`min_confidence`、
+/// 排除规则摘要、审查规则版本与逐文件内容签名一致）。
 #[allow(clippy::too_many_arguments)]
 pub fn has_covering_shared_pass(
     data_root: &Path,
@@ -268,6 +319,8 @@ pub fn has_covering_shared_pass(
     profile: &str,
     model: &str,
     skill: &str,
+    exclusions_hash: &str,
+    review_rule_version_id: &str,
 ) -> bool {
     if target_file_hashes.is_empty() {
         return false;
@@ -288,7 +341,9 @@ pub fn has_covering_shared_pass(
             && e.min_confidence <= required_min_confidence
             && (profile.is_empty() || e.profile == profile)
             && (model.is_empty() || e.model == model)
-            && e.skill == skill;
+            && e.skill == skill
+            && e.exclusions_hash == exclusions_hash
+            && e.review_rule_version_id == review_rule_version_id;
         if !policy_ok {
             return false;
         }
@@ -498,9 +553,11 @@ pub fn compute_review_fingerprint(
     fail_on: FailOnThreshold,
     min_confidence: u8,
     depth: ReviewDepth,
+    exclusions_hash: &str,
+    review_rule_version_id: &str,
 ) -> String {
     let raw = format!(
-        "{common_dir_identity}|{content_hash}|{profile}|{model}|{skill}|{}|{min_confidence}|{}",
+        "{common_dir_identity}|{content_hash}|{profile}|{model}|{skill}|{}|{min_confidence}|{}|{exclusions_hash}|{review_rule_version_id}",
         fail_on.as_str(),
         depth.as_str()
     );
@@ -588,6 +645,8 @@ mod tests {
         let mut full_hashes = BTreeMap::new();
         full_hashes.insert("old_dirty.rs".into(), "h_old:F".into());
         full_hashes.insert("edited.rs".into(), "h_edit:F".into());
+        let excl_hash = compute_exclusions_hash(&["*.env".into()]);
+        let rule_ver = "rule-v1";
         let entry = SharedPassEntry {
             content_hash: "full_hash".into(),
             head_oid: "head123".into(),
@@ -598,6 +657,8 @@ mod tests {
             profile: "p1".into(),
             model: "m1".into(),
             skill: String::new(),
+            exclusions_hash: excl_hash.clone(),
+            review_rule_version_id: rule_ver.into(),
             paths_subset_hash: "*".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
         };
@@ -620,6 +681,8 @@ mod tests {
             "p1",
             "m1",
             "",
+            &excl_hash,
+            rule_ver,
         ));
         // Mutated file content -> MUST NOT hit!
         let mut mutated = BTreeMap::new();
@@ -637,6 +700,8 @@ mod tests {
             "p1",
             "m1",
             "",
+            &excl_hash,
+            rule_ver,
         ));
         // Unreviewed extra touched path -> MUST NOT hit!
         let mut extra = touched_only.clone();
@@ -654,6 +719,8 @@ mod tests {
             "p1",
             "m1",
             "",
+            &excl_hash,
+            rule_ver,
         ));
         // Does NOT cover stricter Low fail_on!
         assert!(!has_covering_shared_pass(
@@ -669,6 +736,8 @@ mod tests {
             "p1",
             "m1",
             "",
+            &excl_hash,
+            rule_ver,
         ));
         // Does NOT cover lower min_confidence (50 < 70)!
         assert!(!has_covering_shared_pass(
@@ -684,6 +753,41 @@ mod tests {
             "p1",
             "m1",
             "",
+            &excl_hash,
+            rule_ver,
+        ));
+        // Changed exclusions or rule version -> MUST NOT hit!
+        assert!(!has_covering_shared_pass(
+            dir.path(),
+            "repo-id",
+            Some("head123"),
+            &touched_only,
+            "different_subset_hash",
+            "subset1",
+            ReviewDepth::Fast,
+            FailOnThreshold::High,
+            80,
+            "p1",
+            "m1",
+            "",
+            &compute_exclusions_hash(&[]),
+            rule_ver,
+        ));
+        assert!(!has_covering_shared_pass(
+            dir.path(),
+            "repo-id",
+            Some("head123"),
+            &touched_only,
+            "different_subset_hash",
+            "subset1",
+            ReviewDepth::Fast,
+            FailOnThreshold::High,
+            80,
+            "p1",
+            "m1",
+            "",
+            &excl_hash,
+            "rule-v2",
         ));
     }
 

@@ -200,6 +200,27 @@ describe('dictionary parity, placeholders, pluralization and Rust error keys', (
     expect(one).toContain('1 tracked file has');
     expect(many).toContain('3 tracked files have');
 
+    const conflictOne = formatAppError(
+      {
+        code: 'UNTRACKED_CONFLICT',
+        i18nKey: 'git.hardResetUntrackedConflict',
+        params: { count: '1', paths: 'original.txt' },
+      },
+      en.t,
+    );
+    const conflictMany = formatAppError(
+      {
+        code: 'UNTRACKED_CONFLICT',
+        i18nKey: 'git.hardResetUntrackedConflict',
+        params: { count: '2', paths: 'a.txt, b.txt' },
+      },
+      en.t,
+    );
+    expect(conflictOne).toContain('1 path');
+    expect(conflictOne).toContain('original.txt');
+    expect(conflictMany).toContain('2 paths');
+    expect(conflictMany).toContain('a.txt, b.txt');
+
     expect(formatDiscoveryLimitation('扫描达到工程限制，可重新扫描或打开更小目录', en.t)).toContain(
       'engineering limits',
     );

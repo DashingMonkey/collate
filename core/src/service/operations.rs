@@ -589,8 +589,123 @@ impl Service {
             Ok(())
         })
     }
-    /// 执行 `git reset --soft/--hard HEAD~1`：强制复核 expectedHeadOid 与父提交存在性，
-    /// 避免在 HEAD 已移动时误撤其他提交，也不自动回滚或重放。
+    /// 生成一次性重置计划：记录分支引用、HEAD、目标父提交、索引树、待丢弃已跟踪改动内容指纹，
+    /// 以及 Hard Reset 会撞上的未跟踪/被忽略文件冲突列表，供确认弹窗展示并在执行前严格复核。
+    pub(super) fn prepare_reset(&self, p: &Value) -> Result<Value> {
+        let repo = string(p, "repoId")?;
+        let mode = string(p, "mode")?;
+        if !["soft", "hard"].contains(&mode) {
+            return Err(invalid_i18n(
+                "git.invalidResetMode",
+                "Reset 模式仅支持 soft 或 hard",
+            ));
+        }
+        self.with_repo_index_lock(repo, || {
+            let git = self.git()?;
+            let paths = git.validate_identity(&self.store, repo)?;
+            if [
+                "MERGE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "rebase-merge",
+                "rebase-apply",
+            ]
+            .iter()
+            .any(|marker| paths.git_dir.join(marker).exists())
+            {
+                return Err(AppError::i18n(
+                    "UNSUPPORTED_CAPABILITY",
+                    "git.repoInProgressOp",
+                    "仓库正在合并、变基或拣选，请先在外部 Git 工具完成",
+                ));
+            }
+            let head_oid = git.head(&paths.root).ok_or_else(|| {
+                AppError::i18n(
+                    "NO_PARENT_COMMIT",
+                    "git.noParentCommit",
+                    "没有上一个提交可以回退（这是仓库的第一个提交）",
+                )
+            })?;
+            let target_oid = git
+                .optional(
+                    &paths.root,
+                    &["rev-parse", "-q", "--verify", "HEAD~1^{commit}"],
+                )
+                .ok_or_else(|| {
+                    AppError::i18n(
+                        "NO_PARENT_COMMIT",
+                        "git.noParentCommit",
+                        "没有上一个提交可以回退（这是仓库的第一个提交）",
+                    )
+                })?;
+            let branch_ref = git.branch(&paths.root);
+            let branch_name = branch_ref
+                .as_deref()
+                .map(|b| b.trim_start_matches("refs/heads/").to_string())
+                .unwrap_or_else(|| "detached HEAD".to_string());
+            let index_tree_oid = git.tree(&paths.root).ok();
+            let (dirty_paths, dirty_digest, untracked_conflicts) = if mode == "hard" {
+                let (dirty, digest) = git.dirty_tracked_snapshot(&paths.root)?;
+                let conflicts = git.reset_hard_untracked_conflicts(&paths.root, &target_oid)?;
+                (dirty, digest, conflicts)
+            } else {
+                (Vec::new(), String::new(), Vec::new())
+            };
+
+            let plan_id = id();
+            {
+                let mut state = self
+                    .shared
+                    .reset_plans
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                state.seq = state.seq.saturating_add(1);
+                let seq = state.seq;
+                state.entries.insert(
+                    plan_id.clone(),
+                    ResetPlan {
+                        repo_id: repo.to_string(),
+                        mode: mode.to_string(),
+                        branch_ref: branch_ref.clone(),
+                        head_oid: head_oid.clone(),
+                        target_oid: target_oid.clone(),
+                        index_tree_oid: index_tree_oid.clone(),
+                        dirty_paths: dirty_paths.clone(),
+                        dirty_digest,
+                        seq,
+                    },
+                );
+                if state.entries.len() > 64 {
+                    let mut by_seq: Vec<(u64, String)> = state
+                        .entries
+                        .iter()
+                        .map(|(k, v)| (v.seq, k.clone()))
+                        .collect();
+                    by_seq.sort_by_key(|(s, _)| *s);
+                    let drop_count = state.entries.len().saturating_sub(64);
+                    for (_, key) in by_seq.into_iter().take(drop_count) {
+                        state.entries.remove(&key);
+                    }
+                }
+            }
+
+            Ok(json!({
+                "planId": plan_id,
+                "repoId": repo,
+                "mode": mode,
+                "branchName": branch_name,
+                "branchRef": branch_ref,
+                "headOid": head_oid,
+                "targetOid": target_oid,
+                "indexTreeOid": index_tree_oid,
+                "discardPaths": dirty_paths,
+                "untrackedConflicts": untracked_conflicts,
+            }))
+        })
+    }
+
+    /// 执行 `git reset --soft/--hard HEAD~1`：强制复核 expectedHeadOid、一次性重置计划（分支、目标父提交、
+    /// 索引树与待丢弃内容指纹）及 Hard Reset 未跟踪/忽略文件冲突，避免误撤或覆盖本地数据。
     pub(super) fn reset_operation(&self, p: &Value) -> Result<Value> {
         let repo = string(p, "repoId")?;
         self.with_repo_index_lock(repo, || {
@@ -614,6 +729,39 @@ impl Service {
         }
         let expected_head = string(p, "expectedHeadOid")?;
         valid_oid(expected_head)?;
+        let plan_id = match p.get("planId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+            _ => return Err(invalid("planId")),
+        };
+        // 若携带 planId，一次性取出并作废，防止旧确认在状态变化后被重复使用。
+        let consumed_plan = if let Some(pid) = plan_id {
+            let plan = self
+                .shared
+                .reset_plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .remove(pid)
+                .ok_or_else(|| {
+                    AppError::i18n(
+                        "STATE_CHANGED",
+                        "git.resetPlanExpired",
+                        "重置确认计划已失效或已使用，请重新预览并确认",
+                    )
+                })?;
+            if plan.repo_id != repo || plan.mode != mode || plan.head_oid != expected_head {
+                return Err(AppError::i18n(
+                    "STATE_CHANGED",
+                    "git.resetPlanExpired",
+                    "重置确认计划已失效或已使用，请重新预览并确认",
+                ));
+            }
+            Some(plan)
+        } else {
+            None
+        };
+
         let git = self.git()?;
         let paths = git.validate_identity(&self.store, repo)?;
         if [
@@ -648,40 +796,113 @@ impl Service {
             )
             .with_params([("current", cur_short), ("expected", want_short)]));
         }
-        if git
+        let target_oid = git
             .optional(
                 &paths.root,
                 &["rev-parse", "-q", "--verify", "HEAD~1^{commit}"],
             )
-            .is_none()
-        {
-            return Err(AppError::i18n(
-                "NO_PARENT_COMMIT",
-                "git.noParentCommit",
-                "没有上一个提交可以回退（这是仓库的第一个提交）",
-            ));
+            .ok_or_else(|| {
+                AppError::i18n(
+                    "NO_PARENT_COMMIT",
+                    "git.noParentCommit",
+                    "没有上一个提交可以回退（这是仓库的第一个提交）",
+                )
+            })?;
+
+        let current_branch = git.branch(&paths.root);
+        if let Some(ref plan) = consumed_plan {
+            let current_index_tree = git.tree(&paths.root).ok();
+            if current_branch != plan.branch_ref
+                || target_oid != plan.target_oid
+                || current_index_tree != plan.index_tree_oid
+            {
+                return Err(AppError::i18n(
+                    "STATE_CHANGED",
+                    "git.resetStateChanged",
+                    "分支、暂存区或待丢弃改动已发生变化，已取消执行；请刷新预览后重新确认",
+                ));
+            }
+        } else if let Some(raw_branch) = p.get("expectedBranchRef") {
+            let expected_branch = match raw_branch {
+                Value::Null => None,
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Value::String(_) => None,
+                _ => return Err(invalid("expectedBranchRef")),
+            };
+            if current_branch != expected_branch {
+                return Err(AppError::i18n(
+                    "STATE_CHANGED",
+                    "git.resetStateChanged",
+                    "分支、暂存区或待丢弃改动已发生变化，已取消执行；请刷新预览后重新确认",
+                ));
+            }
         }
-        // Hard Reset 会清空已跟踪文件的未提交修改（暂存与未暂存），且不在 reflog 里。
-        // 与主流 Git 客户端一致：先统计并显式确认，未确认时不动仓库。
+
+        // Hard Reset 会覆盖挡路的未跟踪/忽略文件，并清空已跟踪文件的未提交修改（均不在 reflog 里）。
         if mode == "hard" {
-            let dirty = git.dirty_tracked(&paths.root)?;
+            let conflicts = git.reset_hard_untracked_conflicts(&paths.root, &target_oid)?;
+            if !conflicts.is_empty() {
+                let count = conflicts.len().to_string();
+                let preview = if conflicts.len() <= 3 {
+                    conflicts.join(", ")
+                } else {
+                    format!(
+                        "{}, … (+{})",
+                        conflicts[..3].join(", "),
+                        conflicts.len() - 3
+                    )
+                };
+                return Err(AppError::i18n(
+                    "UNTRACKED_CONFLICT",
+                    "git.hardResetUntrackedConflict",
+                    format!(
+                        "目标提交将写入以下 {count} 个路径，与本地未跟踪或被忽略的文件/目录冲突（{preview}），已中止 Hard Reset 以保护本地数据"
+                    ),
+                )
+                .with_params([("count", count), ("paths", preview)]));
+            }
+
             let confirmed = p
                 .get("confirmDiscard")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            // 前端确认时看到的文件数；实际更多说明状态快照已过期，按未确认处理。
-            let confirmed_count = p.get("confirmDiscardCount").and_then(Value::as_u64);
-            let under_confirmed = confirmed_count.is_some_and(|count| dirty.len() as u64 > count);
-            if !dirty.is_empty() && (!confirmed || under_confirmed) {
-                let count = dirty.len().to_string();
-                return Err(AppError::i18n(
-                    "WORKTREE_DIRTY",
-                    "git.hardResetDirty",
-                    format!(
-                        "工作区有 {count} 个已跟踪文件存在未提交修改，Hard Reset 会一并丢弃，已取消执行"
-                    ),
-                )
-                .with_params([("count", count)]));
+            if let Some(ref plan) = consumed_plan {
+                let (current_dirty, current_digest) = git.dirty_tracked_snapshot(&paths.root)?;
+                if current_dirty != plan.dirty_paths || current_digest != plan.dirty_digest {
+                    return Err(AppError::i18n(
+                        "STATE_CHANGED",
+                        "git.resetStateChanged",
+                        "分支、暂存区或待丢弃改动已发生变化，已取消执行；请刷新预览后重新确认",
+                    ));
+                }
+                if !current_dirty.is_empty() && !confirmed {
+                    let count = current_dirty.len().to_string();
+                    return Err(AppError::i18n(
+                        "WORKTREE_DIRTY",
+                        "git.hardResetDirty",
+                        format!(
+                            "工作区有 {count} 个已跟踪文件存在未提交修改，Hard Reset 会一并丢弃，已取消执行"
+                        ),
+                    )
+                    .with_params([("count", count)]));
+                }
+            } else {
+                let dirty = git.dirty_tracked(&paths.root)?;
+                // 前端确认时看到的文件数；实际更多说明状态快照已过期，按未确认处理。
+                let confirmed_count = p.get("confirmDiscardCount").and_then(Value::as_u64);
+                let under_confirmed =
+                    confirmed_count.is_some_and(|count| dirty.len() as u64 > count);
+                if !dirty.is_empty() && (!confirmed || under_confirmed) {
+                    let count = dirty.len().to_string();
+                    return Err(AppError::i18n(
+                        "WORKTREE_DIRTY",
+                        "git.hardResetDirty",
+                        format!(
+                            "工作区有 {count} 个已跟踪文件存在未提交修改，Hard Reset 会一并丢弃，已取消执行"
+                        ),
+                    )
+                    .with_params([("count", count)]));
+                }
             }
         }
         self.store.db.execute(
@@ -690,7 +911,7 @@ impl Service {
         )?;
         self.op_state(op, "executing", None)?;
         let flag = if mode == "hard" { "--hard" } else { "--soft" };
-        let out = git.run(&paths.root, &["reset", flag, "HEAD~1"], None, true)?;
+        let out = git.run(&paths.root, &["reset", flag, &target_oid], None, true)?;
         if !out.success {
             return Err(git_error(&out.stderr));
         }

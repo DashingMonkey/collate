@@ -1,9 +1,10 @@
 use crate::{
     cmd_trust::is_repo_trusted,
-    format::select_blocking,
+    format::{compute_verdict, select_blocking},
     hook_state::{
-        SharedPassEntry, build_file_hash_map, compute_content_hash, record_shared_pass,
-        scan_worktree_baseline,
+        SharedPassEntry, build_file_hash_map, compute_content_hash_from_file_hashes,
+        compute_exclusions_hash, compute_paths_hash, filter_file_hashes_by_provided,
+        record_shared_pass, scan_worktree_baseline,
     },
     runtime::{
         CliRuntime, ResolvedWorkspaceTarget, canonicalize_safe_target_dir, path_is_within,
@@ -53,7 +54,6 @@ type ProgressCallback = Arc<dyn Fn(f64, &str) + Send + Sync>;
 #[derive(Debug, Clone)]
 struct UncommittedPassBasis {
     head_oid: String,
-    content_hash: String,
     file_hashes: BTreeMap<String, String>,
 }
 
@@ -66,11 +66,9 @@ fn capture_uncommitted_pass_basis(
     let baseline = scan_worktree_baseline(repo_root, &git, include_untracked).ok()?;
     let head = git.head(repo_root);
     let all_paths: Vec<String> = baseline.keys().cloned().collect();
-    let content_hash = compute_content_hash(head.as_deref(), &all_paths, &baseline);
     let file_hashes = build_file_hash_map(&all_paths, &baseline);
     Some(UncommittedPassBasis {
         head_oid: head.unwrap_or_else(|| "UNBORN".to_string()),
-        content_hash,
         file_hashes,
     })
 }
@@ -80,6 +78,9 @@ fn record_mcp_uncommitted_pass(
     data_root: &Path,
     common_dir_identity: &str,
     basis: UncommittedPassBasis,
+    provided_paths: &[String],
+    effective_exclusions: &[String],
+    review_rule_version_id: Option<&str>,
     depth: ReviewDepth,
     fail_on: FailOnThreshold,
     min_confidence: u8,
@@ -87,20 +88,29 @@ fn record_mcp_uncommitted_pass(
     model: String,
     skill: String,
 ) {
+    let covered_hashes = filter_file_hashes_by_provided(&basis.file_hashes, provided_paths);
+    if covered_hashes.is_empty() {
+        return;
+    }
+    let covered_paths: Vec<String> = covered_hashes.keys().cloned().collect();
+    let content_hash = compute_content_hash_from_file_hashes(&basis.head_oid, &covered_hashes);
+    let paths_subset_hash = compute_paths_hash(&covered_paths);
     let _ = record_shared_pass(
         data_root,
         common_dir_identity,
         SharedPassEntry {
-            content_hash: basis.content_hash,
+            content_hash,
             head_oid: basis.head_oid,
-            file_hashes: basis.file_hashes,
+            file_hashes: covered_hashes,
             depth,
             fail_on,
             min_confidence,
             profile,
             model,
             skill,
-            paths_subset_hash: "*".to_string(),
+            exclusions_hash: compute_exclusions_hash(effective_exclusions),
+            review_rule_version_id: review_rule_version_id.unwrap_or("").to_string(),
+            paths_subset_hash,
             created_at: chrono::Utc::now().to_rfc3339(),
         },
     );
@@ -1084,6 +1094,12 @@ impl CollateMcpServer {
             cb(0.1, "Starting Collate review");
         }
 
+        let context_repo_ids = if target_repos.is_empty() {
+            None
+        } else {
+            Some(target_repos.iter().map(|r| r.id.clone()).collect())
+        };
+
         // 在启动审查前采样单仓全量未提交工作区基线，避免异步或长耗时审查期间的并发编辑被错误写入 PASS 缓存。
         let uncommitted_pass_basis = if prepared.scope_label == "uncommitted"
             && only_paths.is_empty()
@@ -1193,6 +1209,7 @@ impl CollateMcpServer {
             let timeout = eff.timeout_seconds.map(Duration::from_secs);
             let skip_empty = prepared.skip_empty_repos;
             let repo_specs = prepared.repositories;
+            let context_repo_ids_bg = context_repo_ids;
             tokio::spawn(async move {
                 let res = runtime_bg
                     .executor
@@ -1212,6 +1229,7 @@ impl CollateMcpServer {
                         existing_review_id: Some(review_id_bg.clone()),
                         cancel: None,
                         skip_empty_repos: skip_empty,
+                        context_repo_ids: context_repo_ids_bg,
                         on_progress: None,
                     })
                     .await;
@@ -1226,6 +1244,9 @@ impl CollateMcpServer {
                             &runtime_bg.data_root,
                             &common_ident,
                             basis,
+                            &out.provided_paths,
+                            &out.effective_exclusions,
+                            out.review_rule_version_id.as_deref(),
                             depth,
                             eff_fail_on,
                             eff_min_confidence,
@@ -1304,6 +1325,7 @@ impl CollateMcpServer {
                 existing_review_id: None,
                 cancel: None,
                 skip_empty_repos: prepared.skip_empty_repos,
+                context_repo_ids,
                 on_progress: live_progress,
             })
             .await
@@ -1335,6 +1357,7 @@ impl CollateMcpServer {
         }
 
         let blocking = select_blocking(&outcome, eff.fail_on, eff.min_confidence, None);
+        let verdict = compute_verdict(&outcome, &blocking);
         let parse_failed = outcome.structured.structured_parse_failed;
         let passed = blocking.is_empty() && !parse_failed;
 
@@ -1347,6 +1370,9 @@ impl CollateMcpServer {
                 &self.runtime.data_root,
                 &common_ident,
                 basis,
+                &outcome.provided_paths,
+                &outcome.effective_exclusions,
+                outcome.review_rule_version_id.as_deref(),
                 depth,
                 eff.fail_on,
                 eff.min_confidence,
@@ -1363,6 +1389,7 @@ impl CollateMcpServer {
             "scope": prepared.scope_label,
             "mode": outcome.depth.as_str(),
             "model": outcome.model,
+            "verdict": verdict.as_str(),
             "passed": passed,
             "structuredParseFailed": parse_failed,
             "summary": outcome.structured.summary,
@@ -1486,6 +1513,14 @@ impl CollateMcpServer {
                 report["metadata"]["findings"].clone(),
             );
             obj.insert("summary".to_string(), report["metadata"]["summary"].clone());
+            obj.insert(
+                "structuredParseFailed".to_string(),
+                json!(
+                    report["metadata"]["structuredParseFailed"]
+                        .as_bool()
+                        .unwrap_or(false)
+                ),
+            );
         }
         Ok(out)
     }
@@ -1727,6 +1762,9 @@ impl CollateMcpServer {
             "summary": report["metadata"]["summary"],
             "severityCounts": report["metadata"]["severityCounts"],
             "findings": report["metadata"]["findings"],
+            "structuredParseFailed": report["metadata"]["structuredParseFailed"]
+                .as_bool()
+                .unwrap_or(false),
         }))
     }
 }
@@ -2323,7 +2361,8 @@ mod tests {
         let pre_head = git.head(&repo);
         let pre_paths = vec!["lib.rs".to_string()];
         let pre_file_hashes = build_file_hash_map(&pre_paths, &pre_baseline);
-        let pre_content_hash = compute_content_hash(pre_head.as_deref(), &pre_paths, &pre_baseline);
+        let pre_content_hash =
+            crate::hook_state::compute_content_hash(pre_head.as_deref(), &pre_paths, &pre_baseline);
         let pre_paths_hash = crate::hook_state::compute_paths_hash(&pre_paths);
 
         let mcp = CollateMcpServer::new(Arc::clone(&runtime), Some(repo.clone()), false)
@@ -2359,6 +2398,13 @@ mod tests {
         }
         assert!(completed, "async MCP review did not complete in time");
 
+        let (_, _, eff_exclusions, rule_version_id) = runtime
+            .executor
+            .resolve_review_policy_inputs(Some(&resolved.workspace_id), Some(&pid), None, &[])
+            .await
+            .unwrap();
+        let excl_hash = compute_exclusions_hash(&eff_exclusions);
+
         // 异步 PASS 后，Stop Hook 必须能命中共享 PASS 缓存（针对审查启动前的精确文件内容）。
         assert!(
             crate::hook_state::has_covering_shared_pass(
@@ -2374,6 +2420,8 @@ mod tests {
                 &pid,
                 "mcp-fast",
                 "",
+                &excl_hash,
+                &rule_version_id,
             ),
             "async MCP PASS must populate shared pass cache for Stop hook reuse"
         );
@@ -2386,8 +2434,11 @@ mod tests {
         .unwrap();
         let post_baseline = scan_worktree_baseline(&repo, &git, true).unwrap();
         let post_file_hashes = build_file_hash_map(&pre_paths, &post_baseline);
-        let post_content_hash =
-            compute_content_hash(pre_head.as_deref(), &pre_paths, &post_baseline);
+        let post_content_hash = crate::hook_state::compute_content_hash(
+            pre_head.as_deref(),
+            &pre_paths,
+            &post_baseline,
+        );
         assert!(
             !crate::hook_state::has_covering_shared_pass(
                 &data_dir,
@@ -2402,6 +2453,8 @@ mod tests {
                 &pid,
                 "mcp-fast",
                 "",
+                &excl_hash,
+                &rule_version_id,
             ),
             "post-review edits must not hit stale async PASS cache"
         );

@@ -437,6 +437,18 @@ export interface Discovery {
   limitations: string[];
   directoriesScanned: number;
 }
+export interface ResetPlan {
+  planId: string;
+  repoId: string;
+  mode: 'soft' | 'hard';
+  branchName: string;
+  branchRef: string | null;
+  headOid: string;
+  targetOid: string;
+  indexTreeOid: string | null;
+  discardPaths: string[];
+  untrackedConflicts: string[];
+}
 export interface RuleContent {
   prompt: string;
 }

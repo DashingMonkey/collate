@@ -28,6 +28,23 @@ struct HistoryState {
     seq: u64,
 }
 
+pub(crate) struct ResetPlan {
+    pub(crate) repo_id: String,
+    pub(crate) mode: String,
+    pub(crate) branch_ref: Option<String>,
+    pub(crate) head_oid: String,
+    pub(crate) target_oid: String,
+    pub(crate) index_tree_oid: Option<String>,
+    pub(crate) dirty_paths: Vec<String>,
+    pub(crate) dirty_digest: String,
+    pub(crate) seq: u64,
+}
+
+pub(crate) struct ResetPlanState {
+    pub(crate) entries: HashMap<String, ResetPlan>,
+    pub(crate) seq: u64,
+}
+
 /// 跨并发工作连接共享的只读/细粒度协调状态：
 /// - `git` 用 `RwLock` 保护，所有读操作与 Git 子进程并发无阻塞，仅 `git.configure` 短暂写锁；
 /// - `repo_index_locks` 按仓库粒度串行化会接触 `.git/index`（含 `git write-tree`）的操作，防止同仓并发撞上 `.git/index.lock`；
@@ -41,6 +58,7 @@ pub struct SharedCoreState {
     git: RwLock<(Option<Git>, Option<AppError>)>,
     revision: AtomicU32,
     histories: Mutex<HistoryState>,
+    reset_plans: Mutex<ResetPlanState>,
     repo_index_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     repo_sync_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -160,6 +178,10 @@ impl Service {
             git: RwLock::new((git, git_error)),
             revision: AtomicU32::new(0),
             histories: Mutex::new(HistoryState {
+                entries: HashMap::new(),
+                seq: 0,
+            }),
+            reset_plans: Mutex::new(ResetPlanState {
                 entries: HashMap::new(),
                 seq: 0,
             }),
@@ -449,6 +471,7 @@ impl Service {
             "commits.prepare" => self.prepare_commit(&p),
             "commits.execute" => self.execute_commit(&p),
             "git.fetch" | "git.pull" | "git.push" => self.sync_operation(method, &p),
+            "git.prepareReset" => self.prepare_reset(&p),
             "git.reset" => self.reset_operation(&p),
             "operations.inspect" => value(self.operation(string(&p, "operationId")?)?),
             "operations.list" => self.list_operations(optional_string(&p, "repoId")),
@@ -2601,6 +2624,7 @@ pub const METHODS: &[&str] = &[
     "git.fetch",
     "git.pull",
     "git.push",
+    "git.prepareReset",
     "git.reset",
     "operations.inspect",
     "operations.list",

@@ -92,6 +92,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "git.fetch",
     "git.pull",
     "git.push",
+    "git.prepareReset",
     "git.reset",
     "snapshot.diff",
     "reviews.start",
@@ -154,6 +155,7 @@ const WRITE_METHODS: &[&str] = &[
     "git.fetch",
     "git.pull",
     "git.push",
+    "git.prepareReset",
     "git.reset",
     "commits.submit",
     "messages.save",
@@ -2168,6 +2170,20 @@ async fn dispatch_rpc(
         "reviews.resume" => state.executor.resume(params).await,
         "reviews.skip" => {
             let workspace_id = require_str(&params, "workspaceId")?.to_string();
+            if params
+                .get("repositories")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|r| r.get("indexFile").is_some_and(|v| !v.is_null()))
+                })
+            {
+                return Err(collate_error(
+                    "INVALID_ARGUMENT",
+                    "generic.invalidArgument",
+                    &[],
+                ));
+            }
             let snapshots = state.core.call("snapshot.captureBatch", params).await?;
             let snapshot_ids: Vec<Value> = snapshots
                 .as_array()

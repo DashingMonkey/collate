@@ -28,6 +28,7 @@ import type {
   Repository,
   RepositoryStatus,
   RepositoryTree,
+  ResetPlan,
   Result,
   Rule,
   RuleContent,
@@ -106,9 +107,14 @@ export interface ParamsMap {
   'git.fetch': OpParams;
   'git.pull': OpParams & { strategy?: 'ff-only' | 'merge' | 'rebase' };
   'git.push': OpParams & { retryOperationId?: string };
+  'git.prepareReset': RepoParams & { mode: 'soft' | 'hard' };
   'git.reset': OpParams & {
     mode: 'soft' | 'hard';
     expectedHeadOid: string;
+    /** 一次性重置计划 ID；绑定分支、HEAD、目标父提交、索引树与待丢弃内容标识。 */
+    planId?: string;
+    /** 无 planId 时可选绑定的期望分支引用（detached HEAD 传 null）。 */
+    expectedBranchRef?: string | null;
     /** Hard Reset 在存在已跟踪未提交改动时必须显式确认。 */
     confirmDiscard?: boolean;
     /** 确认时展示的待丢弃文件数；实际更多时后端按未确认处理。 */
@@ -294,6 +300,7 @@ export interface Outputs {
   'git.fetch': GitOperation;
   'git.pull': GitOperation;
   'git.push': GitOperation;
+  'git.prepareReset': ResetPlan;
   'git.reset': GitOperation;
   'snapshot.diff': Diff;
   'reviews.start': Task;

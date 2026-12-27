@@ -2,9 +2,10 @@ use crate::{
     cmd_trust::is_repo_trusted,
     format::{render_hook_rejection, select_blocking},
     hook_state::{
-        build_file_hash_map, compute_content_hash, compute_paths_hash, compute_review_fingerprint,
-        diff_baselines, ensure_hashed_for_paths, has_covering_shared_pass, scan_worktree_baseline,
-        scan_worktree_baseline_fast, to_repo_relative_path, with_session_state,
+        build_file_hash_map, compute_content_hash, compute_exclusions_hash, compute_paths_hash,
+        compute_review_fingerprint, diff_baselines, ensure_hashed_for_paths,
+        has_covering_shared_pass, scan_worktree_baseline, scan_worktree_baseline_fast,
+        to_repo_relative_path, with_session_state,
     },
     runtime::{CliRuntime, probe_git_repo_fast, resolve_target_dir},
 };
@@ -71,7 +72,7 @@ pub struct AgentStopArgs {
     pub skill: Option<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args, Default)]
 pub struct GitPreCommitArgs {
     #[arg(long)]
     pub mode: Option<String>,
@@ -659,33 +660,36 @@ pub async fn evaluate_agent_stop_gate(
         }
     };
 
-    let (resolved_profile_id, resolved_model) = match runtime
-        .executor
-        .resolve_profile_and_model(
-            Some(&resolved.workspace_id),
-            eff.profile.as_deref(),
-            eff.model.as_deref(),
-        )
-        .await
-    {
-        Ok(pair) => pair,
-        Err(e) => {
-            return StopGateDecision::Allow {
-                stderr_notice: Some(format!(
-                    "Collate (fail-open): profile/model unavailable ({})",
-                    e.message
-                )),
-            };
-        }
-    };
+    let (resolved_profile_id, resolved_model, effective_exclusions, review_rule_version_id) =
+        match runtime
+            .executor
+            .resolve_review_policy_inputs(
+                Some(&resolved.workspace_id),
+                eff.profile.as_deref(),
+                eff.model.as_deref(),
+                &eff.extra_exclusions,
+            )
+            .await
+        {
+            Ok(tuple) => tuple,
+            Err(e) => {
+                return StopGateDecision::Allow {
+                    stderr_notice: Some(format!(
+                        "Collate (fail-open): profile/model unavailable ({})",
+                        e.message
+                    )),
+                };
+            }
+        };
 
-    // 5. 全量内容 SHA-256 去重与跨通道共享 PASS 缓存校验（按逐文件哈希精确匹配子集覆盖）。
+    // 5. 全量内容 SHA-256 去重与跨通道共享 PASS 缓存校验（按逐文件哈希、排除规则与规则版本精确匹配）。
     ensure_hashed_for_paths(&info.repo_root, &dirty_touched, &mut curr_baseline);
     let head = info.git.head(&info.repo_root);
     let target_file_hashes = build_file_hash_map(&dirty_touched, &curr_baseline);
     let content_hash = compute_content_hash(head.as_deref(), &dirty_touched, &curr_baseline);
     let paths_hash = compute_paths_hash(&dirty_touched);
     let skill_key = eff.skill.clone().unwrap_or_default();
+    let exclusions_hash = compute_exclusions_hash(&effective_exclusions);
     let fingerprint = compute_review_fingerprint(
         &info.common_dir_identity,
         &content_hash,
@@ -695,6 +699,8 @@ pub async fn evaluate_agent_stop_gate(
         eff.fail_on,
         eff.min_confidence,
         eff.mode,
+        &exclusions_hash,
+        &review_rule_version_id,
     );
 
     let hit_passed_cache = passed_fingerprints.iter().any(|f| f == &fingerprint)
@@ -711,6 +717,8 @@ pub async fn evaluate_agent_stop_gate(
             &resolved_profile_id,
             &resolved_model,
             &skill_key,
+            &exclusions_hash,
+            &review_rule_version_id,
         );
     let hit_same_blocked =
         !hit_passed_cache && last_blocked_fingerprint.as_deref() == Some(fingerprint.as_str());
@@ -743,6 +751,7 @@ pub async fn evaluate_agent_stop_gate(
             touched_paths: Some(touched_set.clone()),
         },
     };
+    let authorized_repo_id = resolved.repo_id.clone();
     let repo_spec = json!({
         "repoId": resolved.repo_id,
         "targetKind": "working-tree",
@@ -768,6 +777,7 @@ pub async fn evaluate_agent_stop_gate(
             existing_review_id: None,
             cancel: None,
             skip_empty_repos: false,
+            context_repo_ids: Some(vec![authorized_repo_id]),
             on_progress: None,
         })
         .await
@@ -921,7 +931,38 @@ pub async fn evaluate_cursor_stop_with_runtime(
     }
 }
 
-/// Git `pre-commit`：默认审查暂存区（`fast` + `--fail-on critical`），遵守仓库信任底线且基础设施故障 Fail-Open。
+/// 从宿主 Git pre-commit 钩子环境中解析当前提交实际使用的 `GIT_INDEX_FILE`（解析为绝对路径）。
+fn resolve_git_index_file_from_env(cwd: &Path, repo_root: &Path) -> Option<PathBuf> {
+    let raw = std::env::var_os("GIT_INDEX_FILE")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(raw);
+    let abs = if candidate.is_absolute() {
+        candidate
+    } else {
+        let from_cwd = cwd.join(&candidate);
+        if from_cwd.exists() {
+            from_cwd
+        } else {
+            let from_root = repo_root.join(&candidate);
+            if from_root.exists() {
+                from_root
+            } else {
+                from_cwd
+            }
+        }
+    };
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+        && let Ok(canon_parent) = parent.canonicalize()
+    {
+        return Some(canon_parent.join(name));
+    }
+    Some(abs)
+}
+
+/// Git `pre-commit`：默认审查暂存区（`fast` + `--fail-on critical`），遵守仓库信任底线、
+/// 绑定 Git 传入的 `GIT_INDEX_FILE`（支持按路径提交与 `commit -a`）且基础设施故障 Fail-Open。
 async fn run_git_pre_commit(args: GitPreCommitArgs) -> i32 {
     if is_skip_enabled() {
         return 0;
@@ -937,8 +978,24 @@ async fn run_git_pre_commit(args: GitPreCommitArgs) -> i32 {
     let Ok(info) = runtime.probe_git_repo(&cwd) else {
         return 0;
     };
+    let index_file = resolve_git_index_file_from_env(&cwd, &info.repo_root);
+    evaluate_git_pre_commit_with_runtime(&runtime, &cwd, index_file.as_deref(), &args).await
+}
+
+pub async fn evaluate_git_pre_commit_with_runtime(
+    runtime: &CliRuntime,
+    cwd: &Path,
+    index_file: Option<&Path>,
+    args: &GitPreCommitArgs,
+) -> i32 {
+    if is_skip_enabled() {
+        return 0;
+    }
+    let Ok(info) = runtime.probe_git_repo(cwd) else {
+        return 0;
+    };
     // 隐私底线：与 Stop 门禁保持一致，防止恶意仓库通过 core.hooksPath / .husky 未经授权触发模型外发代码。
-    if !is_repo_trusted(&runtime, &info.common_dir_identity).await {
+    if !is_repo_trusted(runtime, &info.common_dir_identity).await {
         eprintln!(
             "Collate pre-commit: repository \"{}\" is not trusted for automatic hook reviews. Run `collate trust` to enable.",
             info.display_root
@@ -952,16 +1009,19 @@ async fn run_git_pre_commit(args: GitPreCommitArgs) -> i32 {
             return 0;
         }
     };
+    let active_git = match index_file {
+        Some(idx) => info.git.with_index_file(idx.to_path_buf()),
+        None => info.git.clone(),
+    };
     let user_cfg = load_user_config();
-    let config_is_dirty = info
-        .git
+    let config_is_dirty = active_git
         .text(
             &info.repo_root,
             &["status", "--porcelain", "--", ".collate.toml"],
         )
         .map(|s| !s.trim().is_empty())
         .unwrap_or(true);
-    let repo_cfg = load_repo_config_safe_for_hook(&resolved.repo_root, &info.git, config_is_dirty);
+    let repo_cfg = load_repo_config_safe_for_hook(&resolved.repo_root, &active_git, config_is_dirty);
     let eff = resolve_effective_config(
         true,
         true,
@@ -988,14 +1048,19 @@ async fn run_git_pre_commit(args: GitPreCommitArgs) -> i32 {
             touched_paths: None,
         },
     };
+    let authorized_repo_id = resolved.repo_id.clone();
+    let mut repo_spec = json!({
+        "repoId": resolved.repo_id,
+        "exclusions": eff.extra_exclusions,
+    });
+    if let Some(idx) = index_file {
+        repo_spec["indexFile"] = json!(idx.to_string_lossy().as_ref());
+    }
     let outcome = match runtime
         .executor
         .run_review_headless(HeadlessReviewRequest {
             workspace_id: resolved.workspace_id,
-            repositories: vec![json!({
-                "repoId": resolved.repo_id,
-                "exclusions": eff.extra_exclusions,
-            })],
+            repositories: vec![repo_spec],
             intent: "Git pre-commit staged review".to_string(),
             profile_selector: eff.profile,
             model_override: eff.model,
@@ -1009,6 +1074,7 @@ async fn run_git_pre_commit(args: GitPreCommitArgs) -> i32 {
             existing_review_id: None,
             cancel: None,
             skip_empty_repos: false,
+            context_repo_ids: Some(vec![authorized_repo_id]),
             on_progress: None,
         })
         .await
@@ -1144,6 +1210,7 @@ async fn run_git_post_commit(args: GitPostCommitArgs) -> i32 {
         &user_cfg,
         &repo_cfg,
     );
+    let authorized_repo_id = resolved.repo_id.clone();
     let _ = runtime
         .executor
         .run_review_headless(HeadlessReviewRequest {
@@ -1167,6 +1234,7 @@ async fn run_git_post_commit(args: GitPostCommitArgs) -> i32 {
             existing_review_id: None,
             cancel: None,
             skip_empty_repos: false,
+            context_repo_ids: Some(vec![authorized_repo_id]),
             on_progress: None,
         })
         .await;
@@ -1626,9 +1694,9 @@ mod tests {
         let head = info.git.head(&repo);
         let all_paths: Vec<String> = baseline.keys().cloned().collect();
         let resolved_repo = runtime.resolve_repo_for_path(&repo).await.unwrap();
-        let (prof_id, model_name) = runtime
+        let (prof_id, model_name, eff_exclusions, rule_version_id) = runtime
             .executor
-            .resolve_profile_and_model(Some(&resolved_repo.workspace_id), None, None)
+            .resolve_review_policy_inputs(Some(&resolved_repo.workspace_id), None, None, &[])
             .await
             .unwrap();
         crate::hook_state::record_shared_pass(
@@ -1644,6 +1712,8 @@ mod tests {
                 profile: prof_id,
                 model: model_name,
                 skill: String::new(),
+                exclusions_hash: compute_exclusions_hash(&eff_exclusions),
+                review_rule_version_id: rule_version_id,
                 paths_subset_hash: "*".to_string(),
                 created_at: chrono::Utc::now().to_rfc3339(),
             },

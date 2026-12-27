@@ -156,6 +156,8 @@ impl Service {
         let skip_empty = p.get("skipEmpty").and_then(Value::as_bool).unwrap_or(false);
         let git = self.git()?;
         let mut snapshots = Vec::new();
+        let mut staged_index_files: std::collections::HashMap<String, PathBuf> =
+            std::collections::HashMap::new();
         let mut seen = std::collections::HashSet::new();
         let mut total = 0usize;
         let mut batch_kind: Option<String> = None;
@@ -204,6 +206,12 @@ impl Service {
 
             let only_paths = parse_optional_path_filter(input.get("onlyPaths"))?;
             let exclusions = parse_optional_exclusions(input.get("exclusions"));
+
+            if resolved_kind != "staged"
+                && input.get("indexFile").is_some_and(|v| !v.is_null())
+            {
+                return Err(invalid("indexFile"));
+            }
 
             if resolved_kind == "working-tree" {
                 let include_untracked = input
@@ -258,6 +266,44 @@ impl Service {
 
             let is_commit = resolved_kind == "commit";
             let paths = git.validate_identity(&self.store, repo)?;
+            let repo_git = if !is_commit {
+                match input.get("indexFile") {
+                    None | Some(Value::Null) => git.clone(),
+                    Some(Value::String(raw_idx)) => {
+                        let trimmed = raw_idx.trim();
+                        if trimmed.is_empty() || trimmed.contains('\0') {
+                            return Err(invalid("indexFile"));
+                        }
+                        let idx_path = PathBuf::from(trimmed);
+                        if !idx_path.is_absolute()
+                            || idx_path
+                                .components()
+                                .any(|c| matches!(c, std::path::Component::ParentDir))
+                        {
+                            return Err(invalid("indexFile"));
+                        }
+                        let (Some(parent), Some(file_name)) =
+                            (idx_path.parent(), idx_path.file_name())
+                        else {
+                            return Err(invalid("indexFile"));
+                        };
+                        let canon_parent = parent
+                            .canonicalize()
+                            .map_err(|_| invalid("indexFile"))?;
+                        let resolved_idx = canon_parent.join(file_name);
+                        if let Ok(meta) = fs::symlink_metadata(&resolved_idx)
+                            && (meta.file_type().is_symlink() || !meta.is_file())
+                        {
+                            return Err(invalid("indexFile"));
+                        }
+                        staged_index_files.insert(repo.to_string(), resolved_idx.clone());
+                        git.with_index_file(resolved_idx)
+                    }
+                    Some(_) => return Err(invalid("indexFile")),
+                }
+            } else {
+                git.clone()
+            };
             let captured = if is_commit {
                 let raw_commit = requested_commit.ok_or_else(|| invalid("commitOid"))?;
                 valid_oid(raw_commit)?;
@@ -303,7 +349,7 @@ impl Service {
                 }
             } else {
                 self.with_repo_index_lock(repo, || {
-                    let status = git.status(&self.store, repo, self.session(), 0)?;
+                    let status = repo_git.status(&self.store, repo, self.session(), 0)?;
                     let tree = status.expected.index_tree_oid.clone().ok_or_else(|| {
                         AppError::i18n(
                             "INDEX_CONFLICT",
@@ -313,9 +359,9 @@ impl Service {
                     })?;
                     let base = match status.expected.head_oid.clone() {
                         Some(h) => h,
-                        None => git.empty_tree(&paths.root)?,
+                        None => repo_git.empty_tree(&paths.root)?,
                     };
-                    let changes = git.changes(&paths.root, &base, &tree)?;
+                    let changes = repo_git.changes(&paths.root, &base, &tree)?;
                     if changes.is_empty() {
                         return Err(AppError::i18n(
                             "EMPTY_INDEX",
@@ -368,7 +414,8 @@ impl Service {
                 let mut contents = if items.is_empty() {
                     Vec::new().into_iter()
                 } else {
-                    git.objects_batch(&self.store, &paths.root, &items)?
+                    repo_git
+                        .objects_batch(&self.store, &paths.root, &items)?
                         .into_iter()
                 };
                 for (f, is_excl) in chunk.iter().zip(excl_flags) {
@@ -422,9 +469,9 @@ impl Service {
             }
             if let Some(expected) = expected_check {
                 self.with_repo_index_lock(repo, || {
-                    if expected.head_oid != git.head(&paths.root)
-                        || tree != git.tree(&paths.root)?
-                        || expected.branch_ref != git.branch(&paths.root)
+                    if expected.head_oid != repo_git.head(&paths.root)
+                        || tree != repo_git.tree(&paths.root)?
+                        || expected.branch_ref != repo_git.branch(&paths.root)
                     {
                         return Err(AppError::i18n(
                             "STATE_CHANGED",
@@ -467,11 +514,15 @@ impl Service {
             if snapshot.target_kind.as_deref() != Some("staged") {
                 continue;
             }
+            let check_git = staged_index_files
+                .get(&snapshot.repo_id)
+                .map(|idx| git.with_index_file(idx.clone()))
+                .unwrap_or_else(|| git.clone());
             self.with_repo_index_lock(&snapshot.repo_id, || {
-                let paths = git.validate_identity(&self.store, &snapshot.repo_id)?;
-                if snapshot.head_oid != git.head(&paths.root)
-                    || snapshot.index_tree_oid != git.tree(&paths.root)?
-                    || snapshot.branch_ref != git.branch(&paths.root)
+                let paths = check_git.validate_identity(&self.store, &snapshot.repo_id)?;
+                if snapshot.head_oid != check_git.head(&paths.root)
+                    || snapshot.index_tree_oid != check_git.tree(&paths.root)?
+                    || snapshot.branch_ref != check_git.branch(&paths.root)
                 {
                     return Err(AppError::i18n(
                         "STATE_CHANGED",
@@ -533,7 +584,12 @@ impl Service {
                 None => git.empty_tree(&paths.root)?,
             };
 
-            let candidates = build_working_tree_candidates(&paths.root, &entries, only_paths);
+            let candidates = build_working_tree_candidates(
+                &paths.root,
+                &entries,
+                include_untracked,
+                only_paths,
+            );
             if candidates.is_empty() {
                 return Err(AppError::i18n(
                     "EMPTY_WORKING_TREE",
@@ -1578,11 +1634,24 @@ fn gitlink_content() -> Content {
 fn build_working_tree_candidates(
     root: &Path,
     entries: &[crate::git::WorkingStatusEntry],
+    include_untracked: bool,
     only_paths: Option<&std::collections::HashSet<String>>,
 ) -> Vec<WorkingFileCandidate> {
-    // 按路径归并去重：例如 `git rm --cached <path>` 后工作区文件仍存在时，
+    // 收集本次状态扫描明确报告为可纳入的未跟踪路径（关闭 include_untracked 或已被 .gitignore 忽略的路径不在此集合中）。
+    let eligible_untracked: std::collections::HashSet<&[u8]> = if include_untracked {
+        entries
+            .iter()
+            .filter(|e| !e.conflict && e.untracked)
+            .map(|e| e.path.as_slice())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    // 按路径归并去重：例如 `git rm --cached <path>` 后工作区文件仍存在且允许纳入未跟踪文件时，
     // `git status --porcelain=v2` 会对同一路径同时输出 `1 D.` 与 `? <path>` 两条记录，
-    // 必须收敛为单条带 HEAD before_oid 的记录，避免落库触发 (snapshot_id, path_key) 主键冲突。
+    // 必须收敛为单条带 HEAD before_oid 的记录，避免落库触发 (snapshot_id, path_key) 主键冲突；
+    // 若未开启 include_untracked 或该文件已被 .gitignore 忽略（无 `?` 记录），则严格按 deleted 处理，绝不读取磁盘版本。
     let mut by_path: std::collections::BTreeMap<Vec<u8>, WorkingFileCandidate> =
         std::collections::BTreeMap::new();
     for e in entries {
@@ -1590,7 +1659,7 @@ fn build_working_tree_candidates(
             continue;
         }
         if e.untracked {
-            if !path_filter_allows(only_paths, &e.path, None) {
+            if !include_untracked || !path_filter_allows(only_paths, &e.path, None) {
                 continue;
             }
             let disk_mode = detect_disk_mode(root, &e.path);
@@ -1633,14 +1702,16 @@ fn build_working_tree_candidates(
             continue;
         }
 
-        // 重命名后又删除工作区目标文件：相对 HEAD 等价于原路径被删除（若原路径在磁盘上又有新文件则归并为 modified）。
+        // 重命名后又删除工作区目标文件：相对 HEAD 等价于原路径被删除（仅在允许纳入未跟踪文件且原路径确有符合条件的未跟踪记录时归并为 modified）。
         if x == b'R' && y == b'D' {
             let deleted_path = e.old_path.clone().unwrap_or_else(|| e.path.clone());
             if !has_head || !path_filter_allows(only_paths, &deleted_path, None) {
                 continue;
             }
-            let exists_orig = disk_stat(root, &deleted_path).is_some();
-            let candidate = if exists_orig {
+            let merge_untracked_orig = include_untracked
+                && eligible_untracked.contains(deleted_path.as_slice())
+                && disk_stat(root, &deleted_path).is_some();
+            let candidate = if merge_untracked_orig {
                 WorkingFileCandidate {
                     path: deleted_path.clone(),
                     old_path: None,
@@ -1673,8 +1744,10 @@ fn build_working_tree_candidates(
             continue;
         }
 
-        let exists_on_disk = disk_stat(root, &e.path).is_some();
-        let deleted_final = y == b'D' || (x == b'D' && !exists_on_disk);
+        let merge_untracked_disk = include_untracked
+            && eligible_untracked.contains(e.path.as_slice())
+            && disk_stat(root, &e.path).is_some();
+        let deleted_final = y == b'D' || (x == b'D' && !merge_untracked_disk);
         if deleted_final {
             if !has_head {
                 continue;

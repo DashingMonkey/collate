@@ -94,6 +94,7 @@ struct ParsedBranch {
 pub struct Git {
     pub executable: PathBuf,
     pub version: String,
+    index_file: Option<PathBuf>,
 }
 pub struct Output {
     pub success: bool,
@@ -208,6 +209,7 @@ impl Git {
             let git = Self {
                 executable: candidate.canonicalize()?,
                 version: String::new(),
+                index_file: None,
             };
             let probe_dir = if cfg!(windows) {
                 std::env::temp_dir()
@@ -246,6 +248,14 @@ impl Git {
                 "未找到系统 Git，请安装 Git 或选择可执行文件",
             )
         })
+    }
+    /// 返回绑定到指定索引文件（`GIT_INDEX_FILE`）的克隆实例，仅用于 `pre-commit` 单仓快照捕获。
+    pub fn with_index_file(&self, index_file: PathBuf) -> Self {
+        Self {
+            executable: self.executable.clone(),
+            version: self.version.clone(),
+            index_file: Some(index_file),
+        }
     }
     pub fn run<S: AsRef<OsStr>>(
         &self,
@@ -294,6 +304,9 @@ impl Git {
         // Never inherit an IDE's alternate index or repository routing into another repo.
         for key in GIT_STRIPPED_ENV_VARS {
             command.env_remove(key);
+        }
+        if let Some(ref index_file) = self.index_file {
+            command.env("GIT_INDEX_FILE", index_file);
         }
         command
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -540,8 +553,9 @@ impl Git {
     ) -> Result<RepositoryStatus> {
         let paths = self.validate_identity(store, repo)?;
         let root = &paths.root;
+        let active_index = self.index_file.as_deref().unwrap_or(&paths.index_path);
         for _ in 0..3 {
-            let index_before = index_stat(&paths.index_path);
+            let index_before = index_stat(active_index);
             let output = self.bytes(
                 root,
                 &[
@@ -554,7 +568,7 @@ impl Git {
             )?;
             // 只以 status 自身为界比对 index stat：write-tree 在部分 git 版本（如 2.53）会回写
             // cache-tree 扩展、刷新 index mtime，若把它纳入比对会每轮都判定“期间发生变化”。
-            if index_before != index_stat(&paths.index_path) {
+            if index_before != index_stat(active_index) {
                 continue;
             }
             let (parsed_branch, entries_with_paths) = parse_status_v2(store, repo, &output)?;
@@ -640,6 +654,12 @@ impl Git {
     /// 用 porcelain=v2 而不是 `diff --name-only HEAD`：后者在 `diff.renames=false`
     /// 时把一次重命名算成“删除 + 新增”两条，和前端 status 的条目数对不上。
     pub fn dirty_tracked(&self, root: &Path) -> Result<Vec<String>> {
+        Ok(self.dirty_tracked_snapshot(root)?.0)
+    }
+
+    /// 返回 `(待丢弃的已跟踪路径清单, 包含 status 与工作区文件内容哈希的强一致指纹)`，
+    /// 供 Hard Reset 计划与执行前复核识别“同数换文件”与“同路径再次编辑”。
+    pub fn dirty_tracked_snapshot(&self, root: &Path) -> Result<(Vec<String>, String)> {
         let out = self.run(
             root,
             &["status", "--porcelain=v2", "-z", "--untracked-files=no"],
@@ -650,6 +670,7 @@ impl Git {
             return Err(git_error(&out.stderr));
         }
         let mut paths = Vec::new();
+        let mut raw_paths: Vec<Vec<u8>> = Vec::new();
         let mut records = out.stdout.split(|b| *b == 0);
         while let Some(record) = records.next() {
             if record.is_empty() {
@@ -660,25 +681,370 @@ impl Git {
                 b'1' => {
                     if let Some(path) = record.splitn(9, |b| *b == b' ').nth(8) {
                         paths.push(String::from_utf8_lossy(path).into_owned());
+                        raw_paths.push(path.to_vec());
                     }
                 }
                 // 2 <XY> ... <path>\0<origPath>；原始路径单独占一个 NUL 字段。
                 b'2' => {
                     if let Some(path) = record.splitn(10, |b| *b == b' ').nth(9) {
                         paths.push(String::from_utf8_lossy(path).into_owned());
+                        raw_paths.push(path.to_vec());
                     }
-                    let _ = records.next();
+                    if let Some(orig) = records.next()
+                        && !orig.is_empty()
+                    {
+                        raw_paths.push(orig.to_vec());
+                    }
                 }
                 // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
                 b'u' => {
                     if let Some(path) = record.splitn(11, |b| *b == b' ').nth(10) {
                         paths.push(String::from_utf8_lossy(path).into_owned());
+                        raw_paths.push(path.to_vec());
                     }
                 }
                 _ => {}
             }
         }
-        Ok(paths)
+        raw_paths.sort();
+        raw_paths.dedup();
+        let mut observation = out.stdout;
+        observation.extend_from_slice(b"\0--DIRTY-WORKTREE--\0");
+        for raw_path in &raw_paths {
+            observation.extend_from_slice(raw_path);
+            observation.push(b'=');
+            if safe_relative(raw_path).is_err() {
+                observation.extend_from_slice(b"UNSAFE\0");
+                continue;
+            }
+            let full = root.join(os(raw_path));
+            match fs::symlink_metadata(&full) {
+                Err(_) => observation.extend_from_slice(b"ABSENT\0"),
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    observation.extend_from_slice(b"SYMLINK:");
+                    if let Ok(target) = fs::read_link(&full) {
+                        observation.extend_from_slice(&raw(target.as_os_str()));
+                    }
+                    observation.push(0);
+                }
+                Ok(meta) if meta.is_dir() => {
+                    observation.extend_from_slice(b"DIR\0");
+                }
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_BLOB as u64 => {
+                    match fs::read(&full) {
+                        Ok(bytes) => {
+                            observation.extend_from_slice(b"FILE:");
+                            observation.extend_from_slice(digest(&bytes).as_bytes());
+                            observation.push(0);
+                        }
+                        Err(_) => {
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos());
+                            observation.extend_from_slice(
+                                format!("UNREADABLE:{}:{mtime:?}\0", meta.len()).as_bytes(),
+                            );
+                        }
+                    }
+                }
+                Ok(meta) => {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos());
+                    observation
+                        .extend_from_slice(format!("BIG:{}:{mtime:?}\0", meta.len()).as_bytes());
+                }
+            }
+        }
+        Ok((paths, digest(&observation)))
+    }
+
+    /// 检查 `git reset --hard <target_commit>` 要写入的目标树路径是否会覆盖或删除磁盘上
+    /// 未跟踪或被 `.gitignore` 忽略的文件/符号链接/目录（含同名文件、目录变文件、文件变目录，
+    /// 以及大小写不敏感文件系统上的跨大小写冲突与仅改大小写重命名区分）。
+    pub fn reset_hard_untracked_conflicts(
+        &self,
+        root: &Path,
+        target_commit: &str,
+    ) -> Result<Vec<String>> {
+        use std::collections::HashSet;
+
+        fn fold_path(path: &[u8]) -> String {
+            String::from_utf8_lossy(path).to_lowercase()
+        }
+
+        fn add_ancestors(set: &mut HashSet<Vec<u8>>, folded: &mut HashSet<String>, path: &[u8]) {
+            let mut end = path.len();
+            while let Some(pos) = path[..end].iter().rposition(|&b| b == b'/') {
+                if pos > 0 {
+                    let anc = &path[..pos];
+                    set.insert(anc.to_vec());
+                    folded.insert(fold_path(anc));
+                }
+                end = pos;
+            }
+        }
+
+        // 从仓库根逐级校验每一个路径段（目录与叶文件名）是否与磁盘目录项逐字节精确匹配，
+        // 用于在大小写不敏感文件系统（macOS/Windows）上准确区分“仅改大小写的已跟踪重命名”与真实未跟踪冲突。
+        fn has_exact_disk_path(root: &Path, raw_path: &[u8]) -> bool {
+            let mut cur = root.to_path_buf();
+            for comp in raw_path.split(|&b| b == b'/') {
+                if comp.is_empty() {
+                    continue;
+                }
+                let want = os(comp);
+                let Ok(rd) = fs::read_dir(&cur) else {
+                    return false;
+                };
+                let mut found = false;
+                for entry in rd.flatten() {
+                    if entry.file_name() == want {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return false;
+                }
+                cur.push(&want);
+            }
+            true
+        }
+
+        let ignore_case = self
+            .optional(root, &["config", "--bool", "--get", "core.ignorecase"])
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+        // 1. 解析目标提交树中的所有文件路径、gitlink（160000 submodule）及其父目录集合（含大小写折叠视图）。
+        //    与普通文件不同，git reset --hard 恢复 160000 gitlink 时不会覆盖或删除已有目录，
+        //    仅在对应路径（或其父目录段）被普通文件/符号链接占据时冲突。
+        let tree_out = self.bytes(root, &["ls-tree", "-r", "-z", target_commit, "--"])?;
+        let mut target_files: HashSet<Vec<u8>> = HashSet::new();
+        let mut target_files_folded: HashSet<String> = HashSet::new();
+        let mut target_gitlinks: HashSet<Vec<u8>> = HashSet::new();
+        let mut target_gitlinks_folded: HashSet<String> = HashSet::new();
+        let mut target_dirs: HashSet<Vec<u8>> = HashSet::new();
+        let mut target_dirs_folded: HashSet<String> = HashSet::new();
+        for record in tree_out.split(|b| *b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            if let Some(tab) = record.iter().position(|&b| b == b'\t') {
+                let header = &record[..tab];
+                let path = &record[tab + 1..];
+                if !path.is_empty() {
+                    if header.starts_with(b"160000 ") {
+                        target_gitlinks.insert(path.to_vec());
+                        target_gitlinks_folded.insert(fold_path(path));
+                    } else {
+                        target_files.insert(path.to_vec());
+                        target_files_folded.insert(fold_path(path));
+                    }
+                    add_ancestors(&mut target_dirs, &mut target_dirs_folded, path);
+                }
+            }
+        }
+
+        // 2. 读取当前索引中的所有已跟踪路径及其父目录集合（含大小写折叠视图）。
+        let idx_out = self.bytes(root, &["ls-files", "--cached", "-z"])?;
+        let mut index_files: HashSet<Vec<u8>> = HashSet::new();
+        let mut index_files_folded: HashSet<String> = HashSet::new();
+        let mut index_dirs: HashSet<Vec<u8>> = HashSet::new();
+        let mut index_dirs_folded: HashSet<String> = HashSet::new();
+        for path in idx_out.split(|b| *b == 0) {
+            if !path.is_empty() {
+                index_files.insert(path.to_vec());
+                index_files_folded.insert(fold_path(path));
+                add_ancestors(&mut index_dirs, &mut index_dirs_folded, path);
+            }
+        }
+
+        let matches_target_file = |p: &[u8]| -> bool {
+            target_files.contains(p) || (ignore_case && target_files_folded.contains(&fold_path(p)))
+        };
+        let matches_target_gitlink = |p: &[u8]| -> bool {
+            target_gitlinks.contains(p)
+                || (ignore_case && target_gitlinks_folded.contains(&fold_path(p)))
+        };
+        let matches_target_dir = |p: &[u8]| -> bool {
+            target_dirs.contains(p) || (ignore_case && target_dirs_folded.contains(&fold_path(p)))
+        };
+        let is_tracked_in_index_as_file = |p: &[u8]| -> bool {
+            index_files.contains(p)
+                || (ignore_case
+                    && index_files_folded.contains(&fold_path(p))
+                    && !has_exact_disk_path(root, p))
+        };
+        let is_tracked_in_index_as_dir = |p: &[u8]| -> bool {
+            index_dirs.contains(p)
+                || (ignore_case
+                    && index_dirs_folded.contains(&fold_path(p))
+                    && !has_exact_disk_path(root, p))
+        };
+
+        let mut conflicts: HashSet<String> = HashSet::new();
+        let mut folded_conflicts: HashSet<String> = HashSet::new();
+        fn record_conflict(
+            conflicts: &mut HashSet<String>,
+            folded_conflicts: &mut HashSet<String>,
+            ignore_case: bool,
+            path_str: String,
+        ) {
+            if ignore_case {
+                if folded_conflicts.insert(path_str.to_lowercase()) {
+                    conflicts.insert(path_str);
+                }
+            } else {
+                conflicts.insert(path_str);
+            }
+        }
+
+        // 3. 扫描所有未跟踪（?）与被忽略（!）路径，检测与目标树文件/目录之间的所有冲突（含跨大小写冲突）。
+        let status_out = self.bytes(
+            root,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ],
+        )?;
+        let mut records = status_out.split(|b| *b == 0);
+        while let Some(record) = records.next() {
+            if record.is_empty() {
+                continue;
+            }
+            if record[0] == b'2' {
+                // 跳过重命名记录附带的 origPath NUL 字段。
+                let _ = records.next();
+                continue;
+            }
+            if !record.starts_with(b"? ") && !record.starts_with(b"! ") {
+                continue;
+            }
+            let raw_entry = &record[2..];
+            let trimmed = raw_entry.strip_suffix(b"/").unwrap_or(raw_entry);
+            if trimmed.is_empty() {
+                continue;
+            }
+            // 3a. 同路径命中目标树普通文件（含同名未跟踪/忽略文件，或同名未跟踪/忽略目录）。
+            if matches_target_file(trimmed) {
+                record_conflict(
+                    &mut conflicts,
+                    &mut folded_conflicts,
+                    ignore_case,
+                    String::from_utf8_lossy(trimmed).into_owned(),
+                );
+                continue;
+            }
+            // 3b. 目标树中的某个普通文件是该未跟踪/忽略路径的严格父目录（目标写入文件会删除整个目录及其内部未跟踪/忽略内容）。
+            let mut end = trimmed.len();
+            let mut ancestor_hit = false;
+            while let Some(pos) = trimmed[..end].iter().rposition(|&b| b == b'/') {
+                if pos > 0 && matches_target_file(&trimmed[..pos]) {
+                    record_conflict(
+                        &mut conflicts,
+                        &mut folded_conflicts,
+                        ignore_case,
+                        String::from_utf8_lossy(trimmed).into_owned(),
+                    );
+                    ancestor_hit = true;
+                    break;
+                }
+                end = pos;
+            }
+            if ancestor_hit {
+                continue;
+            }
+            // 3c. 该未跟踪/忽略路径在目标树中需要作为目录或 submodule 目录存在，但磁盘上它不是目录（文件/符号链接挡住创建）。
+            if (matches_target_dir(trimmed) || matches_target_gitlink(trimmed))
+                && safe_relative(trimmed).is_ok()
+                && let Ok(meta) = fs::symlink_metadata(root.join(os(trimmed)))
+                && !meta.is_dir()
+            {
+                record_conflict(
+                    &mut conflicts,
+                    &mut folded_conflicts,
+                    ignore_case,
+                    String::from_utf8_lossy(trimmed).into_owned(),
+                );
+            }
+        }
+
+        // 4. 直接探测目标树中“当前索引未跟踪”的每一条路径及其父目录，兜住：
+        //    - 未被 git status 报告的空未跟踪目录；
+        //    - 被 --ignored=matching 折叠为 `! dir/` 的忽略目录内部具体冲突文件；
+        //    - 大小写不敏感文件系统上与目标路径仅大小写不同的未跟踪/忽略文件（优先保留 Step 3 的磁盘拼写不重复计数，
+        //      同时放行仅改大小写的已跟踪重命名与类型切换）。
+        for path in target_files.iter().chain(target_gitlinks.iter()) {
+            let is_gitlink = target_gitlinks.contains(path);
+            if index_files.contains(path) || safe_relative(path).is_err() {
+                continue;
+            }
+            // 4a. 检查所有父目录段：若磁盘上存在非目录且不属于当前索引已跟踪路径，会阻止目标目录创建。
+            let mut end = path.len();
+            while let Some(pos) = path[..end].iter().rposition(|&b| b == b'/') {
+                if pos > 0 {
+                    let anc = &path[..pos];
+                    if !is_tracked_in_index_as_dir(anc)
+                        && !is_tracked_in_index_as_file(anc)
+                        && let Ok(meta) = fs::symlink_metadata(root.join(os(anc)))
+                        && !meta.is_dir()
+                    {
+                        record_conflict(
+                            &mut conflicts,
+                            &mut folded_conflicts,
+                            ignore_case,
+                            String::from_utf8_lossy(anc).into_owned(),
+                        );
+                    }
+                }
+                end = pos;
+            }
+            // 4b. 检查路径本身是否在磁盘上存在。
+            if let Ok(meta) = fs::symlink_metadata(root.join(os(path))) {
+                if meta.is_dir() {
+                    // gitlink（160000 submodule）恢复时保留同名目录，不视为覆盖冲突。
+                    if !is_gitlink && !is_tracked_in_index_as_dir(path) {
+                        // 目录内若已由步骤 3 报告了具体未跟踪/忽略子文件则不重复噪音；否则报告目录本身。
+                        let prefix = format!("{}/", String::from_utf8_lossy(path));
+                        let prefix_folded = prefix.to_lowercase();
+                        let child_already_reported = conflicts.iter().any(|c| {
+                            if ignore_case {
+                                c.to_lowercase().starts_with(&prefix_folded)
+                            } else {
+                                c.starts_with(&prefix)
+                            }
+                        });
+                        if !child_already_reported {
+                            record_conflict(
+                                &mut conflicts,
+                                &mut folded_conflicts,
+                                ignore_case,
+                                String::from_utf8_lossy(path).into_owned(),
+                            );
+                        }
+                    }
+                } else if !is_tracked_in_index_as_file(path) {
+                    record_conflict(
+                        &mut conflicts,
+                        &mut folded_conflicts,
+                        ignore_case,
+                        String::from_utf8_lossy(path).into_owned(),
+                    );
+                }
+            }
+        }
+
+        let mut list: Vec<String> = conflicts.into_iter().collect();
+        list.sort();
+        Ok(list)
     }
     pub fn upstream(&self, root: &Path) -> Option<Upstream> {
         self.upstream_with_branch(root, self.branch(root))
@@ -743,6 +1109,27 @@ impl Git {
             ahead: n.first().and_then(|s| s.parse().ok()).unwrap_or(0),
             behind: n.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
         })
+    }
+    /// 检查单个工作区路径在给定 `include_untracked` 策略下是否允许作为上下文读取：
+    /// - `include_untracked == false`：仅允许已在索引中跟踪（`ls-files --cached`）的路径；
+    /// - `include_untracked == true`：允许已跟踪路径或未被 `.gitignore` 忽略的未跟踪路径。
+    pub fn is_working_path_eligible(
+        &self,
+        root: &Path,
+        raw_path: &[u8],
+        include_untracked: bool,
+    ) -> Result<bool> {
+        let path_os = os(raw_path);
+        let mut args: Vec<&OsStr> = vec![OsStr::new("ls-files"), OsStr::new("--cached")];
+        if include_untracked {
+            args.push(OsStr::new("--others"));
+            args.push(OsStr::new("--exclude-standard"));
+        }
+        args.push(OsStr::new("-z"));
+        args.push(OsStr::new("--"));
+        args.push(path_os.as_os_str());
+        let out = self.bytes(root, &args)?;
+        Ok(out.split(|b| *b == 0).any(|entry| entry == raw_path))
     }
     /// 只读解析 `git status --porcelain=v2 -z --branch`，绝不触发 `write-tree` 或修改 `.git/index`。
     pub fn working_status_v2(
@@ -2794,6 +3181,7 @@ mod regression_tests {
             let git = Git {
                 executable: binary,
                 version: String::new(),
+                index_file: None,
             };
             let started = Instant::now();
             let err = git

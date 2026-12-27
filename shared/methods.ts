@@ -45,6 +45,7 @@ export const IPC_METHODS = [
   'git.fetch',
   'git.pull',
   'git.push',
+  'git.prepareReset',
   'git.reset',
   'snapshot.diff',
   'reviews.start',
