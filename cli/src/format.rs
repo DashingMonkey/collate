@@ -564,8 +564,13 @@ mod tests {
         assert!(!text.contains("[PASS]"), "{text}");
         assert!(text.to_ascii_lowercase().contains("inconclusive"), "{text}");
 
-        let prompt_only =
-            render_review_output(OutputFormat::PromptOnly, "uncommitted", &out, &[], Locale::En);
+        let prompt_only = render_review_output(
+            OutputFormat::PromptOnly,
+            "uncommitted",
+            &out,
+            &[],
+            Locale::En,
+        );
         assert!(prompt_only.contains("INCONCLUSIVE"), "{prompt_only}");
         assert!(
             !prompt_only.contains("no actionable findings"),
@@ -610,8 +615,13 @@ mod tests {
         let pass_text =
             render_review_output(OutputFormat::Text, "uncommitted", &out, &[], Locale::En);
         assert!(pass_text.contains("Collate Review [PASS]"), "{pass_text}");
-        let pass_prompt =
-            render_review_output(OutputFormat::PromptOnly, "uncommitted", &out, &[], Locale::En);
+        let pass_prompt = render_review_output(
+            OutputFormat::PromptOnly,
+            "uncommitted",
+            &out,
+            &[],
+            Locale::En,
+        );
         assert_eq!(pass_prompt, "Collate review: no actionable findings.");
         let pass_json: Value = serde_json::from_str(&render_review_output(
             OutputFormat::Json,

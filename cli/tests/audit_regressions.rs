@@ -306,13 +306,9 @@ async fn automatic_hooks_narrow_context_and_reject_tools_for_untrusted_sibling_r
 
     // 2. 触发 pre-commit Hook（暂存 repo-a）。
     git(&repo_a, &["add", "app.rs"]);
-    let pre_code = evaluate_git_pre_commit_with_runtime(
-        &runtime,
-        &repo_a,
-        None,
-        &GitPreCommitArgs::default(),
-    )
-    .await;
+    let pre_code =
+        evaluate_git_pre_commit_with_runtime(&runtime, &repo_a, None, &GitPreCommitArgs::default())
+            .await;
     assert_eq!(pre_code, 0);
 
     // 断言 Stop Hook 与 pre-commit 均调用了模型，且首轮请求完全不包含 B 的名称、ID 或 HEAD。
@@ -477,7 +473,11 @@ async fn real_git_pre_commit_hook_reviews_exact_commit_tree_for_partial_and_comm
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .unwrap();
-    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert!(
+        out1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
     let partial_commit_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
     {
         let log = seen_snapshots.lock().unwrap();
@@ -503,7 +503,16 @@ async fn real_git_pre_commit_hook_reviews_exact_commit_tree_for_partial_and_comm
 
     // 3. 默认索引为空时按路径提交 only.txt：不得按 EMPTY_INDEX 放行，必须审查 only.txt 且树匹配。
     fs::write(repo.join("only.txt"), "only-v2\n").unwrap();
-    git(&repo, &["commit", "-m", "partial with empty default index", "--", "only.txt"]);
+    git(
+        &repo,
+        &[
+            "commit",
+            "-m",
+            "partial with empty default index",
+            "--",
+            "only.txt",
+        ],
+    );
     let empty_default_partial_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
     {
         let log = seen_snapshots.lock().unwrap();
@@ -523,7 +532,11 @@ async fn real_git_pre_commit_hook_reviews_exact_commit_tree_for_partial_and_comm
     let commit_a_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
     {
         let log = seen_snapshots.lock().unwrap();
-        assert_eq!(log.len(), 4, "git commit -a must not bypass pre-commit review");
+        assert_eq!(
+            log.len(),
+            4,
+            "git commit -a must not bypass pre-commit review"
+        );
         assert_eq!(
             log[3].1,
             vec!["only.txt".to_string(), "ordinary.txt".to_string()]
@@ -784,7 +797,10 @@ async fn cli_review_parse_failure_outputs_inconclusive_consistently_across_forma
     assert_eq!(text_out.status.code(), Some(3));
     let text_stdout = String::from_utf8_lossy(&text_out.stdout);
     let text_stderr = String::from_utf8_lossy(&text_out.stderr);
-    assert!(text_stdout.contains("Collate Review [INCONCLUSIVE]"), "{text_stdout}");
+    assert!(
+        text_stdout.contains("Collate Review [INCONCLUSIVE]"),
+        "{text_stdout}"
+    );
     assert!(!text_stdout.contains("[PASS]"), "{text_stdout}");
     assert!(text_stderr.contains("could not be parsed"), "{text_stderr}");
 
@@ -792,7 +808,10 @@ async fn cli_review_parse_failure_outputs_inconclusive_consistently_across_forma
     assert_eq!(prompt_out.status.code(), Some(3));
     let prompt_stdout = String::from_utf8_lossy(&prompt_out.stdout);
     assert!(prompt_stdout.contains("INCONCLUSIVE"), "{prompt_stdout}");
-    assert!(!prompt_stdout.contains("no actionable findings"), "{prompt_stdout}");
+    assert!(
+        !prompt_stdout.contains("no actionable findings"),
+        "{prompt_stdout}"
+    );
 
     let json_out = run_fmt("json");
     assert_eq!(json_out.status.code(), Some(3));
@@ -865,8 +884,7 @@ async fn cli_review_parse_failure_outputs_inconclusive_consistently_across_forma
 /// Finding 03: `collate review --no-untracked` 端到端验证：
 /// 停止跟踪且留在磁盘的文件与普通未跟踪文件既不得进入首轮快照/内联补丁，也不得通过只读工具返回给模型。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_review_no_untracked_blocks_untracked_and_rm_cached_disk_content_in_prompt_and_tools()
-{
+async fn cli_review_no_untracked_blocks_untracked_and_rm_cached_disk_content_in_prompt_and_tools() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     let repo = dir.path().join("repo");
@@ -1004,7 +1022,11 @@ async fn cli_review_no_untracked_blocks_untracked_and_rm_cached_disk_content_in_
     );
 
     let all_requests = seen_requests.lock().unwrap().clone();
-    assert_eq!(all_requests.len(), 2, "expected first turn + tool response turn");
+    assert_eq!(
+        all_requests.len(),
+        2,
+        "expected first turn + tool response turn"
+    );
     for (i, req_body) in all_requests.iter().enumerate() {
         assert!(
             !req_body.contains("LOCAL_RM_CACHED_SECRET_TOKEN"),

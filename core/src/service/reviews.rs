@@ -473,20 +473,19 @@ impl Service {
                         }
                         None => None,
                     };
-                let allowed_context_repo_ids: Option<HashSet<String>> = match p.get("contextRepoIds")
-                {
-                    None | Some(Value::Null) => None,
-                    Some(_) => {
-                        let ids = strings(p, "contextRepoIds")?;
-                        if ids.is_empty() {
-                            return Err(invalid("contextRepoIds"));
+                let allowed_context_repo_ids: Option<HashSet<String>> =
+                    match p.get("contextRepoIds") {
+                        None | Some(Value::Null) => None,
+                        Some(_) => {
+                            let ids = strings(p, "contextRepoIds")?;
+                            if ids.is_empty() {
+                                return Err(invalid("contextRepoIds"));
+                            }
+                            Some(ids.into_iter().collect())
                         }
-                        Some(ids.into_iter().collect())
-                    }
-                };
-                let policy_include_untracked = p["policy"]["includeUntracked"]
-                    .as_bool()
-                    .unwrap_or(true);
+                    };
+                let policy_include_untracked =
+                    p["policy"]["includeUntracked"].as_bool().unwrap_or(true);
                 if optional_string(p, "mode") == Some("codebase") {
                     let targets = p["targets"]
                         .as_array()
@@ -757,7 +756,10 @@ impl Service {
                 if let Some(ref allowed) = allowed_context_repo_ids {
                     let ws_repo_ids: HashSet<&str> =
                         ws_repos.iter().map(|r| r.id.as_str()).collect();
-                    if allowed.iter().any(|rid| !ws_repo_ids.contains(rid.as_str())) {
+                    if allowed
+                        .iter()
+                        .any(|rid| !ws_repo_ids.contains(rid.as_str()))
+                    {
                         return Err(AppError::i18n(
                             "FORBIDDEN_PATH",
                             "snapshot.repoNotInWorkspace",

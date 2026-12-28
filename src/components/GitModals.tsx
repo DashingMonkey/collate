@@ -125,12 +125,7 @@ export function ResetConfirmModal({
             {t('workbench:gitModals.refreshResetPreview')}
           </button>
         ) : (
-          <button
-            type="button"
-            className="btn danger"
-            disabled={busy || hasConflicts}
-            onClick={onConfirm}
-          >
+          <button type="button" className="btn danger" disabled={busy || hasConflicts} onClick={onConfirm}>
             {busy ? <span className="spinner sm" /> : <RotateCcw size={13} />}
             {busy
               ? t('workbench:gitModals.executing')

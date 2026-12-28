@@ -6868,7 +6868,10 @@ fn reset_hard_aborts_on_untracked_ignored_and_dir_file_conflicts_preserving_loca
     fs::write(f.repo.join(".gitignore"), "original.txt\nignored.local\n").unwrap();
     git(&f.repo, &["rm", "ignored.local"]);
     git(&f.repo, &["add", ".gitignore"]);
-    git(&f.repo, &["commit", "-m", "remove and ignore ignored.local"]);
+    git(
+        &f.repo,
+        &["commit", "-m", "remove and ignore ignored.local"],
+    );
     let ign_head = git(&f.repo, &["rev-parse", "HEAD"]);
     fs::write(f.repo.join("ignored.local"), "local-ignored-secret\n").unwrap();
 
@@ -7188,7 +7191,10 @@ fn reset_hard_handles_case_insensitive_conflicts_and_case_only_renames_accuratel
     let sub_parent = git(&f.repo, &["rev-parse", "HEAD"]);
     git(&f.repo, &["mv", "Sub", "sub_tmp"]);
     git(&f.repo, &["mv", "sub_tmp", "sub"]);
-    git(&f.repo, &["commit", "-m", "case-only rename dir Sub -> sub"]);
+    git(
+        &f.repo,
+        &["commit", "-m", "case-only rename dir Sub -> sub"],
+    );
     let sub_head = git(&f.repo, &["rev-parse", "HEAD"]);
 
     let clean_case_plan = f.call(
@@ -7234,7 +7240,9 @@ fn reset_hard_handles_case_insensitive_conflicts_and_case_only_renames_accuratel
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("case_dir"))),
+            .any(|v| v
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("case_dir"))),
         "cross-case file CASE_DIR blocking tracked dir case_dir/ must be detected: {plan_a}"
     );
     let abort_a = f.call(
@@ -7278,7 +7286,9 @@ fn reset_hard_handles_case_insensitive_conflicts_and_case_only_renames_accuratel
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("slot/local.txt"))),
+            .any(|v| v
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("slot/local.txt"))),
         "cross-case dir SLOT/local.txt blocking tracked file slot must be detected: {plan_b}"
     );
     let abort_b = f.call(
@@ -7309,7 +7319,14 @@ fn reset_hard_handles_case_insensitive_conflicts_and_case_only_renames_accuratel
     git(&f.repo, &["rm", "-r", "DirCase"]);
     fs::write(f.repo.join("dircase"), "now-a-tracked-file\n").unwrap();
     git(&f.repo, &["add", "dircase"]);
-    git(&f.repo, &["commit", "-m", "replace DirCase dir with tracked file dircase"]);
+    git(
+        &f.repo,
+        &[
+            "commit",
+            "-m",
+            "replace DirCase dir with tracked file dircase",
+        ],
+    );
 
     let plan_d = f.call(
         "git.prepareReset",
@@ -7434,7 +7451,11 @@ fn reviews_create_with_context_repo_ids_isolates_sibling_repositories() {
     let mut f = Fixture::new(true);
     let sibling = f.workspace.join("sibling-secret");
     init(&sibling);
-    fs::write(sibling.join("secret.rs"), "pub const SECRET: &str = \"B_ONLY\";\n").unwrap();
+    fs::write(
+        sibling.join("secret.rs"),
+        "pub const SECRET: &str = \"B_ONLY\";\n",
+    )
+    .unwrap();
     git(&sibling, &["add", "secret.rs"]);
     git(&sibling, &["commit", "-m", "init sibling secret"]);
 
@@ -7478,7 +7499,10 @@ fn reviews_create_with_context_repo_ids_isolates_sibling_repositories() {
         params["reviewId"] = restricted["reviewId"].clone();
         params["repoId"] = json!(sibling_id);
         let err = f.service.handle(method, params).unwrap_err();
-        assert_eq!(err.code, "FORBIDDEN_PATH", "{method} must reject sibling repo");
+        assert_eq!(
+            err.code, "FORBIDDEN_PATH",
+            "{method} must reject sibling repo"
+        );
     }
 
     // 未传 contextRepoIds（手动跨仓审查）仍保留访问兄弟仓库的能力。
@@ -7493,7 +7517,10 @@ fn reviews_create_with_context_repo_ids_isolates_sibling_repositories() {
         }),
     );
     assert_eq!(
-        open_review["context"]["repositories"].as_array().unwrap().len(),
+        open_review["context"]["repositories"]
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
 }
@@ -7645,7 +7672,9 @@ fn no_untracked_and_gitignored_rm_cached_exclude_disk_content_from_snapshot_and_
     assert_eq!(local_ign["change"], "deleted");
     assert_eq!(local_ign["after"]["kind"], "absent");
     assert!(
-        files_ign.iter().any(|item| item["displayPath"] == "scratch.txt"),
+        files_ign
+            .iter()
+            .any(|item| item["displayPath"] == "scratch.txt"),
         "non-ignored untracked scratch.txt should still be included when includeUntracked=true"
     );
 
