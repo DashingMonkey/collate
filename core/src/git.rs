@@ -251,6 +251,10 @@ impl Git {
     }
     /// 返回绑定到指定索引文件（`GIT_INDEX_FILE`）的克隆实例，仅用于 `pre-commit` 单仓快照捕获。
     pub fn with_index_file(&self, index_file: PathBuf) -> Self {
+        // Windows canonicalize() 产生的 verbatim 前缀会让 Git 无法创建索引锁文件，绑定前统一剥离。
+        let index_file = PathBuf::from(crate::util::strip_windows_verbatim(
+            &index_file.to_string_lossy(),
+        ));
         Self {
             executable: self.executable.clone(),
             version: self.version.clone(),

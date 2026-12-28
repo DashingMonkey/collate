@@ -956,7 +956,11 @@ fn resolve_git_index_file_from_env(cwd: &Path, repo_root: &Path) -> Option<PathB
     if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
         && let Ok(canon_parent) = parent.canonicalize()
     {
-        return Some(canon_parent.join(name));
+        // Windows canonicalize() 会带 verbatim 前缀，传给 Git 会无法创建索引锁文件，需剥离。
+        let joined = canon_parent.join(name);
+        return Some(PathBuf::from(collate_core::util::strip_windows_verbatim(
+            &joined.to_string_lossy(),
+        )));
     }
     Some(abs)
 }
@@ -1021,7 +1025,8 @@ pub async fn evaluate_git_pre_commit_with_runtime(
         )
         .map(|s| !s.trim().is_empty())
         .unwrap_or(true);
-    let repo_cfg = load_repo_config_safe_for_hook(&resolved.repo_root, &active_git, config_is_dirty);
+    let repo_cfg =
+        load_repo_config_safe_for_hook(&resolved.repo_root, &active_git, config_is_dirty);
     let eff = resolve_effective_config(
         true,
         true,

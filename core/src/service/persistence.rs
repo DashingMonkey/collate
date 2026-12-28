@@ -207,9 +207,7 @@ impl Service {
             let only_paths = parse_optional_path_filter(input.get("onlyPaths"))?;
             let exclusions = parse_optional_exclusions(input.get("exclusions"));
 
-            if resolved_kind != "staged"
-                && input.get("indexFile").is_some_and(|v| !v.is_null())
-            {
+            if resolved_kind != "staged" && input.get("indexFile").is_some_and(|v| !v.is_null()) {
                 return Err(invalid("indexFile"));
             }
 
@@ -287,10 +285,11 @@ impl Service {
                         else {
                             return Err(invalid("indexFile"));
                         };
-                        let canon_parent = parent
-                            .canonicalize()
-                            .map_err(|_| invalid("indexFile"))?;
-                        let resolved_idx = canon_parent.join(file_name);
+                        let canon_parent =
+                            parent.canonicalize().map_err(|_| invalid("indexFile"))?;
+                        let resolved_idx = PathBuf::from(crate::util::strip_windows_verbatim(
+                            &canon_parent.join(file_name).to_string_lossy(),
+                        ));
                         if let Ok(meta) = fs::symlink_metadata(&resolved_idx)
                             && (meta.file_type().is_symlink() || !meta.is_file())
                         {
@@ -584,12 +583,8 @@ impl Service {
                 None => git.empty_tree(&paths.root)?,
             };
 
-            let candidates = build_working_tree_candidates(
-                &paths.root,
-                &entries,
-                include_untracked,
-                only_paths,
-            );
+            let candidates =
+                build_working_tree_candidates(&paths.root, &entries, include_untracked, only_paths);
             if candidates.is_empty() {
                 return Err(AppError::i18n(
                     "EMPTY_WORKING_TREE",
